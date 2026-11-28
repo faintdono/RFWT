@@ -22,9 +22,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-leptos
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # Server (ssr) and browser (hydrate) are linted separately so their features don't unify.
+      - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
+      - run: cargo clippy -p rfwt-frontend --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo test -p rfwt-server --locked
+      - run: cargo leptos build --release
 
   audit:
     runs-on: ubuntu-latest

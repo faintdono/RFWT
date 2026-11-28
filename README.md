@@ -64,7 +64,33 @@ Please report security issues privately to the maintainer rather than opening a 
 | Database | PostgreSQL via SQLx (compile-time checked queries) |
 | File storage | Local filesystem or S3-compatible object storage |
 | Auth | Argon2id, tower-sessions, optional OIDC |
-| Frontend | To be decided |
+| Frontend | Leptos (server-side rendering + WASM hydration) |
+
+## Development
+
+The workspace has three crates:
+
+| Crate | Purpose |
+|---|---|
+| `crates/app` | Leptos UI components, shared by server and browser |
+| `crates/frontend` | WASM entry point that hydrates the page in the browser |
+| `crates/server` | Axum server that renders pages and serves the WASM bundle |
+
+Prerequisites: Rust stable, the `wasm32-unknown-unknown` target and `cargo-leptos`. On Windows you also need the Visual Studio C++ build tools.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked cargo-leptos
+cargo leptos watch          # dev server on http://127.0.0.1:3000 with live reload
+cargo leptos build --release
+```
+
+Dependency checks (these also run in CI):
+
+```sh
+cargo audit --deny warnings
+cargo deny check
+```
 
 ## License
 
