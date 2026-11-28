@@ -1,0 +1,153 @@
+//! Evidence file storage. Files live outside the web root under random,
+//! server-generated names; the uploader's file name is kept for display only.
+
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+
+use super::{AppError, hex};
+use crate::model::EvidenceOwner;
+
+pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+
+/// Identifies an allowed image type from its leading bytes. The declared
+/// content type and file extension are ignored.
+pub fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Keeps a user-supplied file name safe to display: no paths, no control characters.
+pub fn display_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = base.chars().filter(|c| !c.is_control()).take(200).collect();
+    if clean.trim().is_empty() {
+        "upload".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn random_name() -> Result<String, AppError> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| {
+        eprintln!("random source failed: {e}");
+        AppError::Internal
+    })?;
+    Ok(hex(&raw))
+}
+
+/// Validates and stores an uploaded screenshot as evidence on a finding.
+/// The caller must already have authorized the user for the finding's engagement.
+pub async fn store_screenshot(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    owner: EvidenceOwner,
+    user_id: i64,
+    title: &str,
+    original_name: &str,
+    bytes: &[u8],
+) -> Result<(), AppError> {
+    if bytes.is_empty() {
+        return Err(AppError::invalid("Choose a file to upload."));
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(AppError::invalid("File is larger than 10 MB."));
+    }
+    let mime = sniff_image(bytes)
+        .ok_or_else(|| AppError::invalid("Only PNG, JPEG, GIF and WebP images are accepted."))?;
+    let title = super::required("Title", title, 300)?;
+
+    let file_name = random_name()?;
+    tokio::fs::create_dir_all(files_dir).await?;
+    let path = files_dir.join(&file_name);
+    tokio::fs::write(&path, bytes).await?;
+
+    let inserted = sqlx::query(
+        "INSERT INTO evidence (finding_id, checklist_item_id, kind, title, file_name, original_name, mime, sha256, created_by)
+         VALUES (?, ?, 'screenshot', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(owner_columns(owner).0)
+    .bind(owner_columns(owner).1)
+    .bind(title)
+    .bind(&file_name)
+    .bind(display_name(original_name))
+    .bind(mime)
+    .bind(sha256_hex(bytes))
+    .bind(user_id)
+    .execute(pool)
+    .await;
+    if let Err(e) = inserted {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// (finding_id, checklist_item_id) column values for an owner.
+pub fn owner_columns(owner: EvidenceOwner) -> (Option<i64>, Option<i64>) {
+    match owner {
+        EvidenceOwner::Finding(id) => (Some(id), None),
+        EvidenceOwner::ChecklistItem(id) => (None, Some(id)),
+    }
+}
+
+/// The engagement an evidence owner belongs to; `NotFound` if it doesn't exist.
+pub async fn owner_engagement(pool: &SqlitePool, owner: EvidenceOwner) -> Result<i64, AppError> {
+    let sql = match owner {
+        EvidenceOwner::Finding(_) => "SELECT engagement_id FROM findings WHERE id = ?",
+        EvidenceOwner::ChecklistItem(_) => "SELECT engagement_id FROM checklist_items WHERE id = ?",
+    };
+    let (engagement_id,): (i64,) = sqlx::query_as(sql).bind(owner.id()).fetch_one(pool).await?;
+    Ok(engagement_id)
+}
+
+/// Removes stored files after their database rows are gone.
+pub async fn remove(files_dir: &Path, names: impl IntoIterator<Item = String>) {
+    for name in names {
+        // Names are server-generated hex; refuse anything else.
+        if name.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Err(e) = tokio::fs::remove_file(files_dir.join(&name)).await
+        {
+            eprintln!("could not delete evidence file {name}: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniffs_allowed_images_only() {
+        assert_eq!(sniff_image(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(
+            sniff_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"),
+            None
+        );
+        assert_eq!(sniff_image(b"<html><script>alert(1)</script>"), None);
+    }
+
+    #[test]
+    fn display_name_strips_paths_and_controls() {
+        assert_eq!(display_name("../../etc/passwd"), "passwd");
+        assert_eq!(display_name("C:\\shots\\a\u{0}b.png"), "ab.png");
+        assert_eq!(display_name("///"), "upload");
+    }
+}

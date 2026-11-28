@@ -17,8 +17,16 @@ leptos_meta = "0.8.7"
 leptos_router = "0.8.17"
 axum = "0.8.9"
 http = "1.5.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "fs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+argon2 = "0.6.0"
+sha2 = "0.10.9"
+getrandom = "0.4.3"
 wasm-bindgen = "0.2.130"
+# Browser-only: reading a picked CSV file (both already in the tree through leptos).
+web-sys = { version = "0.3.107", features = ["Blob", "File", "FileList"] }
+wasm-bindgen-futures = "0.4.80"
 console_error_panic_hook = "0.1.7"
 
 [workspace.lints.rust]

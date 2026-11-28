@@ -10,18 +10,32 @@ publish.workspace = true
 leptos.workspace = true
 leptos_meta.workspace = true
 leptos_router.workspace = true
-# Server-only: setting HTTP status codes from components.
+serde.workspace = true
+# Server-only: persistence, authentication and HTTP integration.
 leptos_axum = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+# Browser-only: reading a picked CSV file.
+web-sys = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
 
 [features]
-hydrate = ["leptos/hydrate"]
+hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen-futures"]
 ssr = [
     "leptos/ssr",
     "leptos_meta/ssr",
     "leptos_router/ssr",
     "dep:leptos_axum",
     "dep:http",
+    "dep:sqlx",
+    "dep:argon2",
+    "dep:sha2",
+    "dep:getrandom",
+    "dep:tokio",
 ]
 
 [lints]

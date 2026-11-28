@@ -10,8 +10,10 @@ publish.workspace = true
 rfwt-app = { workspace = true, features = ["ssr"] }
 leptos = { workspace = true, features = ["ssr"] }
 leptos_axum.workspace = true
-axum.workspace = true
-tokio.workspace = true
+# multipart: screenshot uploads on POST /upload.
+axum = { workspace = true, features = ["multipart"] }
+tokio = { workspace = true, features = ["fs"] }
+sqlx.workspace = true
 
 [lints]
 workspace = true
