@@ -10,10 +10,19 @@ publish.workspace = true
 leptos.workspace = true
 leptos_meta.workspace = true
 leptos_router.workspace = true
+# Server-only: setting HTTP status codes from components.
+leptos_axum = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 
 [features]
 hydrate = ["leptos/hydrate"]
-ssr = ["leptos/ssr", "leptos_meta/ssr", "leptos_router/ssr"]
+ssr = [
+    "leptos/ssr",
+    "leptos_meta/ssr",
+    "leptos_router/ssr",
+    "dep:leptos_axum",
+    "dep:http",
+]
 
 [lints]
 workspace = true

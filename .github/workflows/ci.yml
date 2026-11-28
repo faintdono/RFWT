@@ -30,6 +30,7 @@ jobs:
       # Server (ssr) and browser (hydrate) are linted separately so their features don't unify.
       - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
       - run: cargo clippy -p rfwt-frontend --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
       - run: cargo leptos build --release
 
