@@ -1,3 +1,8 @@
+// The release build of this crate monomorphizes every page's view type together;
+// the deepest ones (finding detail, checklist rows) exceed rustc's default limit
+// of 128 ("queries overflow the depth limit", E0275).
+#![recursion_limit = "256"]
+
 mod api_routes;
 
 use std::path::PathBuf;

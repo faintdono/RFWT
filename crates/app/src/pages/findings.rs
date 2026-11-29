@@ -1380,6 +1380,10 @@ pub fn FindingPage() -> impl IntoView {
                     <nav class="breadcrumb" aria-label="Breadcrumb">
                         <a href=format!("/engagements/{eid}/findings")>"Findings"</a>
                     </nav>
+                    // The header, main column and aside are each erased to AnyView:
+                    // as one static type this page overflows rustc's query depth
+                    // limit in the release build of rfwt-server.
+                    {view! {
                     <header class="page-header finding-header">
                         <div class="page-title">
                             <div class="finding-title-row">
@@ -1436,11 +1440,13 @@ pub fn FindingPage() -> impl IntoView {
                                 }
                             })}
                     </header>
+                    }.into_any()}
                     {move || {
                         matches!(update.value().get(), Some(Ok(_)))
                             .then(|| view! { <p class="form-ok finding-saved-banner" role="status">"Finding saved."</p> })
                     }}
                     <div class="detail-layout">
+                        {view! {
                         <div class="detail-main">
                             {role
                                 .can_contribute()
@@ -1589,6 +1595,8 @@ pub fn FindingPage() -> impl IntoView {
                                     }
                                 })}
                         </div>
+                        }.into_any()}
+                        {view! {
                         <aside class="detail-aside" aria-label="Finding details">
                             <dl class="meta-list">
                                 <div>
@@ -1661,6 +1669,7 @@ pub fn FindingPage() -> impl IntoView {
                                     }
                                 })}
                         </aside>
+                        }.into_any()}
                     </div>
                 }
                     .into_any()
