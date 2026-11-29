@@ -326,7 +326,9 @@ fn build_category_axes(checklist: &[ChecklistEntry]) -> Vec<RadarAxis> {
         let rest = groups.split_off(7);
         let (t, all, f) = rest
             .into_iter()
-            .fold((0, 0, 0), |(t, a, f), (_, ti, ai, fi)| (t + ti, a + ai, f + fi));
+            .fold((0, 0, 0), |(t, a, f), (_, ti, ai, fi)| {
+                (t + ti, a + ai, f + fi)
+            });
         groups.push(("Other".to_owned(), t, all, f));
     }
     groups
@@ -480,10 +482,7 @@ enum RadarMode {
 }
 
 #[component]
-fn EngagementRadar(
-    categories: Vec<RadarAxis>,
-    posture: Vec<RadarAxis>,
-) -> impl IntoView {
+fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl IntoView {
     let has_category_polygon = categories.len() >= 3;
     let mode = RwSignal::new(if has_category_polygon {
         RadarMode::Categories
@@ -734,7 +733,10 @@ pub fn OverviewPage() -> impl IntoView {
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let members = Resource::new(move || id.get(), |id| with_id(id, list_members));
     // Newest first; the overview shows the last few and links to the full log.
-    let activity = Resource::new(move || id.get(), |id| with_id(id, |id| list_activity(id, None)));
+    let activity = Resource::new(
+        move || id.get(),
+        |id| with_id(id, |id| list_activity(id, None)),
+    );
 
     view! {
         <Suspense fallback=Loading>

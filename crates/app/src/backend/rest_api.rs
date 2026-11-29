@@ -130,20 +130,21 @@ pub async fn list_engagements(
     token: &AuthenticatedToken,
 ) -> Result<Vec<ApiEngagementSummary>, AppError> {
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(i64, String, String, String, String, String, String, i64)> =
-        if let Some(eid) = token.engagement_id {
-            sqlx::query_as(
-                "SELECT e.id, e.name, e.client, e.kind, e.starts_on, e.ends_on, e.status,
+    let rows: Vec<(i64, String, String, String, String, String, String, i64)> = if let Some(eid) =
+        token.engagement_id
+    {
+        sqlx::query_as(
+            "SELECT e.id, e.name, e.client, e.kind, e.starts_on, e.ends_on, e.status,
                         (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = e.id)
                  FROM engagements e
                  WHERE e.id = ?
                  ORDER BY e.id DESC",
-            )
-            .bind(eid)
-            .fetch_all(pool)
-            .await?
-        } else {
-            sqlx::query_as(
+        )
+        .bind(eid)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as(
                 "SELECT e.id, e.name, e.client, e.kind, e.starts_on, e.ends_on, e.status,
                         (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = e.id)
                  FROM engagements e
@@ -151,7 +152,7 @@ pub async fn list_engagements(
             )
             .fetch_all(pool)
             .await?
-        };
+    };
 
     Ok(rows
         .into_iter()
@@ -433,8 +434,10 @@ pub async fn create_finding(
     ensure_engagement_exists(pool, engagement_id).await?;
 
     let title = required("Title", &input.title, 300)?;
-    let severity = Severity::from_key(&input.severity.trim().to_ascii_lowercase())
-        .ok_or_else(|| AppError::invalid("Unknown severity (use critical, high, medium, low, or info)."))?;
+    let severity =
+        Severity::from_key(&input.severity.trim().to_ascii_lowercase()).ok_or_else(|| {
+            AppError::invalid("Unknown severity (use critical, high, medium, low, or info).")
+        })?;
     let target = limit("Target", input.target.trim(), 2_000)?;
     let description = limit("Description", &input.description, 100_000)?;
     let impact = limit("Impact", &input.impact, 50_000)?;
@@ -752,10 +755,7 @@ pub async fn update_checklist_item(
         engagement_id,
         &actor,
         "checklist.updated",
-        format!(
-            "Updated checklist item {item_ref} ({})",
-            new_status.label()
-        ),
+        format!("Updated checklist item {item_ref} ({})", new_status.label()),
     )
     .await?;
     Ok(())
@@ -790,9 +790,7 @@ pub async fn add_oplog_entry(
                 .fetch_optional(pool)
                 .await?;
         if found.is_none() {
-            return Err(AppError::invalid(
-                "That finding is not on this engagement.",
-            ));
+            return Err(AppError::invalid("That finding is not on this engagement."));
         }
     }
     let destination = limit("Destination", input.destination.trim(), 500)?;
@@ -909,7 +907,9 @@ pub async fn list_finding_library(pool: &SqlitePool) -> Result<Vec<FindingTempla
     Ok(out)
 }
 
-pub async fn list_checklist_templates(pool: &SqlitePool) -> Result<Vec<ChecklistTemplate>, AppError> {
+pub async fn list_checklist_templates(
+    pool: &SqlitePool,
+) -> Result<Vec<ChecklistTemplate>, AppError> {
     let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
         "SELECT t.id, t.name, t.engagement_type,
                 (SELECT COUNT(*) FROM checklist_template_items i WHERE i.template_id = t.id)
@@ -920,12 +920,14 @@ pub async fn list_checklist_templates(pool: &SqlitePool) -> Result<Vec<Checklist
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, engagement_type, item_count)| ChecklistTemplate {
-            id,
-            name,
-            engagement_type,
-            item_count,
-        })
+        .map(
+            |(id, name, engagement_type, item_count)| ChecklistTemplate {
+                id,
+                name,
+                engagement_type,
+                item_count,
+            },
+        )
         .collect())
 }
 
@@ -1057,7 +1059,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(f.cvss_vector, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N");
+        assert_eq!(
+            f.cvss_vector,
+            "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+        );
 
         let ev = add_text_evidence(
             &pool,

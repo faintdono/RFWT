@@ -112,7 +112,8 @@ pub async fn authenticate_bearer(
     .fetch_optional(pool)
     .await?;
 
-    let (id, name, scope_key, engagement_id, creator_user_id) = row.ok_or(AppError::Unauthorized)?;
+    let (id, name, scope_key, engagement_id, creator_user_id) =
+        row.ok_or(AppError::Unauthorized)?;
     let scope = TokenScope::from_key(&scope_key).ok_or(AppError::Internal)?;
 
     // Best-effort last_used_at update.
@@ -332,9 +333,16 @@ mod tests {
     #[tokio::test]
     async fn token_lifecycle_and_scoping() {
         let pool = pool().await;
-        let created = create(&pool, 1, "MCP Client", TokenScope::ReadWrite, Some(1), Some(30))
-            .await
-            .unwrap();
+        let created = create(
+            &pool,
+            1,
+            "MCP Client",
+            TokenScope::ReadWrite,
+            Some(1),
+            Some(30),
+        )
+        .await
+        .unwrap();
         assert!(created.token.starts_with(TOKEN_PREFIX));
         assert_eq!(created.token.len(), TOKEN_PREFIX.len() + TOKEN_HEX_LEN);
         assert!(created.expires_at.is_some());

@@ -3,7 +3,9 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use super::{Avatar, ConfirmDelete, Loading, error_view, form_status, use_engagement, use_id, with_id};
+use super::{
+    Avatar, ConfirmDelete, Loading, error_view, form_status, use_engagement, use_id, with_id,
+};
 use crate::{
     api::*,
     model::{CurrentUser, FindingSummary, OplogEntry, Role},
@@ -222,7 +224,11 @@ fn OplogRow(
 
     let delete_label = format!("Delete the entry logged {date} {time} by {}", e.operator);
     let output_lines = e.output.lines().count();
-    let output_label = if output_lines == 1 { "1 line".to_owned() } else { format!("{output_lines} lines") };
+    let output_label = if output_lines == 1 {
+        "1 line".to_owned()
+    } else {
+        format!("{output_lines} lines")
+    };
 
     view! {
         <li class="oplog-entry">

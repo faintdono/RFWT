@@ -339,9 +339,7 @@ fn FocusFirst(children: Children) -> impl IntoView {
     let wrap = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
         if let Some(el) = wrap.get()
-            && let Ok(Some(field)) = el.query_selector(
-                "input:not([type=hidden]), select, textarea",
-            )
+            && let Ok(Some(field)) = el.query_selector("input:not([type=hidden]), select, textarea")
         {
             use leptos::wasm_bindgen::JsCast;
             if let Ok(field) = field.dyn_into::<leptos::web_sys::HtmlElement>() {

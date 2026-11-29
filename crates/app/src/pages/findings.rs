@@ -116,13 +116,14 @@ fn shown_findings(
         severity_rank(a.severity).cmp(&severity_rank(b.severity))
     };
     // Scored rows first, highest score first.
-    let by_score = |a: &FindingSummary, b: &FindingSummary| {
-        match (cvss_score(&a.cvss_vector), cvss_score(&b.cvss_vector)) {
-            (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }
+    let by_score = |a: &FindingSummary, b: &FindingSummary| match (
+        cvss_score(&a.cvss_vector),
+        cvss_score(&b.cvss_vector),
+    ) {
+        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
     };
     // Timestamps are ISO 8601, so text order is time order.
     let by_updated = |a: &FindingSummary, b: &FindingSummary| b.updated_at.cmp(&a.updated_at);
@@ -172,305 +173,305 @@ pub fn FindingsPage() -> impl IntoView {
     });
 
     view! {
-            <Suspense fallback=Loading>
-                {move || Suspend::new(async move {
-                    let (e, items) = match (engagement.await, findings.await) {
-                        (Ok(e), Ok(f)) => (e, f),
-                        (Err(err), _) | (_, Err(err)) => return error_view(err),
-                    };
-                    let entries = StoredValue::new(library.await.unwrap_or_default());
-                    let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
-                    let eid = e.id;
-                    let can_contribute = e.role.can_contribute();
-                    let total = items.len();
-                    let evidence_total: i64 = items.iter().map(|f| f.evidence_count).sum();
-                    let latest = items.iter().map(|f| f.updated_at.clone()).max();
-                    let counts: Vec<(Severity, i64)> = Severity::ALL
-                        .iter()
-                        .map(|s| {
-                            let n = items.iter().filter(|f| f.severity == *s).count();
-                            (*s, i64::try_from(n).unwrap_or(i64::MAX))
-                        })
-                        .collect();
-                    let rows = StoredValue::new(items);
-                    let shown = Memo::new(move |_| {
-                        rows.with_value(|list| {
-                            shown_findings(list, &query.get(), severity_filter.get(), sort.get())
-                        })
-                    });
-                    view! {
-                        <Title text=format!("Findings | {} | RFWT", e.name)/>
-                        <header class="page-header">
-                            <div class="page-title">
-                                <h1>"Findings"</h1>
-                                <p class="page-meta">
-                                    <span class="num">{total}</span>
-                                    {if total == 1 { " finding" } else { " findings" }}
-                                    " · "
-                                    <span class="num">{evidence_total}</span>
-                                    {if evidence_total == 1 { " evidence item" } else { " evidence items" }}
-                                    {latest
-                                        .map(|t| {
-                                            view! {
-                                                " · updated "
-                                                <span class="num mono">{t}</span>
-                                            }
-                                        })}
-                                </p>
-                            </div>
-                            {can_contribute
-                                .then(|| {
-                                    view! {
-                                        <div class="page-actions">
-                                            <button
-                                                type="button"
-                                                class="btn primary"
-                                                id="new-finding-toggle"
-                                                aria-controls="new-finding"
-                                                aria-expanded=move || creating.get().to_string()
-                                                on:click=move |_| creating.update(|open| *open = !*open)
-                                            >
-                                                "New finding"
-                                            </button>
-                                        </div>
-                                    }
-                                })}
-                        </header>
+        <Suspense fallback=Loading>
+            {move || Suspend::new(async move {
+                let (e, items) = match (engagement.await, findings.await) {
+                    (Ok(e), Ok(f)) => (e, f),
+                    (Err(err), _) | (_, Err(err)) => return error_view(err),
+                };
+                let entries = StoredValue::new(library.await.unwrap_or_default());
+                let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
+                let eid = e.id;
+                let can_contribute = e.role.can_contribute();
+                let total = items.len();
+                let evidence_total: i64 = items.iter().map(|f| f.evidence_count).sum();
+                let latest = items.iter().map(|f| f.updated_at.clone()).max();
+                let counts: Vec<(Severity, i64)> = Severity::ALL
+                    .iter()
+                    .map(|s| {
+                        let n = items.iter().filter(|f| f.severity == *s).count();
+                        (*s, i64::try_from(n).unwrap_or(i64::MAX))
+                    })
+                    .collect();
+                let rows = StoredValue::new(items);
+                let shown = Memo::new(move |_| {
+                    rows.with_value(|list| {
+                        shown_findings(list, &query.get(), severity_filter.get(), sort.get())
+                    })
+                });
+                view! {
+                    <Title text=format!("Findings | {} | RFWT", e.name)/>
+                    <header class="page-header">
+                        <div class="page-title">
+                            <h1>"Findings"</h1>
+                            <p class="page-meta">
+                                <span class="num">{total}</span>
+                                {if total == 1 { " finding" } else { " findings" }}
+                                " · "
+                                <span class="num">{evidence_total}</span>
+                                {if evidence_total == 1 { " evidence item" } else { " evidence items" }}
+                                {latest
+                                    .map(|t| {
+                                        view! {
+                                            " · updated "
+                                            <span class="num mono">{t}</span>
+                                        }
+                                    })}
+                            </p>
+                        </div>
                         {can_contribute
                             .then(|| {
                                 view! {
-                                    <Show when=move || creating.get()>
-                                        <section
-                                            id="new-finding"
-                                            node_ref=new_panel
-                                            class="section panel-static new-finding"
-                                            aria-labelledby="new-finding-h"
+                                    <div class="page-actions">
+                                        <button
+                                            type="button"
+                                            class="btn primary"
+                                            id="new-finding-toggle"
+                                            aria-controls="new-finding"
+                                            aria-expanded=move || creating.get().to_string()
+                                            on:click=move |_| creating.update(|open| *open = !*open)
                                         >
-                                            <h2 id="new-finding-h">"New finding"</h2>
-                                            <ActionForm action=create>
-                                                <input type="hidden" name="id" value=eid/>
-                                                {entries
-                                                    .with_value(|list| !list.is_empty())
-                                                    .then(|| {
-                                                        view! {
-                                                            // No name: picking an entry fills the form and is not submitted.
-                                                            <div class="field library-pick">
-                                                                <label for="f-library">"Start from"</label>
-                                                                <select
-                                                                    id="f-library"
-                                                                    aria-describedby="f-library-help"
-                                                                    on:change=move |ev| {
-                                                                        let chosen = event_target_value(&ev).parse::<i64>().ok();
-                                                                        let draft = chosen
-                                                                            .and_then(|tid| {
-                                                                                entries.with_value(|l| l.iter().find(|t| t.id == tid).cloned())
-                                                                            })
-                                                                            .map(Draft::from)
-                                                                            .unwrap_or_default();
-                                                                        seed.set((chosen.unwrap_or(0), draft));
-                                                                    }
-                                                                >
-                                                                    <option value="">"A blank finding"</option>
-                                                                    <optgroup label="Finding library">
-                                                                        {entries
-                                                                            .get_value()
-                                                                            .into_iter()
-                                                                            .map(|t| {
-                                                                                view! {
-                                                                                    <option value=t.id selected=move || seed.with(|(id, _)| *id == t.id)>
-                                                                                        {t.title}
-                                                                                    </option>
-                                                                                }
-                                                                            })
-                                                                            .collect_view()}
-                                                                    </optgroup>
-                                                                </select>
-                                                                <p id="f-library-help" class="help">
-                                                                    "Copies an approved write-up into the form. Editing it here never changes the library."
-                                                                </p>
-                                                            </div>
-                                                        }
-                                                    })}
-                                                {move || {
-                                                    let draft = seed.get().1;
-                                                    view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
-                                                }}
-                                                {form_status(create.value(), None)}
-                                                <div class="finding-form-actions">
-                                                    <button
-                                                        class="btn primary"
-                                                        type="submit"
-                                                        disabled=move || create.pending().get()
-                                                        aria-busy=move || create.pending().get().to_string()
-                                                    >
-                                                        {move || if create.pending().get() { "Creating…" } else { "Create finding" }}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="btn"
-                                                        on:click=move |_| {
-                                                            creating.set(false);
-                                                            focus_id("new-finding-toggle");
-                                                        }
-                                                    >
-                                                        "Cancel"
-                                                    </button>
-                                                </div>
-                                            </ActionForm>
-                                        </section>
-                                    </Show>
+                                            "New finding"
+                                        </button>
+                                    </div>
                                 }
                             })}
-                        {if total == 0 {
+                    </header>
+                    {can_contribute
+                        .then(|| {
                             view! {
-                                <div class="empty">
-                                    <h2>"No findings yet"</h2>
-                                    <p class="muted">
-                                        {if can_contribute {
-                                            "Choose New finding to record the first one, then attach HTTP requests, tool output or screenshots to it."
-                                        } else {
-                                            "Findings recorded by the team appear here."
-                                        }}
-                                    </p>
-                                </div>
-                            }
-                                .into_any()
-                        } else {
-                            view! {
-                                <SeverityStrip counts=counts show_total=true/>
-                                <div class="toolbar" role="search" aria-label="Filter findings">
-                                    <input
-                                        class="toolbar-search"
-                                        type="search"
-                                        aria-label="Search findings by title or target"
-                                        placeholder="Search findings, targets…"
-                                        autocomplete="off"
-                                        spellcheck="false"
-                                        prop:value=move || query.get()
-                                        on:input=move |ev| query.set(event_target_value(&ev))
-                                    />
-                                    <select
-                                        class="toolbar-select"
-                                        aria-label="Filter by severity"
-                                        prop:value=move || severity_filter.get().map_or("", Severity::key)
-                                        on:change=move |ev| {
-                                            severity_filter.set(Severity::from_key(&event_target_value(&ev)));
-                                        }
+                                <Show when=move || creating.get()>
+                                    <section
+                                        id="new-finding"
+                                        node_ref=new_panel
+                                        class="section panel-static new-finding"
+                                        aria-labelledby="new-finding-h"
                                     >
-                                        <option value="">"Severity: All"</option>
-                                        {Severity::ALL
-                                            .iter()
-                                            .map(|s| {
-                                                view! {
-                                                    <option value=s.key()>{format!("Severity: {}", s.label())}</option>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </select>
-                                    <select
-                                        class="toolbar-select"
-                                        aria-label="Sort findings"
-                                        prop:value=move || sort.get().key()
-                                        on:change=move |ev| sort.set(SortKey::from_key(&event_target_value(&ev)))
-                                    >
-                                        {SortKey::ALL
-                                            .into_iter()
-                                            .map(|k| view! { <option value=k.key()>{k.label()}</option> })
-                                            .collect_view()}
-                                    </select>
-                                    <span class="toolbar-count" role="status">
-                                        {move || format!("Showing {} of {total}", shown.with(Vec::len))}
-                                    </span>
-                                </div>
-                                {move || {
-                                    if shown.with(Vec::is_empty) {
-                                        view! {
-                                            <div class="empty findings-no-match">
-                                                <h2>"No findings match"</h2>
-                                                <p class="muted">
-                                                    "Nothing matches the current search and severity filter."
-                                                </p>
+                                        <h2 id="new-finding-h">"New finding"</h2>
+                                        <ActionForm action=create>
+                                            <input type="hidden" name="id" value=eid/>
+                                            {entries
+                                                .with_value(|list| !list.is_empty())
+                                                .then(|| {
+                                                    view! {
+                                                        // No name: picking an entry fills the form and is not submitted.
+                                                        <div class="field library-pick">
+                                                            <label for="f-library">"Start from"</label>
+                                                            <select
+                                                                id="f-library"
+                                                                aria-describedby="f-library-help"
+                                                                on:change=move |ev| {
+                                                                    let chosen = event_target_value(&ev).parse::<i64>().ok();
+                                                                    let draft = chosen
+                                                                        .and_then(|tid| {
+                                                                            entries.with_value(|l| l.iter().find(|t| t.id == tid).cloned())
+                                                                        })
+                                                                        .map(Draft::from)
+                                                                        .unwrap_or_default();
+                                                                    seed.set((chosen.unwrap_or(0), draft));
+                                                                }
+                                                            >
+                                                                <option value="">"A blank finding"</option>
+                                                                <optgroup label="Finding library">
+                                                                    {entries
+                                                                        .get_value()
+                                                                        .into_iter()
+                                                                        .map(|t| {
+                                                                            view! {
+                                                                                <option value=t.id selected=move || seed.with(|(id, _)| *id == t.id)>
+                                                                                    {t.title}
+                                                                                </option>
+                                                                            }
+                                                                        })
+                                                                        .collect_view()}
+                                                                </optgroup>
+                                                            </select>
+                                                            <p id="f-library-help" class="help">
+                                                                "Copies an approved write-up into the form. Editing it here never changes the library."
+                                                            </p>
+                                                        </div>
+                                                    }
+                                                })}
+                                            {move || {
+                                                let draft = seed.get().1;
+                                                view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
+                                            }}
+                                            {form_status(create.value(), None)}
+                                            <div class="finding-form-actions">
+                                                <button
+                                                    class="btn primary"
+                                                    type="submit"
+                                                    disabled=move || create.pending().get()
+                                                    aria-busy=move || create.pending().get().to_string()
+                                                >
+                                                    {move || if create.pending().get() { "Creating…" } else { "Create finding" }}
+                                                </button>
                                                 <button
                                                     type="button"
                                                     class="btn"
                                                     on:click=move |_| {
-                                                        query.set(String::new());
-                                                        severity_filter.set(None);
+                                                        creating.set(false);
+                                                        focus_id("new-finding-toggle");
                                                     }
                                                 >
-                                                    "Clear filters"
+                                                    "Cancel"
                                                 </button>
                                             </div>
-                                        }
-                                            .into_any()
-                                    } else {
-                                        let order = sort.get();
-                                        let aria_sort = move |k: SortKey| (order == k).then_some("descending");
-                                        view! {
-                                            <div class="table-wrap" tabindex="0" role="region" aria-label="Findings">
-                                                <table class="data-table findings-table">
-                                                    <thead>
-                                                        <tr>
-                                                            <th scope="col" class="col-severity" aria-sort=aria_sort(SortKey::Severity)>
-                                                                "Severity"
-                                                            </th>
-                                                            <th scope="col" class="num col-cvss" aria-sort=aria_sort(SortKey::Cvss)>
-                                                                "Score"
-                                                            </th>
-                                                            <th scope="col">"Finding"</th>
-                                                            <th scope="col" class="col-target">"Target"</th>
-                                                            <th scope="col" class="num col-evidence">"Evidence"</th>
-                                                            <th scope="col" class="col-updated" aria-sort=aria_sort(SortKey::Updated)>
-                                                                "Updated"
-                                                            </th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody>
-                                                        {shown
-                                                            .get()
-                                                            .into_iter()
-                                                            .map(|f| {
-                                                                let href = format!("/engagements/{eid}/findings/{}", f.id);
-                                                                let score = score_cell(&f.cvss_vector);
-                                                                let target = f.target.clone();
-                                                                let evidence = if f.evidence_count == 0 {
-                                                                    view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
-                                                                } else {
-                                                                    view! { <span class="mono">{f.evidence_count}</span> }.into_any()
-                                                                };
-                                                                view! {
-                                                                    <tr>
-                                                                        <td class="cell-severity" data-label="Severity">
-                                                                            <SeverityTag severity=f.severity/>
-                                                                        </td>
-                                                                        <td class="mono num cell-cvss" data-label="Score">{score}</td>
-                                                                        <th scope="row" class="finding-title-cell">
-                                                                            <a href=href>{f.title}</a>
-                                                                        </th>
-                                                                        <td class="mono muted cell-clip cell-target" data-label="Target" title=target>
-                                                                            {f.target}
-                                                                        </td>
-                                                                        <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
-                                                                        <td class="mono muted cell-updated" data-label="Updated">{f.updated_at}</td>
-                                                                    </tr>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        }
-                                            .into_any()
-                                    }
-                                }}
+                                        </ActionForm>
+                                    </section>
+                                </Show>
                             }
-                                .into_any()
-                        }}
-                    }
-                        .into_any()
-                })}
-            </Suspense>
-        }
+                        })}
+                    {if total == 0 {
+                        view! {
+                            <div class="empty">
+                                <h2>"No findings yet"</h2>
+                                <p class="muted">
+                                    {if can_contribute {
+                                        "Choose New finding to record the first one, then attach HTTP requests, tool output or screenshots to it."
+                                    } else {
+                                        "Findings recorded by the team appear here."
+                                    }}
+                                </p>
+                            </div>
+                        }
+                            .into_any()
+                    } else {
+                        view! {
+                            <SeverityStrip counts=counts show_total=true/>
+                            <div class="toolbar" role="search" aria-label="Filter findings">
+                                <input
+                                    class="toolbar-search"
+                                    type="search"
+                                    aria-label="Search findings by title or target"
+                                    placeholder="Search findings, targets…"
+                                    autocomplete="off"
+                                    spellcheck="false"
+                                    prop:value=move || query.get()
+                                    on:input=move |ev| query.set(event_target_value(&ev))
+                                />
+                                <select
+                                    class="toolbar-select"
+                                    aria-label="Filter by severity"
+                                    prop:value=move || severity_filter.get().map_or("", Severity::key)
+                                    on:change=move |ev| {
+                                        severity_filter.set(Severity::from_key(&event_target_value(&ev)));
+                                    }
+                                >
+                                    <option value="">"Severity: All"</option>
+                                    {Severity::ALL
+                                        .iter()
+                                        .map(|s| {
+                                            view! {
+                                                <option value=s.key()>{format!("Severity: {}", s.label())}</option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <select
+                                    class="toolbar-select"
+                                    aria-label="Sort findings"
+                                    prop:value=move || sort.get().key()
+                                    on:change=move |ev| sort.set(SortKey::from_key(&event_target_value(&ev)))
+                                >
+                                    {SortKey::ALL
+                                        .into_iter()
+                                        .map(|k| view! { <option value=k.key()>{k.label()}</option> })
+                                        .collect_view()}
+                                </select>
+                                <span class="toolbar-count" role="status">
+                                    {move || format!("Showing {} of {total}", shown.with(Vec::len))}
+                                </span>
+                            </div>
+                            {move || {
+                                if shown.with(Vec::is_empty) {
+                                    view! {
+                                        <div class="empty findings-no-match">
+                                            <h2>"No findings match"</h2>
+                                            <p class="muted">
+                                                "Nothing matches the current search and severity filter."
+                                            </p>
+                                            <button
+                                                type="button"
+                                                class="btn"
+                                                on:click=move |_| {
+                                                    query.set(String::new());
+                                                    severity_filter.set(None);
+                                                }
+                                            >
+                                                "Clear filters"
+                                            </button>
+                                        </div>
+                                    }
+                                        .into_any()
+                                } else {
+                                    let order = sort.get();
+                                    let aria_sort = move |k: SortKey| (order == k).then_some("descending");
+                                    view! {
+                                        <div class="table-wrap" tabindex="0" role="region" aria-label="Findings">
+                                            <table class="data-table findings-table">
+                                                <thead>
+                                                    <tr>
+                                                        <th scope="col" class="col-severity" aria-sort=aria_sort(SortKey::Severity)>
+                                                            "Severity"
+                                                        </th>
+                                                        <th scope="col" class="num col-cvss" aria-sort=aria_sort(SortKey::Cvss)>
+                                                            "Score"
+                                                        </th>
+                                                        <th scope="col">"Finding"</th>
+                                                        <th scope="col" class="col-target">"Target"</th>
+                                                        <th scope="col" class="num col-evidence">"Evidence"</th>
+                                                        <th scope="col" class="col-updated" aria-sort=aria_sort(SortKey::Updated)>
+                                                            "Updated"
+                                                        </th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {shown
+                                                        .get()
+                                                        .into_iter()
+                                                        .map(|f| {
+                                                            let href = format!("/engagements/{eid}/findings/{}", f.id);
+                                                            let score = score_cell(&f.cvss_vector);
+                                                            let target = f.target.clone();
+                                                            let evidence = if f.evidence_count == 0 {
+                                                                view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                                            } else {
+                                                                view! { <span class="mono">{f.evidence_count}</span> }.into_any()
+                                                            };
+                                                            view! {
+                                                                <tr>
+                                                                    <td class="cell-severity" data-label="Severity">
+                                                                        <SeverityTag severity=f.severity/>
+                                                                    </td>
+                                                                    <td class="mono num cell-cvss" data-label="Score">{score}</td>
+                                                                    <th scope="row" class="finding-title-cell">
+                                                                        <a href=href>{f.title}</a>
+                                                                    </th>
+                                                                    <td class="mono muted cell-clip cell-target" data-label="Target" title=target>
+                                                                        {f.target}
+                                                                    </td>
+                                                                    <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
+                                                                    <td class="mono muted cell-updated" data-label="Updated">{f.updated_at}</td>
+                                                                </tr>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    }
+                                        .into_any()
+                                }
+                            }}
+                        }
+                            .into_any()
+                    }}
+                }
+                    .into_any()
+            })}
+        </Suspense>
+    }
 }
 
 /// Starting values for [`FindingFields`]: an existing finding, a library
@@ -599,7 +600,8 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         Some(Ok(c)) => c.rating.map(Severity::key),
         _ => None,
     };
-    let score_status = move || match scored.get() {
+    let score_status = move || {
+        match scored.get() {
         None => view! {
             <p id="f-cvss-help" class="help">
                 "Optional. Pick a calculator above to compute a CVSS or risk score."
@@ -634,6 +636,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
             }
             .into_any(),
         },
+    }
     };
 
     let set_cvss = move |f: fn(&mut CvssMetrics, char), ch: char| {

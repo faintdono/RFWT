@@ -55,10 +55,7 @@ pub fn router() -> Router<ServerState> {
         .route("/api/v1/engagements/{id}/activity", get(list_activity))
         .route("/api/v1/library", get(list_library))
         .route("/api/v1/checklists", get(list_checklist_templates))
-        .route(
-            "/mcp",
-            post(mcp_post).get(mcp_get).delete(mcp_delete),
-        )
+        .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
 }
 
 fn api_error(err: AppError) -> Response {
@@ -397,11 +394,7 @@ async fn list_checklist_templates(
 // MCP Streamable HTTP handlers -----------------------------------------------
 
 /// `POST /mcp`: stateless MCP Streamable HTTP JSON-RPC 2.0 endpoint.
-async fn mcp_post(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
+async fn mcp_post(State(state): State<ServerState>, headers: HeaderMap, body: String) -> Response {
     let tok = match auth(&state.app, &headers).await {
         Ok(t) => t,
         Err(e) => return api_error(e),

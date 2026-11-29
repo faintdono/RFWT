@@ -97,7 +97,11 @@ pub fn EngagementLayout() -> impl IntoView {
 pub fn SidebarUser(user: CurrentUser) -> impl IntoView {
     let session = expect_context::<Session>();
     let is_admin = user.is_admin;
-    let role_line = if is_admin { "Administrator".to_owned() } else { user.username.clone() };
+    let role_line = if is_admin {
+        "Administrator".to_owned()
+    } else {
+        user.username.clone()
+    };
 
     view! {
         <div class="sidebar-user">

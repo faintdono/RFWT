@@ -391,7 +391,10 @@ async fn handle_tool_call(
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return JsonRpcResponse::err(id, -32602, "Missing tool name.");
     };
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     let result = dispatch_tool(pool, token, name, &args).await;
     match result {
@@ -468,17 +471,16 @@ async fn dispatch_tool(
         }
         "export_engagement" => {
             let eid = req_i64("engagement_id")?;
-            let fmt = args
-                .get("format")
-                .and_then(Value::as_str)
-                .unwrap_or("json");
+            let fmt = args.get("format").and_then(Value::as_str).unwrap_or("json");
             match fmt {
                 "markdown" => rest_api::export_engagement_markdown(pool, token, eid).await,
                 "json" => {
                     let data = rest_api::export_engagement_json(pool, token, eid).await?;
                     to_json(&data)
                 }
-                _ => Err(AppError::invalid("Format must be \"json\" or \"markdown\".")),
+                _ => Err(AppError::invalid(
+                    "Format must be \"json\" or \"markdown\".",
+                )),
             }
         }
         "list_finding_library" => {
@@ -687,16 +689,24 @@ mod tests {
         );
 
         // Read-only token only sees read tools; read-write sees write tools too
-        let ro_tools = handle_message(&pool, &ro, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
-            .await
-            .unwrap()
-            .result
-            .unwrap();
-        let rw_tools = handle_message(&pool, &rw, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
-            .await
-            .unwrap()
-            .result
-            .unwrap();
+        let ro_tools = handle_message(
+            &pool,
+            &ro,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+        let rw_tools = handle_message(
+            &pool,
+            &rw,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
         assert!(
             rw_tools["tools"].as_array().unwrap().len()
                 > ro_tools["tools"].as_array().unwrap().len()
@@ -725,7 +735,12 @@ mod tests {
         .result
         .unwrap();
         assert_eq!(created["isError"], false);
-        assert!(created["content"][0]["text"].as_str().unwrap().contains("Invoice IDOR"));
+        assert!(
+            created["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invoice IDOR")
+        );
 
         // Resources list and read
         let res_list = handle_message(
