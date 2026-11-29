@@ -6,8 +6,8 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
-use super::{AppError, hex};
-use crate::model::EvidenceOwner;
+use super::{AppError, evidence, hex};
+use crate::model::{EvidenceKind, EvidenceOwner};
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
@@ -51,18 +51,21 @@ fn random_name() -> Result<String, AppError> {
     Ok(hex(&raw))
 }
 
-/// Validates and stores an uploaded screenshot as evidence on a finding.
-/// The caller must already have authorized the user for the finding's engagement.
-/// Returns the file's SHA-256.
+/// Validates and stores an uploaded screenshot as evidence on `owner`. An
+/// identical image already on the engagement is linked instead of stored
+/// again. The caller must already have authorized the user for the engagement
+/// and checked that `owner` is on it.
+#[allow(clippy::too_many_arguments)]
 pub async fn store_screenshot(
     pool: &SqlitePool,
     files_dir: &Path,
+    engagement_id: i64,
     owner: EvidenceOwner,
     user_id: i64,
     title: &str,
     original_name: &str,
     bytes: &[u8],
-) -> Result<String, AppError> {
+) -> Result<evidence::Saved, AppError> {
     if bytes.is_empty() {
         return Err(AppError::invalid("Choose a file to upload."));
     }
@@ -74,30 +77,38 @@ pub async fn store_screenshot(
     let title = super::required("Title", title, 300)?;
 
     let digest = sha256_hex(bytes);
+    if let Some((id, created_at)) =
+        evidence::find_same(pool, engagement_id, EvidenceKind::Screenshot, &digest).await?
+    {
+        evidence::link(pool, id, owner, user_id).await?;
+        return Ok(evidence::Saved {
+            id,
+            sha256: digest,
+            created_at,
+            reused: true,
+        });
+    }
     let file_name = random_name()?;
     tokio::fs::create_dir_all(files_dir).await?;
     let path = files_dir.join(&file_name);
     tokio::fs::write(&path, bytes).await?;
 
-    let inserted = sqlx::query(
-        "INSERT INTO evidence (finding_id, checklist_item_id, kind, title, file_name, original_name, mime, sha256, created_by)
-         VALUES (?, ?, 'screenshot', ?, ?, ?, ?, ?, ?)",
+    let saved = evidence::add_file(
+        pool,
+        engagement_id,
+        owner,
+        &title,
+        &file_name,
+        &display_name(original_name),
+        mime,
+        &digest,
+        user_id,
     )
-    .bind(owner_columns(owner).0)
-    .bind(owner_columns(owner).1)
-    .bind(title)
-    .bind(&file_name)
-    .bind(display_name(original_name))
-    .bind(mime)
-    .bind(&digest)
-    .bind(user_id)
-    .execute(pool)
     .await;
-    if let Err(e) = inserted {
+    if saved.is_err() {
         let _ = tokio::fs::remove_file(&path).await;
-        return Err(e.into());
     }
-    Ok(digest)
+    saved
 }
 
 /// (finding_id, checklist_item_id) column values for an owner.

@@ -455,7 +455,19 @@ fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, AppError> {
         sha256,
         created_by,
         created_at,
+        links: Vec::new(),
     })
+}
+
+/// Fills in where each piece of evidence is linked.
+#[cfg(feature = "ssr")]
+async fn attach_links(pool: &sqlx::SqlitePool, evidence: &mut [Evidence]) -> Result<(), AppError> {
+    let ids: Vec<i64> = evidence.iter().map(|e| e.id).collect();
+    let mut links = backend::evidence::links_of(pool, &ids).await?;
+    for e in evidence {
+        e.links = links.remove(&e.id).unwrap_or_default();
+    }
+    Ok(())
 }
 
 // Engagements --------------------------------------------------------------
@@ -553,6 +565,28 @@ pub async fn create_engagement(
     .await
 }
 
+/// Administrators can load the built-in OSCP-A sample engagement to demonstrate
+/// RFWT to pentesters. Idempotent: redirects to the existing one if present.
+#[server]
+pub async fn load_example_engagement() -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_admin().await?;
+        let id = match backend::example::seed_example_engagement(&state.pool, user.id).await? {
+            Some(id) => id,
+            None => {
+                let (id,): (i64,) = sqlx::query_as("SELECT id FROM engagements WHERE name = ?")
+                    .bind(backend::example::EXAMPLE_ENGAGEMENT_NAME)
+                    .fetch_one(&state.pool)
+                    .await?;
+                id
+            }
+        };
+        leptos_axum::redirect(&format!("/engagements/{id}"));
+        Ok(())
+    })
+    .await
+}
+
 #[server]
 pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
     run(async move {
@@ -623,6 +657,72 @@ pub async fn update_engagement(
             "Updated the engagement details",
         )
         .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Deletes an engagement for good: findings, evidence and stored files,
+/// checklists, comments, the operation log, members and engagement-scoped API
+/// tokens. PMs only, and only when `confirm_name` matches the engagement's
+/// name. The engagement row stays as a tombstone so the append-only activity
+/// log keeps its record, ending with who deleted the engagement.
+#[server]
+pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let (name,): (String,) =
+            sqlx::query_as("SELECT name FROM engagements WHERE id = ? AND deleted_at IS NULL")
+                .bind(id)
+                .fetch_one(&state.pool)
+                .await?;
+        if confirm_name.trim() != name.trim() {
+            return Err(AppError::invalid(
+                "Type the engagement name exactly as shown to confirm.",
+            ));
+        }
+        let mut tx = state.pool.begin().await?;
+        let files: Vec<(String,)> = sqlx::query_as(
+            "SELECT file_name FROM evidence WHERE engagement_id = ? AND file_name IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let count = |sql: &'static str| sqlx::query(sql).bind(id);
+        // Evidence links, checklist comments and item links go with these (ON DELETE CASCADE).
+        let evidence = count("DELETE FROM evidence WHERE engagement_id = ?").execute(&mut *tx).await?.rows_affected();
+        let findings = count("DELETE FROM findings WHERE engagement_id = ?").execute(&mut *tx).await?.rows_affected();
+        count("DELETE FROM checklist_items WHERE engagement_id = ?").execute(&mut *tx).await?;
+        count("DELETE FROM oplog_entries WHERE engagement_id = ?").execute(&mut *tx).await?;
+        count("DELETE FROM members WHERE engagement_id = ?").execute(&mut *tx).await?;
+        count(
+            "UPDATE api_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE engagement_id = ? AND revoked_at IS NULL",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE engagements SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+                    deleted_by = ?, scope = '' WHERE id = ?",
+        )
+        .bind(user.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        backend::files::remove(&state.files_dir, files.into_iter().map(|(f,)| f)).await;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "engagement.deleted",
+            format!(
+                "Deleted the engagement \"{name}\" with {findings} findings, {evidence} pieces of evidence, its checklists and operation log"
+            ),
+        )
+        .await?;
+        leptos_axum::redirect("/");
         Ok(())
     })
     .await
@@ -973,7 +1073,7 @@ pub async fn list_findings(id: i64) -> Result<Vec<FindingSummary>, ServerFnError
         auth::authorize(&state.pool, &user, id, Need::Read).await?;
         let rows: Vec<FindingRow> = sqlx::query_as(
             "SELECT f.id, f.title, f.severity, f.target, f.checklist_ref,
-                    (SELECT COUNT(*) FROM evidence v WHERE v.finding_id = f.id), f.updated_at, f.cvss_vector
+                    (SELECT COUNT(*) FROM evidence_links l WHERE l.finding_id = f.id), f.updated_at, f.cvss_vector
              FROM findings f WHERE f.engagement_id = ?
              ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
                       WHEN 'low' THEN 3 ELSE 4 END, f.updated_at DESC",
@@ -1047,15 +1147,17 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256,
                         u.display_name, v.created_at
                  FROM evidence v JOIN users u ON u.id = v.created_by
-                 WHERE v.finding_id = ? ORDER BY v.id",
+                 JOIN evidence_links l ON l.evidence_id = v.id
+                 WHERE l.finding_id = ? ORDER BY l.id",
         )
         .bind(finding_id)
         .fetch_all(&state.pool)
         .await?;
-        let evidence = rows
+        let mut evidence = rows
             .into_iter()
             .map(evidence_from_row)
-            .collect::<Result<_, AppError>>()?;
+            .collect::<Result<Vec<_>, AppError>>()?;
+        attach_links(&state.pool, &mut evidence).await?;
         Ok(Finding {
             id: finding_id,
             title,
@@ -1089,10 +1191,16 @@ pub async fn create_finding(
     refs: String,
     cvss_vector: String,
     checklist_ref: String,
+    /// A checklist item whose evidence is linked to the new finding.
+    #[server(default)]
+    from_item: Option<i64>,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        if let Some(item) = from_item {
+            ensure_item(&state.pool, id, item).await?;
+        }
         let (finding_id,): (i64,) = sqlx::query_as(
             "INSERT INTO findings (engagement_id, title, severity, target, description, impact, remediation,
                                    refs, cvss_vector, checklist_ref, created_by)
@@ -1111,8 +1219,24 @@ pub async fn create_finding(
         .bind(user.id)
         .fetch_one(&state.pool)
         .await?;
-        leptos_axum::redirect(&format!("/engagements/{id}/findings/{finding_id}"));
         backend::activity::record(&state.pool, id, &user, "finding.created", format!("Created finding \"{}\"", title.trim())).await?;
+        if let Some(item) = from_item {
+            let linked = sqlx::query(
+                "INSERT OR IGNORE INTO evidence_links (evidence_id, finding_id, created_by)
+                 SELECT evidence_id, ?, ? FROM evidence_links WHERE checklist_item_id = ?",
+            )
+            .bind(finding_id)
+            .bind(user.id)
+            .bind(item)
+            .execute(&state.pool)
+            .await?
+            .rows_affected();
+            if linked > 0 {
+                let item = backend::activity::item_ref(&state.pool, item).await?;
+                backend::activity::record(&state.pool, id, &user, "evidence.linked", format!("Linked {linked} evidence from {item} to finding \"{}\"", title.trim())).await?;
+            }
+        }
+        leptos_axum::redirect(&format!("/engagements/{id}/findings/{finding_id}"));
         Ok(())
     })
     .await
@@ -1177,14 +1301,6 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
         let label = backend::activity::finding_title(&state.pool, finding_id).await?;
         let mut tx = state.pool.begin().await?;
-        let files: Vec<(String,)> = sqlx::query_as(
-            "SELECT v.file_name FROM evidence v JOIN findings f ON f.id = v.finding_id
-             WHERE f.id = ? AND f.engagement_id = ? AND v.file_name IS NOT NULL",
-        )
-        .bind(finding_id)
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
         let done = sqlx::query("DELETE FROM findings WHERE id = ? AND engagement_id = ?")
             .bind(finding_id)
             .bind(id)
@@ -1193,15 +1309,17 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
         if done.rows_affected() == 0 {
             return Err(AppError::NotFound);
         }
+        // Evidence also linked elsewhere stays; the rest goes with the finding.
+        let files = backend::evidence::prune(&mut *tx, id).await?;
         tx.commit().await?;
-        backend::files::remove(&state.files_dir, files.into_iter().map(|(f,)| f)).await;
+        backend::files::remove(&state.files_dir, files).await;
         leptos_axum::redirect(&format!("/engagements/{id}/findings"));
         backend::activity::record(
             &state.pool,
             id,
             &user,
             "finding.deleted",
-            format!("Deleted finding {label} and its evidence"),
+            format!("Deleted finding {label} and the evidence linked only to it"),
         )
         .await?;
         Ok(())
@@ -1211,7 +1329,27 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
 
 // Evidence -------------------------------------------------------------------
 
-/// Text evidence: an HTTP request/response pair, or tool output.
+/// The finding or checklist item named in a form, checked to be on engagement `id`.
+#[cfg(feature = "ssr")]
+async fn evidence_owner(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    finding_id: Option<i64>,
+    checklist_item_id: Option<i64>,
+) -> Result<EvidenceOwner, AppError> {
+    let owner = match (finding_id, checklist_item_id) {
+        (Some(f), None) => EvidenceOwner::Finding(f),
+        (None, Some(i)) => EvidenceOwner::ChecklistItem(i),
+        _ => return Err(AppError::invalid("Choose a finding or a checklist item.")),
+    };
+    if backend::files::owner_engagement(pool, owner).await? != id {
+        return Err(AppError::NotFound);
+    }
+    Ok(owner)
+}
+
+/// Text evidence: an HTTP request/response pair, or tool output. Content
+/// already on the engagement is linked here instead of stored twice.
 /// Screenshots are uploaded through `POST /upload` (multipart) instead.
 #[server]
 pub async fn add_text_evidence(
@@ -1227,14 +1365,7 @@ pub async fn add_text_evidence(
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
-        let owner = match (finding_id, checklist_item_id) {
-            (Some(f), None) => EvidenceOwner::Finding(f),
-            (None, Some(i)) => EvidenceOwner::ChecklistItem(i),
-            _ => return Err(AppError::invalid("Choose a finding or a checklist item.")),
-        };
-        if backend::files::owner_engagement(&state.pool, owner).await? != id {
-            return Err(AppError::NotFound);
-        }
+        let owner = evidence_owner(&state.pool, id, finding_id, checklist_item_id).await?;
         let kind = parse("evidence kind", &kind, EvidenceKind::from_key)?;
         if kind == EvidenceKind::Screenshot {
             return Err(AppError::invalid("Upload screenshots as files."));
@@ -1249,24 +1380,28 @@ pub async fn add_text_evidence(
         if body.trim().is_empty() {
             return Err(AppError::invalid("Content is required."));
         }
-        let digest = backend::files::sha256_hex(format!("{body}\n{body2}").as_bytes());
-        let summary = backend::activity::describe_evidence(kind.key(), title.trim(), &backend::activity::owner_label(&state.pool, owner).await?, &digest);
-        let (finding_id, checklist_item_id) = backend::files::owner_columns(owner);
-        sqlx::query(
-            "INSERT INTO evidence (finding_id, checklist_item_id, kind, title, body, body2, sha256, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        let title = required("Title", &title, 300)?;
+        let saved = backend::evidence::add_text(
+            &state.pool,
+            id,
+            owner,
+            kind,
+            &title,
+            &body,
+            &body2,
+            user.id,
         )
-        .bind(finding_id)
-        .bind(checklist_item_id)
-        .bind(kind.key())
-        .bind(required("Title", &title, 300)?)
-        .bind(body)
-        .bind(body2)
-        .bind(digest)
-        .bind(user.id)
-        .execute(&state.pool)
         .await?;
-        backend::activity::record(&state.pool, id, &user, "evidence.added", format!("Added {summary}")).await?;
+        let owner_label = backend::activity::owner_label(&state.pool, owner).await?;
+        let summary =
+            backend::activity::describe_evidence(kind.key(), &title, &owner_label, &saved.sha256);
+        let (action, verb) = if saved.reused {
+            ("evidence.linked", "Linked existing")
+        } else {
+            ("evidence.added", "Added")
+        };
+        backend::activity::record(&state.pool, id, &user, action, format!("{verb} {summary}"))
+            .await?;
         Ok(())
     })
     .await
@@ -1278,17 +1413,7 @@ pub async fn delete_evidence(id: i64, evidence_id: i64) -> Result<(), ServerFnEr
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
         let label = backend::activity::evidence_label(&state.pool, evidence_id).await?;
-        let file: Option<(Option<String>,)> = sqlx::query_as(
-            "DELETE FROM evidence WHERE id = ?1 AND (
-               finding_id IN (SELECT id FROM findings WHERE engagement_id = ?2)
-               OR checklist_item_id IN (SELECT id FROM checklist_items WHERE engagement_id = ?2))
-             RETURNING file_name",
-        )
-        .bind(evidence_id)
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
-        let (file,) = file.ok_or(AppError::NotFound)?;
+        let file = backend::evidence::delete(&state.pool, id, evidence_id).await?;
         backend::files::remove(&state.files_dir, file).await;
         backend::activity::record(
             &state.pool,
@@ -1298,6 +1423,144 @@ pub async fn delete_evidence(id: i64, evidence_id: i64) -> Result<(), ServerFnEr
             format!("Deleted {label}"),
         )
         .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Links evidence already on the engagement to a finding or checklist item.
+#[server]
+pub async fn link_evidence(
+    id: i64,
+    evidence_id: i64,
+    #[server(default)] finding_id: Option<i64>,
+    #[server(default)] checklist_item_id: Option<i64>,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let owner = evidence_owner(&state.pool, id, finding_id, checklist_item_id).await?;
+        if backend::evidence::engagement_of(&state.pool, evidence_id).await? != id {
+            return Err(AppError::NotFound);
+        }
+        if backend::evidence::link(&state.pool, evidence_id, owner, user.id).await? {
+            let label = backend::activity::evidence_label(&state.pool, evidence_id).await?;
+            let to = backend::activity::owner_label(&state.pool, owner).await?;
+            backend::activity::record(
+                &state.pool,
+                id,
+                &user,
+                "evidence.linked",
+                format!("Linked to {to}: {label}"),
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Removes evidence from one finding or checklist item. It stays wherever
+/// else it is linked; evidence linked only here can only be deleted (PMs).
+#[server]
+pub async fn unlink_evidence(
+    id: i64,
+    evidence_id: i64,
+    #[server(default)] finding_id: Option<i64>,
+    #[server(default)] checklist_item_id: Option<i64>,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let owner = evidence_owner(&state.pool, id, finding_id, checklist_item_id).await?;
+        if backend::evidence::engagement_of(&state.pool, evidence_id).await? != id {
+            return Err(AppError::NotFound);
+        }
+        let from = backend::activity::owner_label(&state.pool, owner).await?;
+        if !backend::evidence::unlink(&state.pool, evidence_id, owner).await? {
+            return Err(AppError::invalid(
+                "This is the only place the evidence is linked. Delete it instead.",
+            ));
+        }
+        let label = backend::activity::evidence_label(&state.pool, evidence_id).await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "evidence.unlinked",
+            format!("Unlinked from {from}: {label}"),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// All evidence on the engagement, newest first, for linking it elsewhere.
+#[server]
+pub async fn list_engagement_evidence(id: i64) -> Result<Vec<Evidence>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        let rows: Vec<EvidenceRow> = sqlx::query_as(
+            "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256,
+                    u.display_name, v.created_at
+             FROM evidence v JOIN users u ON u.id = v.created_by
+             WHERE v.engagement_id = ? ORDER BY v.id DESC",
+        )
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await?;
+        let mut evidence = rows
+            .into_iter()
+            .map(evidence_from_row)
+            .collect::<Result<Vec<_>, AppError>>()?;
+        attach_links(&state.pool, &mut evidence).await?;
+        Ok(evidence)
+    })
+    .await
+}
+
+/// Turns an operation log entry (command and output, with when, where and as
+/// whom) into tool-output evidence on a finding or checklist item.
+#[server]
+pub async fn evidence_from_oplog(
+    id: i64,
+    entry_id: i64,
+    #[server(default)] finding_id: Option<i64>,
+    #[server(default)] checklist_item_id: Option<i64>,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let owner = evidence_owner(&state.pool, id, finding_id, checklist_item_id).await?;
+        let entry = backend::oplog::list(&state.pool, id)
+            .await?
+            .into_iter()
+            .find(|e| e.id == entry_id)
+            .ok_or(AppError::NotFound)?;
+        let title = backend::evidence::oplog_title(&entry);
+        let body = backend::evidence::oplog_body(&entry);
+        let saved = backend::evidence::add_text(
+            &state.pool,
+            id,
+            owner,
+            EvidenceKind::Output,
+            &title,
+            &body,
+            "",
+            user.id,
+        )
+        .await?;
+        let to = backend::activity::owner_label(&state.pool, owner).await?;
+        let summary = backend::activity::describe_evidence("output", &title, &to, &saved.sha256);
+        let (action, verb) = if saved.reused {
+            ("evidence.linked", "Linked existing")
+        } else {
+            ("evidence.added", "Added from the operation log:")
+        };
+        backend::activity::record(&state.pool, id, &user, action, format!("{verb} {summary}"))
+            .await?;
         Ok(())
     })
     .await
@@ -1521,19 +1784,26 @@ pub async fn list_checklist_evidence(
         ensure_item(&state.pool, id, item_id).await?;
         let rows: Vec<ItemEvidenceRow> = sqlx::query_as(
             "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256,
-                    u.display_name, v.created_at, f.id, f.title
-             FROM evidence v
+                    u.display_name, v.created_at,
+                    CASE WHEN direct.id IS NULL THEN f.id END,
+                    CASE WHEN direct.id IS NULL THEN f.title END
+             FROM checklist_items i
+             JOIN evidence v ON v.engagement_id = i.engagement_id
              JOIN users u ON u.id = v.created_by
-             JOIN checklist_items i ON i.id = ?1
-             LEFT JOIN findings f ON f.id = v.finding_id
-             WHERE v.checklist_item_id = i.id
-                OR (f.engagement_id = i.engagement_id AND f.checklist_ref = i.ref)
-             ORDER BY v.finding_id IS NOT NULL, v.id",
+             LEFT JOIN evidence_links direct
+                    ON direct.evidence_id = v.id AND direct.checklist_item_id = i.id
+             LEFT JOIN findings f ON f.id = (
+                    SELECT l.finding_id FROM evidence_links l JOIN findings lf ON lf.id = l.finding_id
+                    WHERE l.evidence_id = v.id AND lf.checklist_ref = i.ref
+                    ORDER BY l.id LIMIT 1)
+             WHERE i.id = ?1 AND (direct.id IS NOT NULL OR f.id IS NOT NULL)
+             ORDER BY direct.id IS NULL, COALESCE(direct.id, v.id)",
         )
         .bind(item_id)
         .fetch_all(&state.pool)
         .await?;
-        rows.into_iter()
+        let mut list: Vec<ItemEvidence> = rows
+            .into_iter()
             .map(
                 |(
                     id,
@@ -1564,7 +1834,13 @@ pub async fn list_checklist_evidence(
                     })
                 },
             )
-            .collect()
+            .collect::<Result<_, AppError>>()?;
+        let ids: Vec<i64> = list.iter().map(|e| e.evidence.id).collect();
+        let mut links = backend::evidence::links_of(&state.pool, &ids).await?;
+        for e in &mut list {
+            e.evidence.links = links.remove(&e.evidence.id).unwrap_or_default();
+        }
+        Ok(list)
     })
     .await
 }
@@ -1607,16 +1883,6 @@ pub async fn remove_checklist_from_engagement(
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
         let mut tx = state.pool.begin().await?;
-        // Stored screenshots on these items, removed from disk after the commit.
-        let files: Vec<(Option<String>,)> = sqlx::query_as(
-            "SELECT v.file_name FROM evidence v
-             JOIN checklist_items i ON i.id = v.checklist_item_id
-             WHERE i.engagement_id = ? AND i.source = ?",
-        )
-        .bind(id)
-        .bind(&source)
-        .fetch_all(&mut *tx)
-        .await?;
         sqlx::query(
             "UPDATE findings SET checklist_ref = NULL
              WHERE engagement_id = ?1 AND checklist_ref IN
@@ -1626,7 +1892,7 @@ pub async fn remove_checklist_from_engagement(
         .bind(&source)
         .execute(&mut *tx)
         .await?;
-        // Comments and item evidence go with the items (ON DELETE CASCADE).
+        // Comments and evidence links go with the items (ON DELETE CASCADE).
         let removed =
             sqlx::query("DELETE FROM checklist_items WHERE engagement_id = ? AND source = ?")
                 .bind(id)
@@ -1637,9 +1903,11 @@ pub async fn remove_checklist_from_engagement(
         if removed == 0 {
             return Err(AppError::NotFound);
         }
+        // Evidence also linked to a finding stays; the rest goes with the items.
+        let files = backend::evidence::prune(&mut *tx, id).await?;
         tx.commit().await?;
-        backend::files::remove(&state.files_dir, files.into_iter().filter_map(|(f,)| f)).await;
-        backend::activity::record(&state.pool, id, &user, "checklist.removed", format!("Removed the checklist {source} ({removed} items, with their notes, comments and evidence)")).await?;
+        backend::files::remove(&state.files_dir, files).await;
+        backend::activity::record(&state.pool, id, &user, "checklist.removed", format!("Removed the checklist {source} ({removed} items, with their notes, comments and the evidence linked only to them)")).await?;
         Ok(removed as i64)
     })
     .await
@@ -2054,10 +2322,11 @@ pub async fn list_api_tokens() -> Result<Vec<ApiTokenSummary>, ServerFnError> {
 pub async fn list_engagement_options() -> Result<Vec<EngagementOption>, ServerFnError> {
     run(async {
         let (state, _) = auth::require_admin().await?;
-        let rows: Vec<(i64, String, String)> =
-            sqlx::query_as("SELECT id, name, client FROM engagements ORDER BY id DESC")
-                .fetch_all(&state.pool)
-                .await?;
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT id, name, client FROM engagements WHERE deleted_at IS NULL ORDER BY id DESC",
+        )
+        .fetch_all(&state.pool)
+        .await?;
         Ok(rows
             .into_iter()
             .map(|(id, name, client)| EngagementOption { id, name, client })

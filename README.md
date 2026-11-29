@@ -2,69 +2,64 @@
 
 A self-hosted, collaborative workspace for red team and penetration testing engagements, written in Rust.
 
-RFWT is where an engagement team collects evidence and tracks checklists while the work is happening. It is not a report writer. Instead, it keeps evidence structured and machine-readable so that a report tool, or a local AI model, can turn it into a report later.
+RFWT is where an engagement team collects evidence and tracks methodology while the work is happening. It is not a report writer. It keeps evidence structured and machine-readable, so that a report tool such as [SysReptor](https://github.com/Syslifters/sysreptor), or a local AI model, can turn it into a report later.
 
-> **Status:** early planning. No application code yet. This README describes the intended scope.
+> **Status:** in active development. The features below are implemented; the license is still to be decided.
 
 ## Why
 
 During a web pentest or red team operation, evidence ends up scattered: screenshots on one laptop, Burp request/response pairs in another project file, notes in a chat thread. RFWT gives the whole team one place to put it, tied to the engagement, the target and the checklist item it proves.
 
-Report tools such as [SysReptor](https://github.com/Syslifters/sysreptor) are strong at producing the final document. RFWT borrows some of SysReptor's ideas (project-based organisation, reusable templates, structured findings data) and applies them to the earlier phase: gathering and organising evidence.
+## Features
 
-## Planned features
+### Engagements and access
+- Engagements with client, type, testing window, status (active, reporting, closed) and scope.
+- Per-engagement roles: **PM** (manages the engagement and team), **pentester** (adds findings, evidence and checklist progress) and **viewer** (read-only). Authorization is checked on the server for every request.
+- Administrators manage user accounts, user groups (a shortcut for adding several people at once), checklist templates and the finding library. Accounts are disabled rather than deleted, so records keep pointing at real users.
 
-### Engagements and collaboration
-- Engagements (projects) with scope, targets, timeline and team members
-- Role-based access per engagement (lead, tester, read-only reviewer)
-- Activity log showing who added or changed what, and when
+### Findings and evidence
+- Findings with severity, target, description, impact, remediation and references, scored with CVSS 3.1, a risk matrix, OWASP risk rating or DREAD. Scores are computed from the stored vector, never stored themselves.
+- Evidence of three kinds: HTTP request/response pairs, command or tool output, and screenshots. Every item gets a SHA-256 hash at upload. Captured HTTP is always shown as inert text.
+- A finding library of approved write-ups that new findings start from.
+- The findings list shows which findings have no evidence yet, with search, a severity filter and sorting.
 
-### Evidence collection
-- Screenshot and figure upload with captions, linked to a target and a finding
-- HTTP request/response capture: paste raw pairs or import them from Burp Suite / ZAP exports, stored verbatim and searchable
-- Command output and tool logs (for example nmap or nuclei output) as text evidence
-- Tags, severity and status on every evidence item
-- Integrity hashes (SHA-256) recorded at upload time
+### Methodology and records
+- Checklists copied from templates (OWASP WSTG, OWASP API Security Top 10 2023, OWASP MASVS v2, internal network and others), with a status per item (not started, no issue, finding, N/A), notes and comments. Editing a template never changes an engagement that already copied it.
+- Operation log (oplog): UTC time, operator, source, destination, user context, tool, command, output and a linked finding, to rebuild the timeline and deconflict with the client's defenders.
+- Append-only activity log per engagement, enforced by the database, as the chain-of-custody record. Exportable as CSV.
 
-### Checklists
-- Reusable checklist templates, such as OWASP WSTG, API Top 10 and internal methodologies
-- Per-engagement checklist instances, where each item can be marked done, N/A or finding and linked to its evidence
-- Progress view across the team
+### Reporting and AI tooling
+- Export an engagement as structured JSON or as a Markdown report draft.
+- **REST API** at `/api/v1` and an **MCP server** at `/mcp` (Streamable HTTP, JSON-RPC 2.0) for report tools and local AI assistants. Both use administrator-issued bearer tokens (`rfwt_` + 64 hex characters) that are read-only or read-write, can be scoped to one engagement, can expire and can be revoked. Only a SHA-256 hash of each token is stored.
+- No evidence is sent to third-party services by the application.
 
-### AI and tooling access
-- A read-only, token-scoped API that local AI tools (Ollama, LM Studio, etc.) can query to grep and retrieve engagement evidence
-- Export of an engagement as structured JSON/Markdown for report generation, including import into SysReptor-style templates
-- Data stays on your infrastructure. No evidence is sent to third-party AI services by the application.
-
-### Out of scope (for now)
-- Final report rendering and PDF generation
-- Scanning or exploitation features
+### Out of scope
+- Final report rendering and PDF generation (export to a report tool instead).
+- Scanning or exploitation features.
 
 ## Security principles
 
-RFWT will hold sensitive client data, so the application has to be at least as careful as the engagements it supports.
+RFWT holds sensitive client data, so the application has to be at least as careful as the engagements it supports.
 
-- **Dependency hygiene:** `cargo audit` (RustSec advisory database) and `cargo deny` run in CI. A build fails on known vulnerabilities, unmaintained crates or disallowed licenses. Dependencies are kept to a minimum and pinned through `Cargo.lock`.
-- **Memory safety:** `#![forbid(unsafe_code)]` in application crates.
-- **Authentication:** Argon2id password hashing, secure session cookies (`HttpOnly`, `Secure`, `SameSite`), optional OIDC/SSO and MFA.
-- **Authorization:** checked on the server for every request, scoped to the engagement. Users never see engagements they aren't assigned to.
-- **Input handling:** parameterised SQL only. Uploaded files are validated by content rather than extension, stored outside the web root and served with safe `Content-Type` and `Content-Disposition` headers. Captured HTTP evidence is always rendered as inert text, never as HTML.
-- **Transport and headers:** TLS only, strict CSP, HSTS and CSRF protection.
-- **Data at rest:** support for encrypted storage of evidence files, plus per-engagement retention and secure deletion when an engagement closes.
-- **API tokens for AI tools:** read-only by default, scoped to one engagement, with an expiry and revocable at any time.
+- **Dependency hygiene:** `cargo audit` (RustSec) and `cargo deny` run in CI on every PR and daily. Dependencies are kept to a minimum and pinned through `Cargo.lock`.
+- **Memory safety:** `unsafe_code` is forbidden across the workspace.
+- **Authentication:** Argon2id password hashing; session and API tokens are stored only as SHA-256 hashes; cookies are `HttpOnly`, `Secure` and `SameSite=Strict`; repeated failed sign-ins are locked out without revealing which accounts exist.
+- **Authorization:** checked on the server for every request and scoped to the engagement. Users never see engagements they are not assigned to.
+- **Input handling:** parameterised SQL only. Uploaded files are stored outside the web root under server-generated names and served with safe `Content-Type` and `Content-Disposition` headers.
+- **Transport and headers:** TLS through a reverse proxy, a strict per-request CSP with nonces, and HSTS.
+- **No external assets:** the UI uses system fonts and fetches nothing from the internet, so it works on isolated networks.
 
 Please report security issues privately to the maintainer rather than opening a public issue.
 
-## Tech stack (proposed)
+## Tech stack
 
 | Layer | Choice |
 |---|---|
-| Language | Rust (stable) |
+| Language | Rust (stable, MSRV 1.99, edition 2024) |
 | Web framework | Axum + Tokio |
-| Database | PostgreSQL via SQLx (compile-time checked queries) |
-| File storage | Local filesystem or S3-compatible object storage |
-| Auth | Argon2id, tower-sessions, optional OIDC |
-| Frontend | Leptos (server-side rendering + WASM hydration) |
+| UI | Leptos 0.8 (server-side rendering + WASM hydration) |
+| Database | SQLite via SQLx, migrations run on start |
+| File storage | Local filesystem |
 
 ## Development
 
@@ -72,25 +67,48 @@ The workspace has three crates:
 
 | Crate | Purpose |
 |---|---|
-| `crates/app` | Leptos UI components, shared by server and browser |
+| `crates/app` | Leptos UI, server functions and backend (database, auth, API, MCP), shared by server and browser |
 | `crates/frontend` | WASM entry point that hydrates the page in the browser |
-| `crates/server` | Axum server that renders pages and serves the WASM bundle |
+| `crates/server` | Axum server that renders pages, serves the WASM bundle and the REST/MCP endpoints |
 
-Prerequisites: Rust stable, the `wasm32-unknown-unknown` target and `cargo-leptos`. On Windows you also need the Visual Studio C++ build tools.
+Prerequisites: Rust stable, the `wasm32-unknown-unknown` target and `cargo-leptos` (0.3.12, the version CI uses). On Windows you also need the Visual Studio C++ build tools.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install --locked cargo-leptos
+cargo install --locked cargo-leptos --version 0.3.12
 cargo leptos watch          # dev server on http://127.0.0.1:3000 with live reload
 cargo leptos build --release
 ```
 
-Dependency checks (these also run in CI):
+The first administrator is created from `RFWT_ADMIN_USERNAME` and `RFWT_ADMIN_PASSWORD` when the database has no users. See [docs/deployment.md](docs/deployment.md) for every setting, TLS and backups.
+
+### Sample engagement (OSCP-A)
+
+To populate an example engagement (`OSCP-A (Example)`) with targets, checklists, findings, shared evidence and an operation log for demonstrating RFWT to pentesters:
+
+- **In the UI:** sign in as an administrator and click **Load OSCP-A example** on the **Engagements** page.
+- **On startup:** set `RFWT_SEED_EXAMPLE=1` (idempotent; skips if already present).
+- **One-off CLI:** run `rfwt-server --seed-example` (or `cargo run -p rfwt-server --no-default-features -- --seed-example`).
+
+Checks that CI runs on every pull request:
 
 ```sh
+cargo fmt --all --check
+cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
+cargo clippy -p rfwt-frontend --target wasm32-unknown-unknown --locked -- -D warnings
+cargo test -p rfwt-app --features ssr --locked
+cargo test -p rfwt-server --locked
+cargo leptos build --release
 cargo audit --deny warnings
-cargo deny check
+cargo deny --locked check
 ```
+
+## Documentation
+
+- [docs/deployment.md](docs/deployment.md): building, settings, TLS and backups.
+- [docs/adr/](docs/adr/): architecture decision records.
+- [docs/redesign-system-design.md](docs/redesign-system-design.md): UI page anatomy and component contract.
+- [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md): product context and the visual design system.
 
 ## License
 

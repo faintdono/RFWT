@@ -36,7 +36,7 @@ Evidence integrity is part of the product: SHA-256 hashes recorded at upload, an
 - Self-hosted on the firm's own infrastructure, often on segregated or air-gapped networks with no internet access. The application must not depend on external CDNs, web fonts, telemetry or third-party services at runtime.
 - Used for hours at a time during live operations, including night shifts on red team engagements.
 - Deployed as one server binary, static files, a SQLite database and a files folder, behind a TLS reverse proxy (see `docs/deployment.md`).
-- Engagement work follows established methodology: OWASP WSTG, OWASP API Security Top 10 (2023), OWASP MASVS v2 and internal-network checklists ship as built-in templates.
+- Engagement work follows established methodology: OWASP WSTG, OWASP API Security Top 10 (2023), OWASP MASVS v2, internal-network and Active Directory checklists ship as built-in templates, alongside an optional `OSCP-A (Example)` sample engagement.
 
 ## Capabilities and Constraints
 
@@ -58,8 +58,6 @@ Constraints:
 - Rust workspace: Axum server, Leptos UI with SSR and WASM hydration, SQLite via SQLx. Strict CSP and nonce-based scripts; `unsafe_code` is forbidden.
 - No evidence is ever sent to third-party AI or other external services by the application.
 - Out of scope: final report rendering and PDF generation, and any scanning or exploitation features.
-
-Known documentation drift: the README still describes the project as "early planning" with PostgreSQL. The code uses SQLite and is well past planning.
 
 ## Brand Commitments
 

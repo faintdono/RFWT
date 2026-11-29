@@ -147,7 +147,7 @@ pub async fn create(
     let engagement_name = match engagement_id {
         Some(eid) => {
             let row: Option<(String,)> =
-                sqlx::query_as("SELECT name FROM engagements WHERE id = ?")
+                sqlx::query_as("SELECT name FROM engagements WHERE id = ? AND deleted_at IS NULL")
                     .bind(eid)
                     .fetch_optional(pool)
                     .await?;

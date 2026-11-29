@@ -131,12 +131,12 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
 
     let evidence: Vec<EvidenceRow> = sqlx::query_as(
         "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256, u.display_name,
-                v.created_at, v.finding_id, v.checklist_item_id
-         FROM evidence v JOIN users u ON u.id = v.created_by
-         LEFT JOIN findings f ON f.id = v.finding_id
-         LEFT JOIN checklist_items c ON c.id = v.checklist_item_id
-         WHERE f.engagement_id = ?1 OR c.engagement_id = ?1
-         ORDER BY v.id",
+                v.created_at, l.finding_id, l.checklist_item_id
+         FROM evidence_links l
+         JOIN evidence v ON v.id = l.evidence_id
+         JOIN users u ON u.id = v.created_by
+         WHERE v.engagement_id = ?1
+         ORDER BY l.id",
     )
     .bind(engagement_id)
     .fetch_all(pool)

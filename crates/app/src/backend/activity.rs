@@ -117,26 +117,28 @@ pub async fn owner_label(pool: &SqlitePool, owner: EvidenceOwner) -> Result<Stri
     })
 }
 
-/// kind, title, sha256, finding_id, checklist_item_id
-type EvidenceRefRow = (String, String, String, Option<i64>, Option<i64>);
-
-/// "HTTP evidence \"Title\" on finding \"X\" (sha256 3f2a1c9e…)", for one stored row.
+/// "HTTP evidence \"Title\" on finding \"X\" and AD-03 … (sha256 3f2a1c9e…)",
+/// naming every place the evidence is linked to.
 pub async fn evidence_label(pool: &SqlitePool, evidence_id: i64) -> Result<String, AppError> {
-    let row: Option<EvidenceRefRow> = sqlx::query_as(
-        "SELECT kind, title, sha256, finding_id, checklist_item_id FROM evidence WHERE id = ?",
-    )
-    .bind(evidence_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((kind, title, sha, finding, item)) = row else {
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT kind, title, sha256 FROM evidence WHERE id = ?")
+            .bind(evidence_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((kind, title, sha)) = row else {
         return Ok(format!("evidence #{evidence_id}"));
     };
-    let owner = match (finding, item) {
-        (Some(f), _) => owner_label(pool, EvidenceOwner::Finding(f)).await?,
-        (_, Some(i)) => owner_label(pool, EvidenceOwner::ChecklistItem(i)).await?,
-        _ => "nothing".to_owned(),
+    let links = super::evidence::links_of(pool, &[evidence_id]).await?;
+    let labels: Vec<String> = links
+        .get(&evidence_id)
+        .map(|l| l.iter().map(|l| l.label.clone()).collect())
+        .unwrap_or_default();
+    let owners = match labels.as_slice() {
+        [] => "nothing".to_owned(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
-    Ok(describe_evidence(&kind, &title, &owner, &sha))
+    Ok(describe_evidence(&kind, &title, &owners, &sha))
 }
 
 /// Shared wording so "added" and "deleted" entries match.

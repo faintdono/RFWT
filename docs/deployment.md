@@ -31,6 +31,7 @@ All settings are environment variables.
 | `RFWT_FILES_DIR` | `data/files` | Uploaded screenshots. Must be on the same backup schedule as the database. |
 | `RFWT_ADMIN_USERNAME` | (none) | First administrator, created only when the database has no users. |
 | `RFWT_ADMIN_PASSWORD` | (none) | Password for that administrator, at least 12 characters. Remove it from the environment after the first start. |
+| `RFWT_SEED_EXAMPLE` | (unset) | Set to `1` (`true`/`yes`) to idempotently seed the `OSCP-A (Example)` sample engagement on startup (or run `rfwt-server --seed-example`). |
 | `LEPTOS_SITE_ADDR` | `127.0.0.1:3000` | Address the server listens on. Keep it on loopback behind the proxy. |
 | `LEPTOS_SITE_ROOT` | `target/site` | Folder with the static files. |
 
@@ -130,8 +131,15 @@ engagement data retention you agreed with clients.
 ## Upgrades
 
 Migrations run automatically when the server starts and are not reversible.
-Take a backup before starting a new version. If an upgrade fails, stop the
-service, restore the backup, and start the previous binary.
+Before running any pending migration, the server saves a consistent copy of
+the existing database next to it, named `rfwt.db.before-<version>.bak` (for
+example `rfwt.db.before-0011.bak`), and logs its path. The files folder is not
+copied: migrations never change stored files.
+
+If an upgrade fails, stop the service, restore that copy as described under
+Restore, and start the previous binary. Delete old `.bak` files once the new
+version has run well; they hold the same client data as the database and need
+the same protection.
 
 ## Accounts
 

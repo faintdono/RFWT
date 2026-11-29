@@ -5,10 +5,14 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::components::{A, Outlet};
 
-use super::{Avatar, RoleTag, use_id, with_id};
+use super::{
+    Avatar, RoleTag,
+    engagement_menu::{EngagementDialogs, EngagementMenu, EngagementModals},
+    use_id, with_id,
+};
 use crate::{
     Session,
-    api::get_engagement,
+    api::{UpdateEngagement, get_engagement},
     model::{CurrentUser, Engagement, Role},
 };
 
@@ -16,8 +20,6 @@ use crate::{
 #[derive(Clone, Copy)]
 pub struct EngagementContext {
     pub engagement: Resource<Result<Engagement, ServerFnError>>,
-    /// Bump after changing the engagement to reload it everywhere.
-    pub version: RwSignal<usize>,
 }
 
 /// The engagement resource for the current page. Only valid under `EngagementLayout`.
@@ -42,9 +44,23 @@ pub fn EngagementLayout() -> impl IntoView {
         move || (id.get(), version.get()),
         |(id, _)| with_id(id, get_engagement),
     );
-    provide_context(EngagementContext {
-        engagement,
-        version,
+    provide_context(EngagementContext { engagement });
+    // PM quick actions from the bar's menu. A saved edit reloads the
+    // engagement here and on every page, and closes the panel.
+    let dialogs = EngagementDialogs::new();
+    let update = ServerAction::<UpdateEngagement>::new();
+    Effect::new(move |prev: Option<usize>| {
+        let v = update.version().get();
+        if prev.is_some_and(|p| p != v) && matches!(update.value().get_untracked(), Some(Ok(()))) {
+            version.update(|n| *n += 1);
+            dialogs.close();
+        }
+        v
+    });
+    // Moving to another engagement closes any open dialog.
+    Effect::new(move |_| {
+        id.track();
+        dialogs.close();
     });
 
     view! {
@@ -81,7 +97,9 @@ pub fn EngagementLayout() -> impl IntoView {
                                     <span class="context-role-summary">{role_summary(e.role)}</span>
                                     <RoleTag role=e.role/>
                                 </div>
+                                {e.role.can_manage().then(|| view! { <EngagementMenu dialogs=dialogs/> })}
                             </div>
+                            {e.role.can_manage().then(|| view! { <EngagementModals engagement=e.clone() dialogs=dialogs update=update/> })}
                         }
                     })
             })}

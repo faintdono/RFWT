@@ -364,6 +364,34 @@ pub struct Evidence {
     pub sha256: String,
     pub created_by: String,
     pub created_at: String,
+    /// Every finding and checklist item this evidence is linked to.
+    #[serde(default)]
+    pub links: Vec<EvidenceLink>,
+}
+
+impl Evidence {
+    /// Links other than `owner`, for "Also on" notes.
+    pub fn links_besides(&self, owner: EvidenceOwner) -> Vec<&EvidenceLink> {
+        self.links.iter().filter(|l| !l.is(owner)).collect()
+    }
+}
+
+/// One place a piece of evidence is linked to.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct EvidenceLink {
+    pub owner_finding: Option<i64>,
+    pub owner_item: Option<i64>,
+    /// `finding "Title"` or `AD-03 Title`.
+    pub label: String,
+}
+
+impl EvidenceLink {
+    pub fn is(&self, owner: EvidenceOwner) -> bool {
+        match owner {
+            EvidenceOwner::Finding(id) => self.owner_finding == Some(id),
+            EvidenceOwner::ChecklistItem(id) => self.owner_item == Some(id),
+        }
+    }
 }
 
 /// One action in an engagement's operation log.

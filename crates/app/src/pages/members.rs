@@ -3,6 +3,7 @@ use leptos_meta::Title;
 
 use super::{
     Avatar, ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
+    modal::Modal,
     picker::{PeoplePicker, SearchScope},
     use_engagement, use_id, with_id,
 };
@@ -32,6 +33,9 @@ pub fn MembersPage() -> impl IntoView {
         },
         |(id, ..)| with_id(id, list_members),
     );
+    // Outside the list's Suspense: adding someone reloads the list but leaves
+    // the dialog open, so several people can be added in a row.
+    let add_open = RwSignal::new(false);
 
     view! {
         <Suspense fallback=Loading>
@@ -55,6 +59,21 @@ pub fn MembersPage() -> impl IntoView {
                                     {if member_total == 1 { " member" } else { " members" }}
                                 </p>
                             </div>
+                            {manage
+                                .then(|| {
+                                    view! {
+                                        <div class="page-actions">
+                                            <button
+                                                type="button"
+                                                class="btn primary"
+                                                aria-haspopup="dialog"
+                                                on:click=move |_| add_open.set(true)
+                                            >
+                                                "Add people"
+                                            </button>
+                                        </div>
+                                    }
+                                })}
                         </header>
                         <dl class="role-legend">
                             <div>
@@ -159,13 +178,22 @@ pub fn MembersPage() -> impl IntoView {
                                 </tbody>
                             </table>
                         </div>
-                        {manage
-                            .then(|| view! { <AddMembers engagement=eid add=add add_group=add_group/> })}
                     }
                         .into_any()
                 })
             }}
         </Suspense>
+        <Modal open=add_open title="Add people" wide=true>
+            <Suspense>
+                {move || Suspend::new(async move {
+                    engagement
+                        .await
+                        .ok()
+                        .filter(|e| e.role.can_manage())
+                        .map(|e| view! { <AddMembers engagement=e.id add=add add_group=add_group/> })
+                })}
+            </Suspense>
+        </Modal>
     }
 }
 
@@ -234,8 +262,7 @@ fn AddMembers(
     };
 
     view! {
-        <section class="section panel-static add-members" aria-labelledby="add-member-h">
-            <h2 id="add-member-h">"Add people"</h2>
+        <div class="add-members">
             <PeoplePicker
                 scope=SearchScope::Engagement(eid)
                 on_pick=move |hit| picked.set(Some(hit))
@@ -294,6 +321,6 @@ fn AddMembers(
                     })
             }}
             {outcome}
-        </section>
+        </div>
     }
 }

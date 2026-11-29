@@ -19,7 +19,11 @@ use crate::{
 pub fn EngagementsPage() -> impl IntoView {
     let user = expect_context::<CurrentUser>();
     let create = ServerAction::<CreateEngagement>::new();
-    let list = Resource::new(move || create.version().get(), |_| list_engagements());
+    let load_example = ServerAction::<LoadExampleEngagement>::new();
+    let list = Resource::new(
+        move || (create.version().get(), load_example.version().get()),
+        |_| list_engagements(),
+    );
     let is_admin = user.is_admin;
 
     view! {
@@ -53,6 +57,28 @@ pub fn EngagementsPage() -> impl IntoView {
                     })}
                 </Suspense>
             </div>
+            {is_admin.then(|| {
+                view! {
+                    <div class="page-actions">
+                        <ActionForm action=load_example>
+                            <button
+                                class="btn"
+                                type="submit"
+                                disabled=move || load_example.pending().get()
+                                aria-busy=move || load_example.pending().get().to_string()
+                            >
+                                {move || {
+                                    if load_example.pending().get() {
+                                        "Loading example…"
+                                    } else {
+                                        "Load OSCP-A example"
+                                    }
+                                }}
+                            </button>
+                        </ActionForm>
+                    </div>
+                }
+            })}
         </header>
         <Suspense fallback=Loading>
             {move || Suspend::new(async move {
@@ -718,17 +744,8 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
 pub fn OverviewPage() -> impl IntoView {
     let me = expect_context::<CurrentUser>();
     let id = use_id("id");
-    let update = ServerAction::<UpdateEngagement>::new();
     let ctx = expect_context::<EngagementContext>();
     let engagement = ctx.engagement;
-    // A saved edit reloads the engagement in the layout and every page.
-    Effect::new(move |prev: Option<usize>| {
-        let v = update.version().get();
-        if prev.is_some_and(|p| p != v) {
-            ctx.version.update(|n| *n += 1);
-        }
-        v
-    });
     let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let members = Resource::new(move || id.get(), |id| with_id(id, list_members));
@@ -1021,7 +1038,6 @@ pub fn OverviewPage() -> impl IntoView {
                                             </dd>
                                         </div>
                                     </dl>
-                                    {can_manage.then(|| view! { <EditEngagement engagement=e.clone() action=update/> })}
                                 </section>
 
                                 <section class="panel-static overview-card" aria-labelledby="report-h">
@@ -1130,18 +1146,23 @@ fn OverviewTeam(
         .into_any()
 }
 
+/// The engagement details form, opened from the engagement bar's menu.
 #[component]
-fn EditEngagement(engagement: Engagement, action: ServerAction<UpdateEngagement>) -> impl IntoView {
+pub(super) fn EngagementForm(
+    engagement: Engagement,
+    action: ServerAction<UpdateEngagement>,
+    /// Name gets focus when the dialog holding the form opens.
+    #[prop(optional)]
+    autofocus: bool,
+) -> impl IntoView {
     let e = engagement;
     view! {
-        <details class="panel overview-edit">
-            <summary class="btn small">"Edit details"</summary>
             <ActionForm action=action>
                 <input type="hidden" name="id" value=e.id/>
                 <div class="form-grid">
                     <div class="field">
                         <label for="ee-name">"Name"</label>
-                        <input id="ee-name" name="name" required maxlength="200" autocomplete="off" value=e.name/>
+                        <input id="ee-name" name="name" autofocus=autofocus required maxlength="200" autocomplete="off" value=e.name/>
                     </div>
                     <div class="field">
                         <label for="ee-client">"Client"</label>
@@ -1191,6 +1212,5 @@ fn EditEngagement(engagement: Engagement, action: ServerAction<UpdateEngagement>
                     {move || if action.pending().get() { "Saving…" } else { "Save changes" }}
                 </button>
             </ActionForm>
-        </details>
     }
 }

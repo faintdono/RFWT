@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use super::{ConfirmDelete, Loading, error_view, form_status};
+use super::{ConfirmDelete, Loading, error_view, form_status, modal::Modal};
 use crate::{
     api::*,
     model::{ApiTokenSummary, CreatedApiToken, EngagementOption, TokenScope},
@@ -25,6 +25,20 @@ pub fn ApiPage() -> impl IntoView {
         |_| list_api_tokens(),
     );
     let engagements = Resource::new(|| (), |_| list_engagement_options());
+    // Create in one dialog; on success it closes and a second dialog shows
+    // the token, which is never shown again, until the admin confirms.
+    let create_open = RwSignal::new(false);
+    let reveal_open = RwSignal::new(false);
+    let create_form = NodeRef::<leptos::html::Form>::new();
+    Effect::new(move |_| {
+        if let Some(Ok(_)) = create.value().get() {
+            create_open.set(false);
+            reveal_open.set(true);
+            if let Some(f) = create_form.get_untracked() {
+                f.reset();
+            }
+        }
+    });
 
     view! {
         <Title text="API | RFWT"/>
@@ -43,7 +57,6 @@ pub fn ApiPage() -> impl IntoView {
                     Err(e) => return error_view(e),
                     Ok(t) => t,
                 };
-                let eng_opts = engagements.await.unwrap_or_default();
                 let active_count = list
                     .iter()
                     .filter(|t| t.revoked_at.is_none() && !t.is_expired)
@@ -59,28 +72,50 @@ pub fn ApiPage() -> impl IntoView {
                                 " · REST API (/api/v1) and MCP (/mcp)"
                             </p>
                         </div>
+                        <div class="page-actions">
+                            <button
+                                type="button"
+                                class="btn primary"
+                                aria-haspopup="dialog"
+                                on:click=move |_| create_open.set(true)
+                            >
+                                "New token"
+                            </button>
+                        </div>
                     </header>
-
-                    {move || {
-                        create
-                            .value()
-                            .get()
-                            .and_then(|res| res.ok())
-                            .map(|created| view! { <CreatedTokenBanner created=created/> })
-                    }}
 
                     {form_status(revoke.value(), Some("Token revoked. It can no longer be used."))}
                     {form_status(delete.value(), Some("Token deleted."))}
 
                     {tokens_table(list, revoke, delete)}
 
-                    <CreateTokenForm create=create engagements=eng_opts/>
-
                     <ApiReferenceSection/>
                 }
                     .into_any()
             })}
         </Transition>
+        <Modal open=create_open title="New API token" wide=true>
+            <Suspense fallback=Loading>
+                {move || Suspend::new(async move {
+                    let options = engagements.await.unwrap_or_default();
+                    view! { <CreateTokenForm create=create engagements=options form=create_form/> }
+                })}
+            </Suspense>
+        </Modal>
+        <Modal open=reveal_open title="Copy your new token">
+            {move || {
+                create
+                    .value()
+                    .get()
+                    .and_then(|res| res.ok())
+                    .map(|created| view! { <CreatedTokenBanner created=created/> })
+            }}
+            <div class="modal-actions">
+                <button type="button" class="btn primary" on:click=move |_| reveal_open.set(false)>
+                    "I have copied it"
+                </button>
+            </div>
+        </Modal>
     }
 }
 
@@ -98,8 +133,10 @@ fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
         .unwrap_or_else(|| "Never expires".to_owned());
 
     view! {
-        <section class="section panel-static api-token-reveal" role="status" aria-labelledby="new-token-h">
-            <h2 id="new-token-h">"Token created: " {created.name}</h2>
+        <div class="api-token-reveal">
+            <p>
+                <strong>{created.name}</strong>
+            </p>
             <p class="muted">
                 "Copy this bearer token now. Only its SHA-256 hash is stored, so it will not be shown again."
             </p>
@@ -111,7 +148,7 @@ fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
                 <summary class="btn small">"Show MCP client config"</summary>
                 <pre class="code">{mcp_config}</pre>
             </details>
-        </section>
+        </div>
     }
 }
 
@@ -125,7 +162,7 @@ fn tokens_table(
             <div class="empty">
                 <h2>"No API tokens"</h2>
                 <p class="muted">
-                    "Create an administrator-issued bearer token below so external tools, scripts, or MCP clients can interact with RFWT."
+                    "Use New token to issue an administrator bearer token, so external tools, scripts or MCP clients can work with RFWT."
                 </p>
             </div>
         }
@@ -241,20 +278,20 @@ fn tokens_table(
 fn CreateTokenForm(
     create: ServerAction<CreateApiToken>,
     engagements: Vec<EngagementOption>,
+    form: NodeRef<leptos::html::Form>,
 ) -> impl IntoView {
     view! {
-        <section class="section panel-static new-token" aria-labelledby="new-token-form-h">
-            <h2 id="new-token-form-h">"Create API token"</h2>
-            <p class="muted measure">
+            <p class="muted">
                 "Only administrators can issue API tokens. Anyone holding a valid token can call the REST API and MCP server within its granted scope."
             </p>
-            <ActionForm action=create>
+            <ActionForm action=create node_ref=form>
                 <div class="form-grid">
                     <div class="field">
                         <label for="at-name">"Token name"</label>
                         <input
                             id="at-name"
                             name="name"
+                            autofocus
                             placeholder="e.g. Claude Desktop MCP, CI Export"
                             required
                             maxlength="100"
@@ -309,7 +346,6 @@ fn CreateTokenForm(
                     {move || if create.pending().get() { "Creating…" } else { "Create token" }}
                 </button>
             </ActionForm>
-        </section>
     }
 }
 
