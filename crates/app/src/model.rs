@@ -1,0 +1,667 @@
+//! Types shared by the server and the browser, and the role rules both sides apply.
+//! The server is authoritative: the browser only uses [`Role`] to decide what to show.
+
+use serde::{Deserialize, Serialize};
+
+/// Error texts the UI reacts to (redirect to sign-in, show "not found").
+pub const MSG_UNAUTHORIZED: &str = "Sign in to continue.";
+pub const MSG_NOT_FOUND: &str = "Not found.";
+
+/// Declares a string-keyed enum with a stable storage key and a display label.
+macro_rules! keyed_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $key:literal, $label:literal;)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            /// Value stored in the database and sent in forms.
+            pub fn key(self) -> &'static str {
+                match self { $($name::$variant => $key),+ }
+            }
+
+            pub fn label(self) -> &'static str {
+                match self { $($name::$variant => $label),+ }
+            }
+
+            pub fn from_key(key: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.key() == key)
+            }
+        }
+    };
+}
+
+keyed_enum! {
+    /// A user's role within one engagement.
+    Role {
+        Pm => "pm", "PM";
+        Pentester => "pentester", "Pentester";
+        Viewer => "viewer", "Viewer";
+    }
+}
+
+impl Role {
+    /// Add and edit findings and evidence, upload files, update the checklist.
+    pub fn can_contribute(self) -> bool {
+        matches!(self, Role::Pm | Role::Pentester)
+    }
+
+    /// Edit engagement details, manage members, delete findings and evidence.
+    pub fn can_manage(self) -> bool {
+        self == Role::Pm
+    }
+}
+
+keyed_enum! {
+    EngagementStatus {
+        Active => "active", "Active";
+        Reporting => "reporting", "Reporting";
+        Closed => "closed", "Closed";
+    }
+}
+
+keyed_enum! {
+    Severity {
+        Critical => "critical", "Critical";
+        High => "high", "High";
+        Medium => "medium", "Medium";
+        Low => "low", "Low";
+        Info => "info", "Info";
+    }
+}
+
+keyed_enum! {
+    EvidenceKind {
+        Http => "http", "HTTP";
+        Output => "output", "Tool output";
+        Screenshot => "screenshot", "Screenshot";
+    }
+}
+
+keyed_enum! {
+    ItemStatus {
+        NotStarted => "not-started", "Not started";
+        NoIssue => "no-issue", "No issue";
+        Finding => "finding", "Finding";
+        NotApplicable => "n-a", "N/A";
+    }
+}
+
+keyed_enum! {
+    /// Permission level of an API / MCP bearer token.
+    TokenScope {
+        Read => "read", "Read only";
+        ReadWrite => "read-write", "Read & write";
+    }
+}
+
+impl TokenScope {
+    pub fn can_write(self) -> bool {
+        self == TokenScope::ReadWrite
+    }
+}
+
+/// Summary of an API token shown on the administrator API page.
+/// The raw secret is never stored or returned here.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ApiTokenSummary {
+    pub id: i64,
+    pub name: String,
+    pub prefix: String,
+    pub scope: TokenScope,
+    pub engagement_id: Option<i64>,
+    pub engagement_name: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    /// UTC ISO 8601 expiry date/time, or `None` when the token does not expire.
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub is_expired: bool,
+}
+
+/// Returned once when an administrator creates a new API token.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CreatedApiToken {
+    pub id: i64,
+    pub name: String,
+    pub token: String,
+    pub prefix: String,
+    pub scope: TokenScope,
+    pub engagement_name: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+/// Lightweight engagement choice for administrator dropdowns (e.g. API token scope).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct EngagementOption {
+    pub id: i64,
+    pub name: String,
+    pub client: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CurrentUser {
+    pub id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub created_at: String,
+}
+
+/// A user as listed inside a group.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+}
+
+/// A user group with its members, for the administrators' Groups page.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+    pub members: Vec<GroupMember>,
+}
+
+/// A live-search suggestion when adding people.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum SearchHit {
+    User {
+        id: i64,
+        username: String,
+        display_name: String,
+        /// Already a member of the engagement or group being added to.
+        already: bool,
+    },
+    Group {
+        id: i64,
+        name: String,
+        member_count: i64,
+        /// Every person in the group is already on the engagement.
+        already: bool,
+    },
+}
+
+impl SearchHit {
+    pub fn already(&self) -> bool {
+        match self {
+            Self::User { already, .. } | Self::Group { already, .. } => *already,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::User { display_name, .. } => display_name,
+            Self::Group { name, .. } => name,
+        }
+    }
+}
+
+/// "1 item", "12 items".
+pub fn item_count(n: i64) -> String {
+    if n == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{n} items")
+    }
+}
+
+/// "1 person", "3 people".
+pub fn people_count(n: i64) -> String {
+    if n == 1 {
+        "1 person".to_owned()
+    } else {
+        format!("{n} people")
+    }
+}
+
+/// Outcome of adding a group to an engagement.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct GroupAdded {
+    pub added: i64,
+    /// Group members who were already on the engagement; their roles are unchanged.
+    pub already_members: i64,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct EngagementSummary {
+    pub id: i64,
+    pub name: String,
+    pub client: String,
+    pub kind: String,
+    pub starts_on: String,
+    pub ends_on: String,
+    pub status: EngagementStatus,
+    pub role: Role,
+    pub finding_count: i64,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Engagement {
+    pub id: i64,
+    pub name: String,
+    pub client: String,
+    pub kind: String,
+    pub starts_on: String,
+    pub ends_on: String,
+    pub status: EngagementStatus,
+    pub scope: String,
+    /// The signed-in user's role here.
+    pub role: Role,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Member {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub role: Role,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FindingSummary {
+    pub id: i64,
+    pub title: String,
+    pub severity: Severity,
+    pub target: String,
+    pub checklist_ref: Option<String>,
+    pub evidence_count: i64,
+    pub updated_at: String,
+    /// CVSS 3.x base vector, empty when not scored.
+    pub cvss_vector: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: i64,
+    pub title: String,
+    pub severity: Severity,
+    pub target: String,
+    pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    /// One reference per line (URLs, CWE, CVE).
+    pub refs: String,
+    /// CVSS 3.x base vector, empty when not scored.
+    pub cvss_vector: String,
+    pub checklist_ref: Option<String>,
+    /// Title of the linked checklist item on this engagement.
+    pub checklist_title: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub evidence: Vec<Evidence>,
+}
+
+/// A reusable finding write-up from the library.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FindingTemplate {
+    pub id: i64,
+    pub title: String,
+    pub severity: Severity,
+    pub cvss_vector: String,
+    pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    pub refs: String,
+}
+
+/// What a piece of evidence proves: a finding, or a checklist item directly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EvidenceOwner {
+    Finding(i64),
+    ChecklistItem(i64),
+}
+
+impl EvidenceOwner {
+    /// Form field that carries the owner's ID.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Finding(_) => "finding_id",
+            Self::ChecklistItem(_) => "checklist_item_id",
+        }
+    }
+
+    pub fn id(self) -> i64 {
+        match self {
+            Self::Finding(id) | Self::ChecklistItem(id) => id,
+        }
+    }
+}
+
+/// Evidence listed on a checklist item, with the finding it came from, if any.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ItemEvidence {
+    pub evidence: Evidence,
+    /// (finding id, finding title) when the evidence belongs to a linked finding.
+    pub finding: Option<(i64, String)>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: i64,
+    pub kind: EvidenceKind,
+    pub title: String,
+    /// HTTP request, or tool output.
+    pub body: String,
+    /// HTTP response.
+    pub body2: String,
+    /// Uploaded file name as given by the uploader (display only).
+    pub original_name: Option<String>,
+    pub sha256: String,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+/// One action in an engagement's operation log.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct OplogEntry {
+    pub id: i64,
+    /// When the action happened, UTC ISO 8601.
+    pub at: String,
+    pub operator_id: Option<i64>,
+    pub operator: String,
+    pub source: String,
+    pub destination: String,
+    pub user_context: String,
+    pub tool: String,
+    pub command: String,
+    pub output: String,
+    pub note: String,
+    /// (finding id, title) when linked.
+    pub finding: Option<(i64, String)>,
+}
+
+/// One line of an engagement's activity log.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ActivityEntry {
+    pub id: i64,
+    /// UTC, ISO 8601 (e.g. 2026-11-28T09:14:03Z).
+    pub at: String,
+    pub actor: String,
+    /// Machine-readable, e.g. `evidence.added`.
+    pub action: String,
+    pub summary: String,
+}
+
+/// One item on an engagement's checklist, with its testing state.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ChecklistEntry {
+    pub id: i64,
+    /// Name of the checklist template it was copied from.
+    pub source: String,
+    pub item_ref: String,
+    pub category: String,
+    pub title: String,
+    pub status: ItemStatus,
+    /// How the item was tested; free text.
+    pub note: String,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<String>,
+    pub finding_count: i64,
+    pub comment_count: i64,
+    /// Evidence on the item plus evidence on findings linked to it.
+    pub evidence_count: i64,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ChecklistComment {
+    pub id: i64,
+    pub author_id: i64,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// A reusable checklist, as listed for picking or managing.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ChecklistTemplate {
+    pub id: i64,
+    pub name: String,
+    pub engagement_type: String,
+    pub item_count: i64,
+}
+
+/// One row of a checklist template, and of its CSV form.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
+pub struct TemplateItem {
+    pub item_ref: String,
+    pub category: String,
+    pub title: String,
+}
+
+/// Checklist CSV columns, in export order. Import accepts them in any order,
+/// matched by name ignoring case; other columns are ignored.
+pub const CHECKLIST_CSV_COLUMNS: [&str; 3] = ["ref", "category", "title"];
+/// Largest checklist accepted from a CSV or the builder.
+pub const MAX_CHECKLIST_ITEMS: usize = 500;
+
+/// Reads checklist rows from CSV text (RFC 4180: quoted fields, doubled
+/// quotes, CRLF or LF). Errors name the line so the user can fix the file.
+pub fn parse_checklist_csv(text: &str) -> Result<Vec<TemplateItem>, String> {
+    let records = parse_csv(text.trim_start_matches('\u{feff}'))?;
+    let mut records = records
+        .into_iter()
+        .filter(|(_, r)| r.iter().any(|f| !f.trim().is_empty()));
+    let (_, header) = records
+        .next()
+        .ok_or("The file is empty. Add a header row: ref,category,title")?;
+    let column = |name: &str| {
+        header
+            .iter()
+            .position(|h| h.trim().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                format!(
+                    "Missing the \"{name}\" column. The header row needs ref, category and title."
+                )
+            })
+    };
+    let (r, c, t) = (column("ref")?, column("category")?, column("title")?);
+
+    let mut items = Vec::new();
+    for (line, record) in records {
+        let field = |i: usize| {
+            record
+                .get(i)
+                .map(|f| f.trim().to_owned())
+                .unwrap_or_default()
+        };
+        items.push(TemplateItem {
+            item_ref: field(r),
+            category: field(c),
+            title: field(t),
+        });
+        if let Err(e) = validate_item(items.last().expect("just pushed")) {
+            return Err(format!("Line {line}: {e}"));
+        }
+    }
+    validate_checklist(&items)?;
+    Ok(items)
+}
+
+/// Rules for one row; shared by CSV import and the builder.
+pub fn validate_item(item: &TemplateItem) -> Result<(), String> {
+    let check = |name: &str, value: &str, max: usize| {
+        if value.is_empty() {
+            Err(format!("{name} is empty."))
+        } else if value.chars().count() > max {
+            Err(format!("{name} is longer than {max} characters."))
+        } else {
+            Ok(())
+        }
+    };
+    check("Ref", &item.item_ref, 40)?;
+    check("Category", &item.category, 100)?;
+    check("Title", &item.title, 300)
+}
+
+/// Rules for a whole checklist: size and unique refs.
+pub fn validate_checklist(items: &[TemplateItem]) -> Result<(), String> {
+    if items.is_empty() {
+        return Err("Add at least one item.".to_owned());
+    }
+    if items.len() > MAX_CHECKLIST_ITEMS {
+        return Err(format!(
+            "A checklist can have up to {MAX_CHECKLIST_ITEMS} items."
+        ));
+    }
+    for (i, item) in items.iter().enumerate() {
+        validate_item(item).map_err(|e| format!("Item {}: {e}", i + 1))?;
+        if items[..i]
+            .iter()
+            .any(|o| o.item_ref.eq_ignore_ascii_case(&item.item_ref))
+        {
+            return Err(format!("Ref {} appears more than once.", item.item_ref));
+        }
+    }
+    Ok(())
+}
+
+/// The checklist as CSV, readable by [`parse_checklist_csv`].
+pub fn checklist_to_csv(items: &[TemplateItem]) -> String {
+    let mut out = csv_row(CHECKLIST_CSV_COLUMNS);
+    for i in items {
+        out.push_str(&csv_row([&i.item_ref, &i.category, &i.title]));
+    }
+    out
+}
+
+/// One CSV line with CRLF. Fields are quoted when needed, and a field that a
+/// spreadsheet would run as a formula (leading =, +, -, @, tab or CR) is
+/// prefixed with an apostrophe so it stays text.
+pub fn csv_row<S: AsRef<str>>(fields: impl IntoIterator<Item = S>) -> String {
+    let cells: Vec<String> = fields
+        .into_iter()
+        .map(|f| {
+            let f = f.as_ref();
+            let f = if f.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{f}")
+            } else {
+                f.to_owned()
+            };
+            if f.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", f.replace('"', "\"\""))
+            } else {
+                f
+            }
+        })
+        .collect();
+    cells.join(",") + "\r\n"
+}
+
+/// Splits CSV text into records, each with its 1-based starting line.
+fn parse_csv(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
+    let mut records = Vec::new();
+    let mut record = Vec::new();
+    let mut field = String::new();
+    let (mut line, mut start, mut quoted) = (1, 1, false);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (quoted, ch) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            (true, '"') => quoted = false,
+            (true, c) => {
+                if c == '\n' {
+                    line += 1;
+                }
+                field.push(c);
+            }
+            (false, '"') if field.is_empty() => quoted = true,
+            (false, ',') => record.push(std::mem::take(&mut field)),
+            (false, '\r') if chars.peek() == Some(&'\n') => {}
+            (false, '\n' | '\r') => {
+                record.push(std::mem::take(&mut field));
+                records.push((start, std::mem::take(&mut record)));
+                line += 1;
+                start = line;
+            }
+            (false, c) => field.push(c),
+        }
+    }
+    if quoted {
+        return Err(format!("Line {start}: a quoted field is never closed."));
+    }
+    if !field.is_empty() || !record.is_empty() {
+        record.push(field);
+        records.push((start, record));
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_permissions() {
+        assert!(Role::Pm.can_manage() && Role::Pm.can_contribute());
+        assert!(!Role::Pentester.can_manage() && Role::Pentester.can_contribute());
+        assert!(!Role::Viewer.can_manage() && !Role::Viewer.can_contribute());
+    }
+
+    #[test]
+    fn keys_round_trip() {
+        for r in Role::ALL {
+            assert_eq!(Role::from_key(r.key()), Some(*r));
+        }
+        for s in ItemStatus::ALL {
+            assert_eq!(ItemStatus::from_key(s.key()), Some(*s));
+        }
+        assert_eq!(Severity::from_key("nope"), None);
+    }
+
+    #[test]
+    fn checklist_csv_round_trips() {
+        let items = vec![
+            TemplateItem {
+                item_ref: "WEB-01".into(),
+                category: "Auth, session".into(),
+                title: "Cookie has \"Secure\" flag\nand HttpOnly".into(),
+            },
+            TemplateItem {
+                item_ref: "WEB-02".into(),
+                category: "Input".into(),
+                title: "=HYPERLINK(\"http://x\")".into(),
+            },
+        ];
+        let csv = checklist_to_csv(&items);
+        assert!(csv.contains("\"'=HYPERLINK(\"\"http://x\"\")\""), "{csv}");
+        let back = parse_checklist_csv(&csv).unwrap();
+        assert_eq!(back[0], items[0]);
+        // The formula guard survives as text, so the cell can't execute.
+        assert_eq!(back[1].title, "'=HYPERLINK(\"http://x\")");
+    }
+
+    #[test]
+    fn checklist_csv_import_rules() {
+        // BOM, any column order and case, extra columns, CRLF, blank lines.
+        let ok = "\u{feff}Title,Notes,REF,Category\r\nFirst,x,A-1,Cat\r\n\r\nSecond,,A-2,Cat\r\n";
+        let items = parse_checklist_csv(ok).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].item_ref, "A-2");
+
+        let err = |t: &str| parse_checklist_csv(t).unwrap_err();
+        assert!(err("").contains("empty"));
+        assert!(err("ref,title\nA,B\n").contains("\"category\""));
+        assert!(err("ref,category,title\nA,C,T\na,C,T2\n").contains("more than once"));
+        assert!(err("ref,category,title\nA,C,T\n,C,T2\n").starts_with("Line 3: Ref is empty"));
+        assert!(err("ref,category,title\n\"A,C,T\n").contains("never closed"));
+        assert!(err("ref,category,title\n").contains("at least one"));
+    }
+}

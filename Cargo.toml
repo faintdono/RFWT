@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/frontend", "crates/server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+rfwt-app = { path = "crates/app" }
+leptos = "0.8.23"
+leptos_axum = "0.8.10"
+leptos_meta = "0.8.7"
+leptos_router = "0.8.17"
+axum = "0.8.9"
+http = "1.5.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "fs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+argon2 = "0.6.0"
+sha2 = "0.10.9"
+getrandom = "0.4.3"
+wasm-bindgen = "0.2.130"
+# Browser-only: reading a picked CSV file (both already in the tree through leptos).
+web-sys = { version = "0.3.107", features = ["Blob", "File", "FileList"] }
+wasm-bindgen-futures = "0.4.80"
+console_error_panic_hook = "0.1.7"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Size-optimised profile for the WASM bundle, used by cargo-leptos in release builds.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# cargo-leptos build configuration.
+[[workspace.metadata.leptos]]
+name = "rfwt"
+bin-package = "rfwt-server"
+lib-package = "rfwt-frontend"
+lib-profile-release = "wasm-release"
+style-file = "style/main.css"
+site-root = "target/site"
+site-pkg-dir = "pkg"
+site-addr = "127.0.0.1:3000"
+reload-port = 3001

@@ -1,0 +1,507 @@
+use leptos::prelude::*;
+use leptos_meta::Title;
+
+use super::{ConfirmDelete, Loading, error_view, form_status};
+use crate::{
+    api::*,
+    model::{ApiTokenSummary, CreatedApiToken, EngagementOption, TokenScope},
+};
+
+/// Administrator-only API & MCP token management and integration reference.
+#[component]
+pub fn ApiPage() -> impl IntoView {
+    let create = ServerAction::<CreateApiToken>::new();
+    let revoke = ServerAction::<RevokeApiToken>::new();
+    let delete = ServerAction::<DeleteApiToken>::new();
+
+    let tokens = Resource::new(
+        move || {
+            (
+                create.version().get(),
+                revoke.version().get(),
+                delete.version().get(),
+            )
+        },
+        |_| list_api_tokens(),
+    );
+    let engagements = Resource::new(|| (), |_| list_engagement_options());
+
+    view! {
+        <Title text="API | RFWT"/>
+        <Transition fallback=move || {
+            view! {
+                <header class="page-header">
+                    <div class="page-title">
+                        <h1>"API"</h1>
+                    </div>
+                </header>
+                <Loading/>
+            }
+        }>
+            {move || Suspend::new(async move {
+                let list = match tokens.await {
+                    Err(e) => return error_view(e),
+                    Ok(t) => t,
+                };
+                let eng_opts = engagements.await.unwrap_or_default();
+                let active_count = list
+                    .iter()
+                    .filter(|t| t.revoked_at.is_none() && !t.is_expired)
+                    .count();
+
+                view! {
+                    <header class="page-header">
+                        <div class="page-title">
+                            <h1>"API"</h1>
+                            <p class="page-meta">
+                                <span class="num">{active_count}</span>
+                                {if active_count == 1 { " active token" } else { " active tokens" }}
+                                " · REST API (/api/v1) and MCP (/mcp)"
+                            </p>
+                        </div>
+                    </header>
+
+                    {move || {
+                        create
+                            .value()
+                            .get()
+                            .and_then(|res| res.ok())
+                            .map(|created| view! { <CreatedTokenBanner created=created/> })
+                    }}
+
+                    {form_status(revoke.value(), Some("Token revoked. It can no longer be used."))}
+                    {form_status(delete.value(), Some("Token deleted."))}
+
+                    {tokens_table(list, revoke, delete)}
+
+                    <CreateTokenForm create=create engagements=eng_opts/>
+
+                    <ApiReferenceSection/>
+                }
+                    .into_any()
+            })}
+        </Transition>
+    }
+}
+
+#[component]
+fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
+    let mcp_config = format!(
+        "{{\n  \"mcpServers\": {{\n    \"rfwt\": {{\n      \"url\": \"http://127.0.0.1:3000/mcp\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+        created.token
+    );
+    let scope_target = created
+        .engagement_name
+        .unwrap_or_else(|| "All engagements".to_owned());
+    let expiry_text = created
+        .expires_at
+        .unwrap_or_else(|| "Never expires".to_owned());
+
+    view! {
+        <section class="section panel-static api-token-reveal" role="status" aria-labelledby="new-token-h">
+            <h2 id="new-token-h">"Token created: " {created.name}</h2>
+            <p class="muted">
+                "Copy this bearer token now. Only its SHA-256 hash is stored, so it will not be shown again."
+            </p>
+            <p class="page-meta">
+                {created.scope.label()} " · " {scope_target} " · " {expiry_text}
+            </p>
+            <pre class="code api-secret">{created.token}</pre>
+            <details class="api-snippet-toggle">
+                <summary class="btn small">"Show MCP client config"</summary>
+                <pre class="code">{mcp_config}</pre>
+            </details>
+        </section>
+    }
+}
+
+fn tokens_table(
+    tokens: Vec<ApiTokenSummary>,
+    revoke: ServerAction<RevokeApiToken>,
+    delete: ServerAction<DeleteApiToken>,
+) -> AnyView {
+    if tokens.is_empty() {
+        return view! {
+            <div class="empty">
+                <h2>"No API tokens"</h2>
+                <p class="muted">
+                    "Create an administrator-issued bearer token below so external tools, scripts, or MCP clients can interact with RFWT."
+                </p>
+            </div>
+        }
+            .into_any();
+    }
+
+    view! {
+        <div class="table-wrap" tabindex="0" role="region" aria-label="API tokens">
+            <table class="data-table api-tokens-table">
+                <thead>
+                    <tr>
+                        <th scope="col">"Name"</th>
+                        <th scope="col">"Prefix"</th>
+                        <th scope="col">"Access"</th>
+                        <th scope="col">"Scope"</th>
+                        <th scope="col">"Expires"</th>
+                        <th scope="col">"Last used"</th>
+                        <th scope="col">"Status"</th>
+                        <th scope="col">
+                            <span class="visually-hidden">"Actions"</span>
+                        </th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {tokens
+                        .into_iter()
+                        .map(|t| {
+                            let tid = t.id;
+                            let name = t.name.clone();
+                            let is_revoked = t.revoked_at.is_some();
+                            let inactive = is_revoked || t.is_expired;
+                            let scope_label = t
+                                .engagement_name
+                                .unwrap_or_else(|| "All engagements".to_owned());
+                            let expires_label = t
+                                .expires_at
+                                .unwrap_or_else(|| "Never".to_owned());
+                            let last_used_label = t
+                                .last_used_at
+                                .unwrap_or_else(|| "Never".to_owned());
+
+                            view! {
+                                <tr class:is-disabled=inactive>
+                                    <th scope="row">
+                                        <div>{t.name}</div>
+                                        <div class="muted api-token-meta">"by " {t.created_by}</div>
+                                    </th>
+                                    <td class="mono muted" data-label="Prefix">{t.prefix} "…"</td>
+                                    <td data-label="Access">
+                                        <span class="tag" data-scope=t.scope.key()>
+                                            {t.scope.label()}
+                                        </span>
+                                    </td>
+                                    <td data-label="Scope">{scope_label}</td>
+                                    <td class="mono muted" data-label="Expires">{expires_label}</td>
+                                    <td class="mono muted" data-label="Last used">{last_used_label}</td>
+                                    <td data-label="Status">
+                                        {if is_revoked {
+                                            view! { <span class="tag" data-account="disabled">"Revoked"</span> }.into_any()
+                                        } else if t.is_expired {
+                                            view! { <span class="tag" data-account="disabled">"Expired"</span> }.into_any()
+                                        } else {
+                                            view! { <span class="tag" data-account="active">"Active"</span> }.into_any()
+                                        }}
+                                    </td>
+                                    <td class="row-actions">
+                                        {if !inactive {
+                                            view! {
+                                                <ConfirmDelete
+                                                    label="Revoke"
+                                                    aria_label=format!("Revoke token {name}")
+                                                >
+                                                    <ActionForm action=revoke>
+                                                        <input type="hidden" name="token_id" value=tid/>
+                                                        <p class="muted">
+                                                            "Stops all REST API and MCP requests using this token immediately."
+                                                        </p>
+                                                        <button class="btn danger small" type="submit">
+                                                            "Revoke token"
+                                                        </button>
+                                                    </ActionForm>
+                                                </ConfirmDelete>
+                                            }
+                                                .into_any()
+                                        } else {
+                                            view! {
+                                                <ActionForm action=delete>
+                                                    <input type="hidden" name="token_id" value=tid/>
+                                                    <button
+                                                        class="btn small"
+                                                        type="submit"
+                                                        aria-label=format!("Delete token {name}")
+                                                    >
+                                                        "Delete"
+                                                    </button>
+                                                </ActionForm>
+                                            }
+                                                .into_any()
+                                        }}
+                                    </td>
+                                </tr>
+                            }
+                        })
+                        .collect_view()}
+                </tbody>
+            </table>
+        </div>
+    }
+        .into_any()
+}
+
+#[component]
+fn CreateTokenForm(
+    create: ServerAction<CreateApiToken>,
+    engagements: Vec<EngagementOption>,
+) -> impl IntoView {
+    view! {
+        <section class="section panel-static new-token" aria-labelledby="new-token-form-h">
+            <h2 id="new-token-form-h">"Create API token"</h2>
+            <p class="muted measure">
+                "Only administrators can issue API tokens. Anyone holding a valid token can call the REST API and MCP server within its granted scope."
+            </p>
+            <ActionForm action=create>
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="at-name">"Token name"</label>
+                        <input
+                            id="at-name"
+                            name="name"
+                            placeholder="e.g. Claude Desktop MCP, CI Export"
+                            required
+                            maxlength="100"
+                            autocomplete="off"
+                        />
+                    </div>
+                    <div class="field">
+                        <label for="at-scope">"Access level"</label>
+                        <select id="at-scope" name="scope">
+                            {TokenScope::ALL
+                                .iter()
+                                .map(|s| {
+                                    view! { <option value=s.key()>{s.label()}</option> }
+                                })
+                                .collect_view()}
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="at-engagement">"Engagement scope"</label>
+                        <select id="at-engagement" name="engagement_id">
+                            <option value="">"All engagements"</option>
+                            {engagements
+                                .into_iter()
+                                .map(|e| {
+                                    view! {
+                                        <option value=e.id.to_string()>
+                                            {format!("{} ({})", e.name, e.client)}
+                                        </option>
+                                    }
+                                })
+                                .collect_view()}
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="at-expires">"Expiration"</label>
+                        <select id="at-expires" name="expires_in_days">
+                            <option value="30">"30 days"</option>
+                            <option value="90">"90 days"</option>
+                            <option value="7">"7 days"</option>
+                            <option value="365">"1 year"</option>
+                            <option value="0">"Never expires"</option>
+                        </select>
+                    </div>
+                </div>
+                {form_status(create.value(), None)}
+                <button
+                    class="btn primary"
+                    type="submit"
+                    disabled=move || create.pending().get()
+                    aria-busy=move || create.pending().get().to_string()
+                >
+                    {move || if create.pending().get() { "Creating…" } else { "Create token" }}
+                </button>
+            </ActionForm>
+        </section>
+    }
+}
+
+#[component]
+fn ApiReferenceSection() -> impl IntoView {
+    let curl_example = "curl -H \"Authorization: Bearer <token>\" \\\n  http://127.0.0.1:3000/api/v1/engagements\n\ncurl -H \"Authorization: Bearer <token>\" \\\n  \"http://127.0.0.1:3000/api/v1/engagements/1/findings?q=idor\"";
+
+    let mcp_example = "{\n  \"mcpServers\": {\n    \"rfwt\": {\n      \"url\": \"http://127.0.0.1:3000/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <token>\"\n      }\n    }\n  }\n}";
+
+    let endpoints = [
+        (
+            "GET",
+            "/api/v1/health",
+            "read",
+            "Verify token and inspect its scope",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements",
+            "read",
+            "List accessible engagements",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}",
+            "read",
+            "Engagement details, scope, and progress",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/findings",
+            "read",
+            "List or search findings (?q=&severity=)",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/findings",
+            "read-write",
+            "Create a new finding",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/findings/{fid}",
+            "read",
+            "Finding details with attached evidence",
+        ),
+        (
+            "PATCH",
+            "/api/v1/engagements/{id}/findings/{fid}",
+            "read-write",
+            "Update finding fields",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/findings/{fid}/evidence",
+            "read-write",
+            "Attach HTTP or tool output evidence",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/checklist",
+            "read",
+            "List checklist items and statuses",
+        ),
+        (
+            "PATCH",
+            "/api/v1/engagements/{id}/checklist/{item_id}",
+            "read-write",
+            "Update checklist item status or note",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/oplog",
+            "read",
+            "List operation log entries",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/oplog",
+            "read-write",
+            "Record an operation log entry",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/activity",
+            "read",
+            "List append-only activity log (?limit=)",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/export",
+            "read",
+            "Full structured JSON engagement export",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/report.md",
+            "read",
+            "Markdown report draft",
+        ),
+        (
+            "GET",
+            "/api/v1/library",
+            "read",
+            "List finding library templates",
+        ),
+        (
+            "GET",
+            "/api/v1/checklists",
+            "read",
+            "List checklist templates",
+        ),
+    ];
+
+    view! {
+        <div class="api-docs-grid">
+            <section class="section panel-static" aria-labelledby="rest-api-h">
+                <h2 id="rest-api-h">"REST API"</h2>
+                <p class="muted">
+                    "Authenticate every request with "
+                    <code class="mono">"Authorization: Bearer <token>"</code>
+                    ". Write endpoints require a Read & write token and record all changes to the engagement activity log."
+                </p>
+                <pre class="code">{curl_example}</pre>
+                <div class="table-wrap" tabindex="0" role="region" aria-label="REST API endpoints">
+                    <table class="data-table api-endpoint-table">
+                        <thead>
+                            <tr>
+                                <th scope="col">"Method"</th>
+                                <th scope="col">"Path"</th>
+                                <th scope="col">"Scope"</th>
+                                <th scope="col">"Description"</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {endpoints
+                                .into_iter()
+                                .map(|(method, path, scope, desc)| {
+                                    view! {
+                                        <tr>
+                                            <td class="mono" data-label="Method">{method}</td>
+                                            <td class="mono" data-label="Path">{path}</td>
+                                            <td data-label="Scope">
+                                                <span class="tag" data-scope=scope>{scope}</span>
+                                            </td>
+                                            <td class="muted" data-label="Description">{desc}</td>
+                                        </tr>
+                                    }
+                                })
+                                .collect_view()}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="section panel-static" aria-labelledby="mcp-server-h">
+                <h2 id="mcp-server-h">"MCP server"</h2>
+                <p class="muted">
+                    "RFWT exposes a stateless Model Context Protocol (MCP) Streamable HTTP endpoint at "
+                    <code class="mono">"POST /mcp"</code>
+                    " (JSON-RPC 2.0, protocol 2025-03-26 / 2024-11-05) authenticated with the same bearer tokens."
+                </p>
+                <pre class="code">{mcp_example}</pre>
+                <div class="api-mcp-meta">
+                    <h3>"Exposed MCP tools"</h3>
+                    <p class="muted">
+                        <strong>"Read: "</strong>
+                        <code class="mono">"list_engagements"</code> ", "
+                        <code class="mono">"get_engagement"</code> ", "
+                        <code class="mono">"search_findings"</code> ", "
+                        <code class="mono">"get_finding"</code> ", "
+                        <code class="mono">"get_checklist"</code> ", "
+                        <code class="mono">"get_oplog"</code> ", "
+                        <code class="mono">"get_activity"</code> ", "
+                        <code class="mono">"export_engagement"</code> ", "
+                        <code class="mono">"list_finding_library"</code>
+                    </p>
+                    <p class="muted">
+                        <strong>"Read & write: "</strong>
+                        <code class="mono">"create_finding"</code> ", "
+                        <code class="mono">"update_finding"</code> ", "
+                        <code class="mono">"add_evidence"</code> ", "
+                        <code class="mono">"update_checklist_item"</code> ", "
+                        <code class="mono">"add_oplog_entry"</code>
+                    </p>
+                    <h3>"Exposed MCP resources"</h3>
+                    <p class="muted">
+                        <code class="mono">"rfwt://engagements/{id}"</code> " (JSON export) and "
+                        <code class="mono">"rfwt://engagements/{id}/report.md"</code> " (Markdown draft)"
+                    </p>
+                </div>
+            </section>
+        </div>
+    }
+}

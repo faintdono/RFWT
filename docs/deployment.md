@@ -1,0 +1,151 @@
+# Deploying RFWT
+
+RFWT is one server binary, a folder of static files, a SQLite database and a
+folder of uploaded screenshots. It holds client evidence, so treat the host
+like any other system that stores engagement data: encrypted disk, restricted
+logins, and backups that are as protected as the live copy.
+
+## Build
+
+```sh
+cargo leptos build --release
+```
+
+This produces:
+
+| Output | What it is |
+|---|---|
+| `target/release/rfwt-server` | The server |
+| `target/site/` | Static files: `pkg/rfwt.js`, `pkg/rfwt.wasm`, `pkg/rfwt.css` |
+
+Copy both to the host. The server serves `target/site` itself; no separate web
+server is needed for static files.
+
+## Settings
+
+All settings are environment variables.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RFWT_DATABASE_URL` | `sqlite://rfwt.db` | SQLite database. Created on first start; migrations run on every start. |
+| `RFWT_FILES_DIR` | `data/files` | Uploaded screenshots. Must be on the same backup schedule as the database. |
+| `RFWT_ADMIN_USERNAME` | (none) | First administrator, created only when the database has no users. |
+| `RFWT_ADMIN_PASSWORD` | (none) | Password for that administrator, at least 12 characters. Remove it from the environment after the first start. |
+| `LEPTOS_SITE_ADDR` | `127.0.0.1:3000` | Address the server listens on. Keep it on loopback behind the proxy. |
+| `LEPTOS_SITE_ROOT` | `target/site` | Folder with the static files. |
+
+## TLS is required
+
+The session cookie is marked `Secure` and the server sends
+`Strict-Transport-Security`, so browsers only work with RFWT over HTTPS. The
+server itself speaks plain HTTP on loopback; put a TLS reverse proxy in front.
+
+Caddy (gets and renews a certificate on its own):
+
+```caddyfile
+rfwt.example.internal {
+    reverse_proxy 127.0.0.1:3000
+    request_body {
+        max_size 12MB
+    }
+}
+```
+
+nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name rfwt.example.internal;
+    ssl_certificate     /etc/ssl/rfwt/fullchain.pem;
+    ssl_certificate_key /etc/ssl/rfwt/privkey.pem;
+
+    # Screenshots are limited to 10 MB by the server; allow for form overhead.
+    client_max_body_size 12m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+    }
+}
+```
+
+Do not add security headers in the proxy. The server already sets
+Content-Security-Policy (with a per-request nonce), HSTS, `X-Frame-Options`,
+`X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy` and
+`Permissions-Policy`; a second copy from the proxy can conflict with them.
+
+## Running as a service (systemd)
+
+```ini
+[Unit]
+Description=RFWT
+After=network.target
+
+[Service]
+User=rfwt
+WorkingDirectory=/opt/rfwt
+Environment=RFWT_DATABASE_URL=sqlite:///var/lib/rfwt/rfwt.db
+Environment=RFWT_FILES_DIR=/var/lib/rfwt/files
+Environment=LEPTOS_SITE_ROOT=/opt/rfwt/site
+Environment=LEPTOS_SITE_ADDR=127.0.0.1:3000
+ExecStart=/opt/rfwt/rfwt-server
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rfwt
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+For the first start, set the two `RFWT_ADMIN_*` variables (for example with
+`systemctl edit rfwt`), start the service, sign in, then remove them.
+
+## Backups
+
+Back up the database and the files folder together; evidence rows in the
+database point at files by name, and each carries the file's SHA-256.
+
+The database runs in WAL mode, so copying `rfwt.db` alone while the server is
+running can miss recent writes. Use SQLite's online backup instead:
+
+```sh
+sqlite3 /var/lib/rfwt/rfwt.db ".backup '/backup/rfwt-$(date +%F).db'"
+rsync -a /var/lib/rfwt/files/ /backup/files/
+```
+
+Encrypt backups at rest, and delete them on the same schedule as the
+engagement data retention you agreed with clients.
+
+### Restore
+
+1. Stop the service.
+2. Copy the backed-up database over `rfwt.db` and delete any `rfwt.db-wal`
+   and `rfwt.db-shm` next to it.
+3. Restore the files folder.
+4. Start the service.
+
+## Upgrades
+
+Migrations run automatically when the server starts and are not reversible.
+Take a backup before starting a new version. If an upgrade fails, stop the
+service, restore the backup, and start the previous binary.
+
+## Accounts
+
+- Administrators create users, reset passwords and disable accounts on
+  **Administration > Users**. Disabling an account signs it out everywhere and
+  keeps its findings and evidence.
+- Each person changes their own password from **Account** in the sidebar.
+  Doing so signs out their other sessions.
+- After 5 wrong passwords in 15 minutes an account is locked for 15 minutes.
+  An administrator's password reset clears the lock.
+
+## Audit trail
+
+Every engagement keeps an append-only activity log (database triggers reject
+updates and deletes), downloadable as CSV from the engagement's Activity page.
+Exports, evidence downloads and evidence changes are recorded there.
+Account changes on the Users page are not yet recorded in it.

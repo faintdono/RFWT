@@ -1,0 +1,421 @@
+//! Axum HTTP handlers for the bearer-token REST API (`/api/v1/*`) and the
+//! MCP Streamable HTTP endpoint (`/mcp`).
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+};
+use rfwt_app::{
+    backend::{
+        AppError, AppState, mcp,
+        rest_api::{
+            self, AddEvidenceInput, AddOplogInput, CreateFindingInput, UpdateChecklistItemInput,
+            UpdateFindingInput,
+        },
+        tokens::authenticate_bearer,
+    },
+    model::EvidenceOwner,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::ServerState;
+
+pub fn router() -> Router<ServerState> {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/engagements", get(list_engagements))
+        .route("/api/v1/engagements/{id}", get(get_engagement))
+        .route("/api/v1/engagements/{id}/export", get(export_json))
+        .route("/api/v1/engagements/{id}/report.md", get(export_markdown))
+        .route(
+            "/api/v1/engagements/{id}/findings",
+            get(list_findings).post(create_finding),
+        )
+        .route(
+            "/api/v1/engagements/{id}/findings/{finding_id}",
+            get(get_finding).patch(update_finding),
+        )
+        .route(
+            "/api/v1/engagements/{id}/findings/{finding_id}/evidence",
+            post(add_finding_evidence),
+        )
+        .route("/api/v1/engagements/{id}/checklist", get(get_checklist))
+        .route(
+            "/api/v1/engagements/{id}/checklist/{item_id}",
+            patch(update_checklist_item),
+        )
+        .route(
+            "/api/v1/engagements/{id}/oplog",
+            get(list_oplog).post(add_oplog),
+        )
+        .route("/api/v1/engagements/{id}/activity", get(list_activity))
+        .route("/api/v1/library", get(list_library))
+        .route("/api/v1/checklists", get(list_checklist_templates))
+        .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+}
+
+fn api_error(err: AppError) -> Response {
+    let status = err.status();
+    let mut resp = (status, Json(json!({ "error": err.to_string() }))).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"rfwt\""),
+        );
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
+fn json_ok<T: serde::Serialize>(status: StatusCode, value: T) -> Response {
+    let mut resp = (status, Json(value)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
+async fn auth(
+    app: &AppState,
+    headers: &HeaderMap,
+) -> Result<rfwt_app::backend::tokens::AuthenticatedToken, AppError> {
+    authenticate_bearer(&app.pool, headers).await
+}
+
+// REST API v1 handlers -------------------------------------------------------
+
+async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    match auth(&state.app, &headers).await {
+        Ok(tok) => json_ok(StatusCode::OK, rest_api::token_info(&tok)),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn list_engagements(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_engagements(&state.app.pool, &tok).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn get_engagement(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::get_engagement(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn export_json(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::export_engagement_json(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn export_markdown(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::export_engagement_markdown(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(md) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/markdown; charset=utf-8"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+            ],
+            md,
+        )
+            .into_response(),
+        Err(e) => api_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FindingQuery {
+    q: Option<String>,
+    severity: Option<String>,
+}
+
+async fn list_findings(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<FindingQuery>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_findings(
+            &state.app.pool,
+            &tok,
+            id,
+            params.q.as_deref(),
+            params.severity.as_deref(),
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn get_finding(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::get_finding(&state.app.pool, &tok, id, finding_id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn create_finding(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<CreateFindingInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::create_finding(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::CREATED, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn update_finding(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+    Json(input): Json<UpdateFindingInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::update_finding(&state.app.pool, &tok, id, finding_id, input).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn add_finding_evidence(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+    Json(input): Json<AddEvidenceInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::add_text_evidence(
+            &state.app.pool,
+            &tok,
+            id,
+            EvidenceOwner::Finding(finding_id),
+            input,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::CREATED, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn get_checklist(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::get_checklist(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn update_checklist_item(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, item_id)): Path<(i64, i64)>,
+    Json(input): Json<UpdateChecklistItemInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::update_checklist_item(&state.app.pool, &tok, id, item_id, input).await
+    }
+    .await;
+    match result {
+        Ok(()) => json_ok(StatusCode::OK, json!({ "ok": true, "item_id": item_id })),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn list_oplog(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_oplog(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn add_oplog(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<AddOplogInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::add_oplog_entry(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(entry_id) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": entry_id })),
+        Err(e) => api_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ActivityQuery {
+    limit: Option<i64>,
+}
+
+async fn list_activity(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<ActivityQuery>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_activity(&state.app.pool, &tok, id, params.limit).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn list_library(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let result = async {
+        let _tok = auth(&state.app, &headers).await?;
+        rest_api::list_finding_library(&state.app.pool).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn list_checklist_templates(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let result = async {
+        let _tok = auth(&state.app, &headers).await?;
+        rest_api::list_checklist_templates(&state.app.pool).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+// MCP Streamable HTTP handlers -----------------------------------------------
+
+/// `POST /mcp`: stateless MCP Streamable HTTP JSON-RPC 2.0 endpoint.
+async fn mcp_post(State(state): State<ServerState>, headers: HeaderMap, body: String) -> Response {
+    let tok = match auth(&state.app, &headers).await {
+        Ok(t) => t,
+        Err(e) => return api_error(e),
+    };
+    match mcp::handle_message(&state.app.pool, &tok, &body).await {
+        Some(resp) => json_ok(StatusCode::OK, resp),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// `GET /mcp`: per MCP Streamable HTTP spec, stateless servers without SSE
+/// push return 405 Method Not Allowed.
+async fn mcp_get() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, HeaderValue::from_static("POST, DELETE"))],
+    )
+        .into_response()
+}
+
+/// `DELETE /mcp`: stateless session teardown acknowledgement.
+async fn mcp_delete() -> Response {
+    StatusCode::OK.into_response()
+}

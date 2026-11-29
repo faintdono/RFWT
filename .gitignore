@@ -3,5 +3,13 @@
 .env
 *.pem
 *.key
+/data/
 /uploads/
 /evidence/
+/.claude/
+/.impeccable/hook.cache.json
+
+# Local SQLite databases hold client evidence; never commit them.
+*.db
+*.db-shm
+*.db-wal
