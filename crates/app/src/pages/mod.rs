@@ -299,11 +299,7 @@ pub fn ProgressMeter(statuses: Vec<ItemStatus>) -> impl IntoView {
     ]
     .map(|s| (s, count(s)));
     let tested = total - remaining;
-    let pct_round = if total == 0 {
-        0
-    } else {
-        (tested * 100 + total / 2) / total
-    };
+    let pct_round = (tested * 100 + total / 2).checked_div(total).unwrap_or(0);
     let summary = format!(
         "{pct_round}% complete ({tested} of {total} tested): {}",
         parts
@@ -364,7 +360,7 @@ pub fn ProgressMeter(statuses: Vec<ItemStatus>) -> impl IntoView {
                 {parts
                     .iter()
                     .map(|(s, n)| {
-                        let p = if total == 0 { 0 } else { (*n * 100 + total / 2) / total };
+                        let p = (*n * 100 + total / 2).checked_div(total).unwrap_or(0);
                         view! {
                             <li class:is-zero=*n == 0>
                                 <span class="meter-legend-label">

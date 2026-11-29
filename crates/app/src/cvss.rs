@@ -371,7 +371,7 @@ fn score_cvss_metrics(m: CvssMetrics) -> Result<f64, String> {
     Ok(score)
 }
 
-fn parse_u8_kv<'a>(body: &'a str, keys: &[&str], min: u8, max: u8) -> Result<Vec<u8>, String> {
+fn parse_u8_kv(body: &str, keys: &[&str], min: u8, max: u8) -> Result<Vec<u8>, String> {
     let mut vals: Vec<Option<u8>> = vec![None; keys.len()];
     for part in body.split('/') {
         let (k, v) = part
