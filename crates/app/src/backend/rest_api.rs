@@ -137,7 +137,7 @@ pub async fn list_engagements(
             "SELECT e.id, e.name, e.client, e.kind, e.starts_on, e.ends_on, e.status,
                         (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = e.id)
                  FROM engagements e
-                 WHERE e.id = ?
+                 WHERE e.id = ? AND e.deleted_at IS NULL
                  ORDER BY e.id DESC",
         )
         .bind(eid)
@@ -148,6 +148,7 @@ pub async fn list_engagements(
                 "SELECT e.id, e.name, e.client, e.kind, e.starts_on, e.ends_on, e.status,
                         (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = e.id)
                  FROM engagements e
+                 WHERE e.deleted_at IS NULL
                  ORDER BY CASE e.status WHEN 'active' THEN 0 WHEN 'reporting' THEN 1 ELSE 2 END, e.id DESC",
             )
             .fetch_all(pool)
@@ -199,7 +200,7 @@ pub async fn get_engagement(
                 (SELECT COUNT(*) FROM checklist_items c WHERE c.engagement_id = e.id),
                 (SELECT COUNT(*) FROM checklist_items c WHERE c.engagement_id = e.id AND c.status != 'not-started')
          FROM engagements e
-         WHERE e.id = ?",
+         WHERE e.id = ? AND e.deleted_at IS NULL",
     )
     .bind(engagement_id)
     .fetch_one(pool)
@@ -259,7 +260,7 @@ pub async fn list_findings(
         String,
     )> = sqlx::query_as(
         "SELECT f.id, f.title, f.severity, f.target, f.checklist_ref,
-                (SELECT COUNT(*) FROM evidence v WHERE v.finding_id = f.id),
+                (SELECT COUNT(*) FROM evidence_links l WHERE l.finding_id = f.id),
                 f.updated_at, f.cvss_vector, f.description
          FROM findings f
          WHERE f.engagement_id = ?
@@ -382,8 +383,9 @@ pub async fn get_finding(
     )> = sqlx::query_as(
         "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256, u.display_name, v.created_at
          FROM evidence v JOIN users u ON u.id = v.created_by
-         WHERE v.finding_id = ?
-         ORDER BY v.id",
+         JOIN evidence_links l ON l.evidence_id = v.id
+         WHERE l.finding_id = ?
+         ORDER BY l.id",
     )
     .bind(finding_id)
     .fetch_all(pool)
@@ -401,7 +403,13 @@ pub async fn get_finding(
             sha256,
             created_by: e_by,
             created_at: e_at,
+            links: Vec::new(),
         });
+    }
+    let ids: Vec<i64> = evidence.iter().map(|e| e.id).collect();
+    let mut links = super::evidence::links_of(pool, &ids).await?;
+    for e in &mut evidence {
+        e.links = links.remove(&e.id).unwrap_or_default();
     }
 
     Ok(Finding {
@@ -591,47 +599,51 @@ pub async fn add_text_evidence(
         return Err(AppError::invalid("Content is required."));
     }
 
-    let digest = files::sha256_hex(format!("{body}\n{body2}").as_bytes());
-    let owner_label = activity::owner_label(pool, owner).await?;
-    let summary = activity::describe_evidence(kind.key(), &title, &owner_label, &digest);
-    let (finding_id, checklist_item_id) = files::owner_columns(owner);
-
-    let (id, created_at): (i64, String) = sqlx::query_as(
-        "INSERT INTO evidence (finding_id, checklist_item_id, kind, title, body, body2, sha256, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING id, created_at",
+    // Same rules as the web forms: identical content is linked, not stored twice.
+    let saved = super::evidence::add_text(
+        pool,
+        engagement_id,
+        owner,
+        kind,
+        &title,
+        &body,
+        &body2,
+        token.creator_user_id,
     )
-    .bind(finding_id)
-    .bind(checklist_item_id)
-    .bind(kind.key())
-    .bind(&title)
-    .bind(&body)
-    .bind(&body2)
-    .bind(&digest)
-    .bind(token.creator_user_id)
-    .fetch_one(pool)
     .await?;
+    let owner_label = activity::owner_label(pool, owner).await?;
+    let summary = activity::describe_evidence(kind.key(), &title, &owner_label, &saved.sha256);
+    let (action, verb) = if saved.reused {
+        ("evidence.linked", "Linked existing")
+    } else {
+        ("evidence.added", "Added")
+    };
 
     let actor = token.actor_user();
     activity::record(
         pool,
         engagement_id,
         &actor,
-        "evidence.added",
-        format!("Added {summary}"),
+        action,
+        format!("{verb} {summary}"),
     )
     .await?;
 
+    let links = super::evidence::links_of(pool, &[saved.id])
+        .await?
+        .remove(&saved.id)
+        .unwrap_or_default();
     Ok(Evidence {
-        id,
+        id: saved.id,
         kind,
         title,
         body,
         body2,
         original_name: None,
-        sha256: digest,
+        sha256: saved.sha256,
         created_by: actor.display_name,
-        created_at,
+        created_at: saved.created_at,
+        links,
     })
 }
 
@@ -662,8 +674,8 @@ pub async fn get_checklist(
                 u.display_name, i.updated_at,
                 (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = i.engagement_id AND f.checklist_ref = i.ref),
                 (SELECT COUNT(*) FROM checklist_comments c WHERE c.item_id = i.id),
-                (SELECT COUNT(*) FROM evidence v WHERE v.checklist_item_id = i.id
-                    OR v.finding_id IN (SELECT f.id FROM findings f WHERE f.engagement_id = i.engagement_id AND f.checklist_ref = i.ref))
+                (SELECT COUNT(DISTINCT l.evidence_id) FROM evidence_links l WHERE l.checklist_item_id = i.id
+                    OR l.finding_id IN (SELECT f.id FROM findings f WHERE f.engagement_id = i.engagement_id AND f.checklist_ref = i.ref))
          FROM checklist_items i
          LEFT JOIN users u ON u.id = i.updated_by
          WHERE i.engagement_id = ?
@@ -934,10 +946,11 @@ pub async fn list_checklist_templates(
 // Helpers --------------------------------------------------------------------
 
 async fn ensure_engagement_exists(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {
-    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM engagements WHERE id = ?")
-        .bind(engagement_id)
-        .fetch_optional(pool)
-        .await?;
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM engagements WHERE id = ? AND deleted_at IS NULL")
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?;
     if exists.is_none() {
         return Err(AppError::NotFound);
     }

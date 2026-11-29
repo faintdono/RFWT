@@ -64,6 +64,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         println!("created administrator {username}");
     }
+
+    let seed_only = std::env::args().any(|a| a == "--seed-example");
+    let seed_on_start = matches!(
+        std::env::var("RFWT_SEED_EXAMPLE").ok().as_deref(),
+        Some("1" | "true" | "yes")
+    );
+    if seed_only || seed_on_start {
+        match rfwt_app::backend::example::seed_example_for_first_admin(&pool).await {
+            Ok(Some(id)) => println!(
+                "seeded example engagement '{}' (id {id})",
+                rfwt_app::backend::example::EXAMPLE_ENGAGEMENT_NAME
+            ),
+            Ok(None) => println!(
+                "example engagement '{}' already exists",
+                rfwt_app::backend::example::EXAMPLE_ENGAGEMENT_NAME
+            ),
+            Err(e) => return Err(format!("could not seed example engagement: {e:?}").into()),
+        }
+        if seed_only {
+            return Ok(());
+        }
+    }
+
     let app = AppState {
         pool,
         files_dir: PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
@@ -232,6 +255,7 @@ async fn upload(
     let result = store_screenshot(
         &app.pool,
         &app.files_dir,
+        engagement_id,
         owner,
         user.id,
         &title,
@@ -239,21 +263,28 @@ async fn upload(
         &bytes,
     )
     .await;
-    if let Ok(digest) = &result {
+    if let Ok(saved) = &result {
         let owner_label = activity::owner_label(&app.pool, owner)
             .await
             .unwrap_or_default();
-        let summary = activity::describe_evidence("screenshot", title.trim(), &owner_label, digest);
+        let summary =
+            activity::describe_evidence("screenshot", title.trim(), &owner_label, &saved.sha256);
+        let (action, verb) = if saved.reused {
+            ("evidence.linked", "Linked existing")
+        } else {
+            ("evidence.added", "Uploaded")
+        };
         let _ = activity::record(
             &app.pool,
             engagement_id,
             &user,
-            "evidence.added",
-            format!("Uploaded {summary}"),
+            action,
+            format!("{verb} {summary}"),
         )
         .await;
     }
     back(match result {
+        Ok(saved) if saved.reused => "linked",
         Ok(_) => "ok",
         Err(AppError::Invalid(msg)) => match msg.as_str() {
             m if m.starts_with("Only ") => "type",
@@ -577,11 +608,7 @@ async fn serve_file(
         Option<String>,
         Option<String>,
     ) = sqlx::query_as(
-        "SELECT COALESCE(f.engagement_id, i.engagement_id), v.file_name, v.mime, v.original_name
-         FROM evidence v
-         LEFT JOIN findings f ON f.id = v.finding_id
-         LEFT JOIN checklist_items i ON i.id = v.checklist_item_id
-         WHERE v.id = ?",
+        "SELECT engagement_id, file_name, mime, original_name FROM evidence WHERE id = ?",
     )
     .bind(id)
     .fetch_one(&app.pool)

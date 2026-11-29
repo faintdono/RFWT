@@ -3,11 +3,14 @@ mod activity;
 mod admin;
 mod api_access;
 mod checklist;
+mod engagement_menu;
 mod engagements;
+mod evidence;
 mod findings;
 mod layouts;
 mod library;
 mod members;
+pub(crate) mod modal;
 mod oplog;
 mod picker;
 mod templates;
@@ -202,11 +205,32 @@ pub fn ConfirmDelete(
     #[prop(optional, into)] aria_label: Option<String>,
     children: Children,
 ) -> impl IntoView {
+    let open = RwSignal::new(false);
+    // The dialog names the item: "Delete evidence GetUserSPNs output?"
+    let title = format!(
+        "{}?",
+        aria_label.clone().unwrap_or_else(|| label.to_owned())
+    );
     view! {
-        <details class="confirm">
-            <summary class="btn danger-quiet" aria-label=aria_label>{label}</summary>
-            <div class="confirm-body">{children()}</div>
-        </details>
+        <button
+            type="button"
+            class="btn danger-quiet"
+            aria-label=aria_label
+            aria-haspopup="dialog"
+            on:click=move |_| open.set(true)
+        >
+            {label}
+        </button>
+        <modal::Modal open=open title=title danger=true>
+            // Submitting the caller's form closes the dialog; its result shows on the page.
+            <div class="confirm-dialog" on:submit=move |_| open.set(false)>
+                {children()}
+                // Focus starts on the safe choice.
+                <button type="button" class="btn" autofocus on:click=move |_| open.set(false)>
+                    "Cancel"
+                </button>
+            </div>
+        </modal::Modal>
     }
 }
 

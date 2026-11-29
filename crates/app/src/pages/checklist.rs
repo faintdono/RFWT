@@ -58,6 +58,7 @@ pub fn ChecklistPage() -> impl IntoView {
     let remove_checklist = ServerAction::<RemoveChecklistFromEngagement>::new();
     let add_evidence = ServerAction::<AddTextEvidence>::new();
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
+    let links = super::evidence::LinkActions::provide();
     // The expanded row survives refreshes after each save. `?item=` (set after
     // a screenshot upload) reopens that row; `?list=` picks the tab.
     let query = use_query_map();
@@ -72,8 +73,6 @@ pub fn ChecklistPage() -> impl IntoView {
             && matches!(add_checklist.value().get_untracked(), Some(Ok(_)))
         {
             adding.set(false);
-            // The panel held the focused button; hand focus back to its toggle.
-            focus_id("add-checklist-toggle");
         }
         v
     });
@@ -110,6 +109,7 @@ pub fn ChecklistPage() -> impl IntoView {
                 remove_checklist.version().get(),
                 add_evidence.version().get(),
                 remove_evidence.version().get(),
+                links.version(),
             )
         },
         |(id, ..)| with_id(id, get_checklist),
@@ -192,11 +192,10 @@ pub fn ChecklistPage() -> impl IntoView {
                                                         type="button"
                                                         class="btn"
                                                         id="add-checklist-toggle"
-                                                        aria-expanded=move || adding.get().to_string()
-                                                        aria-controls=move || adding.get().then_some("add-checklist-panel")
-                                                        on:click=move |_| adding.update(|a| *a = !*a)
+                                                        aria-haspopup="dialog"
+                                                        on:click=move |_| adding.set(true)
                                                     >
-                                                        {move || if adding.get() { "Cancel" } else { "Add checklist" }}
+                                                        "Add checklist"
                                                     </button>
                                                 }
                                             })}
@@ -218,17 +217,30 @@ pub fn ChecklistPage() -> impl IntoView {
                                     }}
                                 </p>
                             </div>
-                            {role.can_manage().then(|| view! { <AddChecklist engagement=eid action=add_checklist chosen=chosen/> })}
+                            {role
+                                .can_manage()
+                                .then(|| {
+                                    view! {
+                                        <section class="section panel-static add-checklist" aria-labelledby="add-checklist-h">
+                                            <h2 id="add-checklist-h">"Add a checklist"</h2>
+                                            <AddChecklist engagement=eid action=add_checklist chosen=chosen/>
+                                        </section>
+                                    }
+                                })}
                         }
                             .into_any()
                     } else {
                         view! {
                             <ChecklistTabs lists=lists current=current.clone() chosen=chosen/>
-                            <Show when=move || adding.get() && role.can_manage()>
-                                <FocusFirst>
-                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen/>
-                                </FocusFirst>
-                            </Show>
+                            {role
+                                .can_manage()
+                                .then(|| {
+                                    view! {
+                                        <super::modal::Modal open=adding title="Add a checklist">
+                                            <AddChecklist engagement=eid action=add_checklist chosen=chosen/>
+                                        </super::modal::Modal>
+                                    }
+                                })}
                             {move || {
                                 let name = current()?;
                                 let (source, categories) = lists
@@ -319,35 +331,6 @@ pub fn ChecklistPage() -> impl IntoView {
             })}
         </Transition>
     }
-}
-
-/// Moves keyboard focus to the element with `id`, if it is on the page.
-/// Only called from event handlers and effects, so only in the browser.
-fn focus_id(id: &str) {
-    if let Some(el) = document().get_element_by_id(id) {
-        use leptos::wasm_bindgen::JsCast;
-        if let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>() {
-            let _ = el.focus();
-        }
-    }
-}
-
-/// Wraps a form that opens on request and moves focus to its first field
-/// once it is on the page (effects run in the browser only).
-#[component]
-fn FocusFirst(children: Children) -> impl IntoView {
-    let wrap = NodeRef::<leptos::html::Div>::new();
-    Effect::new(move |_| {
-        if let Some(el) = wrap.get()
-            && let Ok(Some(field)) = el.query_selector("input:not([type=hidden]), select, textarea")
-        {
-            use leptos::wasm_bindgen::JsCast;
-            if let Ok(field) = field.dyn_into::<leptos::web_sys::HtmlElement>() {
-                let _ = field.focus();
-            }
-        }
-    });
-    view! { <div class="focus-first" node_ref=wrap>{children()}</div> }
 }
 
 /// Percent-encodes a checklist name for the `?list=` query.
@@ -653,27 +636,36 @@ fn CheckDetail(
     let eid = engagement;
     let item_id = item.id;
     let me = expect_context::<CurrentUser>();
+    let links = expect_context::<super::evidence::LinkActions>();
     let evidence = Resource::new(
         move || {
             (
                 add_evidence.version().get(),
                 remove_evidence.version().get(),
+                links.version(),
             )
         },
         move |_| list_checklist_evidence(eid, item_id),
     );
     let evidence_heading = format!("evidence-{item_id}-h");
-    // The add form stays tucked away until asked for, except right after an
-    // upload, when it shows the result.
+    // The add form stays tucked away in a modal until asked for, except right
+    // after an upload, when it opens to show the result.
     let adding = RwSignal::new(use_query_map().with_untracked(|q| q.get("upload").is_some()));
+    Effect::new(move |prev: Option<usize>| {
+        let v = add_evidence.version().get();
+        if prev.is_some_and(|p| p != v)
+            && matches!(add_evidence.value().get_untracked(), Some(Ok(())))
+        {
+            adding.set(false);
+        }
+        v
+    });
     let comments = Resource::new(
         move || (add_comment.version().get(), delete_comment.version().get()),
         move |_| list_checklist_comments(eid, item_id),
     );
     let note_id = format!("note-{item_id}");
     let note_help = format!("note-{item_id}-help");
-    // Set when the add form closes, so the reappearing toggle takes focus.
-    let refocus_add = RwSignal::new(false);
     let note_heading = format!("note-{item_id}-h");
     let comment_id = format!("comment-{item_id}");
     let comment_heading = format!("comment-{item_id}-h");
@@ -760,6 +752,13 @@ fn CheckDetail(
                                                     let from = e.finding.clone();
                                                     // Evidence that belongs to a finding is managed on that finding.
                                                     let removable = from.is_none() && role.can_manage();
+                                                    let unlinkable = from.is_none() && role.can_contribute();
+                                                    let others: Vec<String> = e
+                                                        .evidence
+                                                        .links_besides(EvidenceOwner::ChecklistItem(item_id))
+                                                        .into_iter()
+                                                        .map(|l| l.label.clone())
+                                                        .collect();
                                                     view! {
                                                         <li>
                                                             <details class="evidence-row">
@@ -767,9 +766,11 @@ fn CheckDetail(
                                                                     <span class="chip neutral">{e.evidence.kind.label()}</span>
                                                                     <span class="evidence-row-title">{e.evidence.title.clone()}</span>
                                                                     <span class="muted evidence-row-origin">
-                                                                        {match &from {
-                                                                            Some((_, title)) => format!("From finding: {title}"),
-                                                                            None => "On this item".to_owned(),
+                                                                        {match (&from, others.as_slice()) {
+                                                                            (Some((_, title)), _) => format!("From finding: {title}"),
+                                                                            (None, []) => "On this item".to_owned(),
+                                                                            (None, [one]) => format!("Also on {one}"),
+                                                                            (None, many) => format!("Also on {} other places", many.len()),
                                                                         }}
                                                                     </span>
                                                                 </summary>
@@ -786,6 +787,8 @@ fn CheckDetail(
                                                                     engagement=eid
                                                                     removable=removable
                                                                     remove=remove_evidence
+                                                                    owner=EvidenceOwner::ChecklistItem(item_id)
+                                                                    unlinkable=unlinkable
                                                                 />
                                                             </details>
                                                         </li>
@@ -800,54 +803,30 @@ fn CheckDetail(
                         })}
                     </Suspense>
                     {form_status(remove_evidence.value(), None)}
+                    {form_status(links.unlink.value(), None)}
                     {role
                         .can_contribute()
                         .then(|| {
                             view! {
-                                <Show
-                                    when=move || adding.get()
-                                    fallback=move || {
-                                        let toggle = NodeRef::<leptos::html::Button>::new();
-                                        // Back from Close: focus returns to this toggle.
-                                        Effect::new(move |_| {
-                                            if let Some(button) = toggle.get()
-                                                && refocus_add.get_untracked()
-                                            {
-                                                refocus_add.set(false);
-                                                let _ = button.focus();
-                                            }
-                                        });
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class="btn add-evidence-toggle"
-                                                node_ref=toggle
-                                                on:click=move |_| adding.set(true)
-                                            >
-                                                "Add evidence"
-                                            </button>
-                                        }
-                                    }
-                                >
-                                    <FocusFirst>
+                                <div class="evidence-add-row">
+                                    <button
+                                        type="button"
+                                        class="btn add-evidence-toggle"
+                                        aria-haspopup="dialog"
+                                        on:click=move |_| adding.set(true)
+                                    >
+                                        "Add evidence"
+                                    </button>
+                                    <super::modal::Modal open=adding title="Add evidence" wide=true>
                                         <AddEvidence
                                             engagement=eid
                                             owner=EvidenceOwner::ChecklistItem(item_id)
                                             action=add_evidence
-                                            nested=true
+                                            in_modal=true
                                         />
-                                    </FocusFirst>
-                                    <button
-                                        type="button"
-                                        class="btn small add-evidence-toggle"
-                                        on:click=move |_| {
-                                            refocus_add.set(true);
-                                            adding.set(false);
-                                        }
-                                    >
-                                        "Close"
-                                    </button>
-                                </Show>
+                                    </super::modal::Modal>
+                                    <super::evidence::LinkExisting engagement=eid owner=EvidenceOwner::ChecklistItem(item_id)/>
+                                </div>
                             }
                         })}
                 </section>
@@ -975,6 +954,16 @@ fn CheckDetail(
                     }
                         .into_any()
                 }}
+                {role
+                    .can_contribute()
+                    .then(|| {
+                        view! {
+                            <a class="btn small" href=format!("/engagements/{eid}/findings?from_item={item_id}")>
+                                "New finding from this item"
+                            </a>
+                            <p class="help">"Links the item and its evidence to the new finding."</p>
+                        }
+                    })}
             </aside>
         </div>
     }
@@ -1020,9 +1009,7 @@ fn AddChecklist(
     };
 
     view! {
-        <section class="section panel-static add-checklist" id="add-checklist-panel" aria-labelledby="add-checklist-h">
-            <h2 id="add-checklist-h">"Add a checklist"</h2>
-            <ActionForm action=action>
+        <ActionForm action=action>
                 <input type="hidden" name="id" value=engagement/>
                 <div class="field">
                     <label for="add-template">"Checklist"</label>
@@ -1056,6 +1043,5 @@ fn AddChecklist(
                     {move || if action.pending().get() { "Adding…" } else { "Add checklist" }}
                 </button>
             </ActionForm>
-        </section>
     }
 }

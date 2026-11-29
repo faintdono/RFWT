@@ -3,6 +3,8 @@
 pub mod activity;
 pub mod auth;
 pub mod checklists;
+pub mod evidence;
+pub mod example;
 pub mod files;
 pub mod mcp;
 pub mod oplog;
@@ -32,12 +34,65 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, Box<dyn std::erro
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal);
+    let db_file = options.get_filename().to_path_buf();
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
         .connect_with(options)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    if let Some(backup) = backup_before_migrating(&pool, &migrator, &db_file).await? {
+        println!(
+            "backed up the database to {} before migrating",
+            backup.display()
+        );
+    }
+    migrator.run(&pool).await?;
     Ok(pool)
+}
+
+/// Migrations change data and can't be undone, so an existing database is
+/// copied to `<file>.before-<version>.bak` (a consistent `VACUUM INTO`
+/// snapshot) before any pending migration runs. Returns the backup's path.
+/// New and in-memory databases are not backed up.
+async fn backup_before_migrating(
+    pool: &SqlitePool,
+    migrator: &sqlx::migrate::Migrator,
+    db_file: &std::path::Path,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let in_memory =
+        db_file.as_os_str().is_empty() || db_file.to_string_lossy().contains(":memory:");
+    let tracked: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if in_memory || tracked.is_none() {
+        return Ok(None);
+    }
+    let applied: Vec<(i64,)> =
+        sqlx::query_as("SELECT version FROM _sqlx_migrations WHERE success = 1")
+            .fetch_all(pool)
+            .await?;
+    let Some(first_pending) = migrator
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| !applied.iter().any(|(a,)| a == v))
+        .min()
+    else {
+        return Ok(None);
+    };
+    let mut name = db_file.as_os_str().to_owned();
+    name.push(format!(".before-{first_pending:04}.bak"));
+    let backup = PathBuf::from(name);
+    if backup.exists() {
+        // A retry after a failed start: keep the first, untouched copy.
+        return Ok(Some(backup));
+    }
+    sqlx::query("VACUUM INTO ?")
+        .bind(backup.to_string_lossy().into_owned())
+        .execute(pool)
+        .await?;
+    Ok(Some(backup))
 }
 
 /// Errors shown to users. Database and I/O details are logged, never returned.

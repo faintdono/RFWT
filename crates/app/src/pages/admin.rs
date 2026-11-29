@@ -3,6 +3,7 @@ use leptos_meta::Title;
 
 use super::{
     Avatar, ConfirmDelete, Loading, error_view, form_status,
+    modal::Modal,
     picker::{PeoplePicker, SearchScope},
 };
 use crate::{
@@ -21,6 +22,18 @@ pub fn UsersPage() -> impl IntoView {
         move || (create.version().get(), toggle.version().get()),
         |_| list_users(),
     );
+    // The dialog lives outside the list's Transition, so a failed create keeps
+    // the form and its error; a successful one closes and clears it.
+    let new_open = RwSignal::new(false);
+    let new_form = NodeRef::<leptos::html::Form>::new();
+    Effect::new(move |_| {
+        if let Some(Ok(())) = create.value().get() {
+            new_open.set(false);
+            if let Some(f) = new_form.get_untracked() {
+                f.reset();
+            }
+        }
+    });
 
     view! {
         <Title text="Users | RFWT"/>
@@ -60,6 +73,16 @@ pub fn UsersPage() -> impl IntoView {
                                                 }
                                             })}
                                     </p>
+                                </div>
+                                <div class="page-actions">
+                                    <button
+                                        type="button"
+                                        class="btn primary"
+                                        aria-haspopup="dialog"
+                                        on:click=move |_| new_open.set(true)
+                                    >
+                                        "New user"
+                                    </button>
                                 </div>
                             </header>
                             {form_status(reset.value(), Some("Password reset. The user was signed out everywhere."))}
@@ -119,28 +142,13 @@ pub fn UsersPage() -> impl IntoView {
                                                             {(uid != me)
                                                                 .then(|| {
                                                                     view! {
-                                                                    <details class="confirm">
-                                                                        <summary class="btn small" aria-label=reset_label>"Reset password"</summary>
-                                                                        <div class="confirm-body">
-                                                                            <ActionForm action=reset>
-                                                                                <input type="hidden" name="user_id" value=uid/>
-                                                                                <div class="field">
-                                                                                    <label for=pw_id.clone()>"New password"</label>
-                                                                                    <input
-                                                                                        id=pw_id
-                                                                                        name="password"
-                                                                                        type="password"
-                                                                                        autocomplete="new-password"
-                                                                                        minlength="12"
-                                                                                        required
-                                                                                    />
-                                                                                </div>
-                                                                                <button class="btn primary small" type="submit">
-                                                                                    "Set password"
-                                                                                </button>
-                                                                            </ActionForm>
-                                                                        </div>
-                                                                    </details>
+                                                                    <ResetPassword
+                                                                        user_id=uid
+                                                                        name=name.clone()
+                                                                        field_id=pw_id
+                                                                        label=reset_label
+                                                                        action=reset
+                                                                    />
                                                                     }
                                                                 })}
                                                             {match (u.disabled, uid == me) {
@@ -177,18 +185,24 @@ pub fn UsersPage() -> impl IntoView {
                                     </tbody>
                                 </table>
                             </div>
-                            <section class="section panel-static new-user" aria-labelledby="new-user-h">
-                                <h2 id="new-user-h">"New user"</h2>
-                                <p class="muted">
-                                    "Engagement roles are set per engagement by its PM. Administrators can also create users and engagements."
-                                </p>
-                                <ActionForm action=create>
+                        }
+                            .into_any()
+                    }
+                }
+            })}
+        </Transition>
+        <Modal open=new_open title="New user" wide=true>
+            <p class="muted">
+                "Engagement roles are set per engagement by its PM. Administrators can also create users and engagements."
+            </p>
+                                <ActionForm action=create node_ref=new_form>
                                     <div class="form-grid">
                                         <div class="field">
                                             <label for="nu-username">"Username"</label>
                                             <input
                                                 id="nu-username"
                                                 name="username"
+                                                autofocus
                                                 required
                                                 autocomplete="off"
                                                 spellcheck="false"
@@ -217,7 +231,7 @@ pub fn UsersPage() -> impl IntoView {
                                             <label for="nu-admin">"Administrator"</label>
                                         </div>
                                     </div>
-                                    {form_status(create.value(), Some("User created."))}
+                                    {form_status(create.value(), None)}
                                     <button
                                         class="btn primary"
                                         type="submit"
@@ -227,13 +241,54 @@ pub fn UsersPage() -> impl IntoView {
                                         {move || if create.pending().get() { "Creating…" } else { "Create user" }}
                                     </button>
                                 </ActionForm>
-                            </section>
-                        }
-                            .into_any()
-                    }
-                }
-            })}
-        </Transition>
+        </Modal>
+    }
+}
+
+/// "Reset password" opens a small dialog with the new password field.
+#[component]
+fn ResetPassword(
+    user_id: i64,
+    name: String,
+    field_id: String,
+    label: String,
+    action: ServerAction<ResetPassword>,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    view! {
+        <button type="button" class="btn small" aria-label=label aria-haspopup="dialog" on:click=move |_| open.set(true)>
+            "Reset password"
+        </button>
+        <Modal open=open title=format!("Reset password for {name}")>
+            // The result shows at the top of the page once the dialog closes.
+            <ActionForm action=action on:submit=move |_| open.set(false)>
+                <input type="hidden" name="user_id" value=user_id/>
+                <div class="field">
+                    <label for=field_id.clone()>"New password"</label>
+                    <input
+                        id=field_id.clone()
+                        name="password"
+                        type="password"
+                        autocomplete="new-password"
+                        minlength="12"
+                        required
+                        autofocus
+                        aria-describedby=format!("{field_id}-help")
+                    />
+                    <p id=format!("{field_id}-help") class="help">
+                        "At least 12 characters. They are signed out everywhere."
+                    </p>
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn" on:click=move |_| open.set(false)>
+                        "Cancel"
+                    </button>
+                    <button class="btn primary" type="submit">
+                        "Set password"
+                    </button>
+                </div>
+            </ActionForm>
+        </Modal>
     }
 }
 
@@ -256,6 +311,16 @@ pub fn GroupsPage() -> impl IntoView {
         },
         |_| list_groups(),
     );
+    let new_open = RwSignal::new(false);
+    let new_form = NodeRef::<leptos::html::Form>::new();
+    Effect::new(move |_| {
+        if let Some(Ok(())) = create.value().get() {
+            new_open.set(false);
+            if let Some(f) = new_form.get_untracked() {
+                f.reset();
+            }
+        }
+    });
 
     view! {
         <Title text="Groups | RFWT"/>
@@ -286,6 +351,16 @@ pub fn GroupsPage() -> impl IntoView {
                                 " · adding a group to an engagement copies its members at that moment"
                             </p>
                         </div>
+                        <div class="page-actions">
+                            <button
+                                type="button"
+                                class="btn primary"
+                                aria-haspopup="dialog"
+                                on:click=move |_| new_open.set(true)
+                            >
+                                "New group"
+                            </button>
+                        </div>
                     </header>
                     {form_status(delete.value(), None)}
                     {form_status(add.value(), None)}
@@ -295,17 +370,16 @@ pub fn GroupsPage() -> impl IntoView {
                     .into_any()
             })}
         </Transition>
-        <section class="section panel-static new-group" aria-labelledby="new-group-h">
-            <h2 id="new-group-h">"New group"</h2>
-            <p class="muted measure">
+        <Modal open=new_open title="New group">
+            <p class="muted">
                 "Adding a group to an engagement adds the people in it at that moment. Changing a group later does not change engagement access."
             </p>
-            <ActionForm action=create>
+            <ActionForm action=create node_ref=new_form>
                 <div class="field">
                     <label for="ng-name">"Group name"</label>
-                    <input id="ng-name" name="name" required maxlength="100" autocomplete="off"/>
+                    <input id="ng-name" name="name" required maxlength="100" autocomplete="off" autofocus/>
                 </div>
-                {form_status(create.value(), Some("Group created."))}
+                {form_status(create.value(), None)}
                 <button
                     class="btn primary"
                     type="submit"
@@ -315,7 +389,7 @@ pub fn GroupsPage() -> impl IntoView {
                     {move || if create.pending().get() { "Creating…" } else { "Create group" }}
                 </button>
             </ActionForm>
-        </section>
+        </Modal>
     }
 }
 

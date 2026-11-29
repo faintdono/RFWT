@@ -31,8 +31,9 @@ pub async fn entries(
         "SELECT i.id, i.source, i.ref, i.category, i.title, i.status, i.note, u.display_name, i.updated_at,
                 (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = i.engagement_id AND f.checklist_ref = i.ref),
                 (SELECT COUNT(*) FROM checklist_comments c WHERE c.item_id = i.id),
-                (SELECT COUNT(*) FROM evidence v LEFT JOIN findings f ON f.id = v.finding_id
-                  WHERE v.checklist_item_id = i.id
+                (SELECT COUNT(DISTINCT l.evidence_id) FROM evidence_links l
+                  LEFT JOIN findings f ON f.id = l.finding_id
+                  WHERE l.checklist_item_id = i.id
                      OR (f.engagement_id = i.engagement_id AND f.checklist_ref = i.ref))
          FROM checklist_items i LEFT JOIN users u ON u.id = i.updated_by
          WHERE i.engagement_id = ? ORDER BY i.position, i.id",
@@ -165,13 +166,13 @@ pub async fn engagement_csv(pool: &SqlitePool, engagement_id: i64) -> Result<Str
     .await?;
 
     // Evidence on each item directly, or on a finding linked to it.
-    let evidence: Vec<(Option<i64>, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT v.checklist_item_id, f.checklist_ref, v.kind, v.title
-         FROM evidence v
-         LEFT JOIN findings f ON f.id = v.finding_id
-         LEFT JOIN checklist_items i ON i.id = v.checklist_item_id
-         WHERE i.engagement_id = ?1 OR f.engagement_id = ?1
-         ORDER BY v.id",
+    let evidence: Vec<ProofRow> = sqlx::query_as(
+        "SELECT l.checklist_item_id, f.checklist_ref, v.id, v.kind, v.title
+         FROM evidence_links l
+         JOIN evidence v ON v.id = l.evidence_id
+         LEFT JOIN findings f ON f.id = l.finding_id
+         WHERE v.engagement_id = ?1
+         ORDER BY l.id",
     )
     .bind(engagement_id)
     .fetch_all(pool)
@@ -199,11 +200,14 @@ pub async fn engagement_csv(pool: &SqlitePool, engagement_id: i64) -> Result<Str
                 None => format!("{severity}: {title}"),
             })
             .collect();
+        // Evidence linked to both the item and its finding is listed once.
+        let mut seen = std::collections::HashSet::new();
         let proof: Vec<String> = evidence
             .iter()
             .filter(|(item_id, r, ..)| {
                 *item_id == Some(item.id) || r.as_deref() == Some(item.item_ref.as_str())
             })
+            .filter(|(_, _, id, ..)| seen.insert(*id))
             .map(|(.., kind, title)| {
                 let kind = EvidenceKind::from_key(kind).map_or("Evidence", EvidenceKind::label);
                 format!("{kind}: {title}")
@@ -230,3 +234,6 @@ pub async fn engagement_csv(pool: &SqlitePool, engagement_id: i64) -> Result<Str
     }
     Ok(out)
 }
+
+/// checklist_item_id, finding's checklist_ref, evidence id, kind, title
+type ProofRow = (Option<i64>, Option<String>, i64, String, String);

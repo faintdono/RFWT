@@ -4558,8 +4558,12 @@
   }
 
   .evidence-row-origin {
+    min-width: 0;
+    max-width: 45%;
     margin-left: auto;
+    overflow: hidden;
     font-size: var(--text-xs);
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
@@ -5411,5 +5415,501 @@
     .oplog-output > summary {
       min-height: 44px;
     }
+  }
+}
+
+/* Shared evidence: where else it is linked, and the link-existing panel. */
+@layer pages {
+  .also-on {
+    margin: 0;
+    font-size: var(--text-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .viewer > .also-on {
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--color-rule);
+    background: var(--color-raised);
+  }
+
+  /* Add evidence and Link existing share a row; an open form takes the full width. */
+  .evidence-add-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-2);
+    margin-top: var(--space-4);
+  }
+
+  .evidence-add-row > :not(.btn) {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
+  .evidence-add-row > .add-evidence-toggle,
+  .check-detail .evidence-add-row > .add-evidence-toggle {
+    margin-top: 0;
+  }
+
+  .link-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    max-width: 100%;
+    gap: var(--space-2);
+    margin-top: var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+  }
+
+  .link-panel > h3 {
+    margin: 0;
+    font-size: var(--text-md);
+  }
+
+  .link-panel .help {
+    margin: 0;
+    max-width: 68ch;
+  }
+
+  .link-filter {
+    width: 100%;
+    max-width: 28rem;
+    padding: var(--space-1) var(--space-2);
+    border: 1px solid var(--color-control-edge);
+    border-radius: var(--radius);
+    background: var(--color-ground);
+    color: var(--color-ink);
+    font: inherit;
+  }
+
+  .link-filter:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 1px;
+  }
+
+  .link-group {
+    margin: var(--space-2) 0 0;
+    color: var(--color-ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .link-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 18rem;
+    overflow-y: auto;
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+  }
+
+  .link-row {
+    display: flex;
+    flex-shrink: 0;
+    min-width: 0;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: 2.5rem;
+    padding: var(--space-1) var(--space-3);
+    font-size: var(--text-sm);
+  }
+
+  .link-row + .link-row {
+    border-top: 1px solid var(--color-rule);
+  }
+
+  .link-row-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .link-row-title {
+    overflow: hidden;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .link-row-meta {
+    overflow: hidden;
+    font-size: var(--text-xs);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .link-row-time {
+    flex: none;
+    font-size: var(--text-xs);
+  }
+
+  .link-row form {
+    flex: none;
+    margin: 0;
+  }
+
+  .from-item {
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius);
+    background: var(--color-action-soft);
+    font-size: var(--text-sm);
+  }
+
+  .check-detail-side > .btn {
+    align-self: flex-start;
+    margin-top: var(--space-2);
+  }
+
+  .check-detail-side > .help {
+    margin: 0;
+  }
+
+  @media (max-width: 640px) {
+    .link-row {
+      flex-wrap: wrap;
+    }
+
+    .link-row-time {
+      width: 100%;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .link-row .btn {
+      min-height: 44px;
+    }
+  }
+}
+
+/* Engagement bar menu (PMs): quick edit and delete, in panels under the bar. */
+@layer pages {
+  .kebab {
+    position: relative;
+  }
+
+  .kebab-toggle {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    color: var(--color-ink-muted);
+    font-size: var(--text-lg);
+    line-height: 1;
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .kebab-toggle::-webkit-details-marker {
+    display: none;
+  }
+
+  .kebab-toggle:hover,
+  .kebab[open] > .kebab-toggle {
+    border-color: var(--color-control-edge);
+    background: var(--color-raised);
+    color: var(--color-ink);
+  }
+
+  .kebab-toggle:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  .kebab-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 20;
+    min-width: 200px;
+    padding: var(--space-1);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+    box-shadow: var(--shadow-float);
+  }
+
+  .kebab-item {
+    display: block;
+    width: 100%;
+    min-height: 36px;
+    padding: var(--space-2) var(--space-3);
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--color-ink);
+    font: inherit;
+    font-size: var(--text-base);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .kebab-item:hover,
+  .kebab-item:focus-visible {
+    background: var(--color-raised);
+  }
+
+  .kebab-item:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: -2px;
+  }
+
+  .kebab-item.danger {
+    color: var(--color-danger);
+  }
+
+  .kebab-item.danger:hover {
+    background: var(--color-danger-soft);
+  }
+
+  .bar-delete-form {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-3);
+  }
+
+  .bar-delete-form .field {
+    width: 100%;
+    max-width: 28rem;
+  }
+
+  @media (pointer: coarse) {
+    .kebab-toggle {
+      width: 44px;
+      height: 44px;
+    }
+
+    .kebab-item {
+      min-height: 44px;
+    }
+  }
+}
+
+/* Modal dialogs (native <dialog> with showModal): forms and confirmations. */
+@layer components {
+  .modal {
+    width: min(480px, calc(100vw - 32px));
+    max-height: min(85dvh, 860px);
+    padding: 0;
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+    color: var(--color-ink);
+    box-shadow: var(--shadow-float);
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+
+  .modal-wide {
+    width: min(720px, calc(100vw - 32px));
+  }
+
+  .modal-danger {
+    border-color: var(--color-danger);
+  }
+
+  .modal::backdrop {
+    background: rgb(4 8 16 / 0.62);
+  }
+
+  .modal-box {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-5) var(--space-5) var(--space-5);
+  }
+
+  .modal-title {
+    margin: 0;
+    padding-right: 40px;
+    font-size: var(--text-lg);
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+
+  .modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .modal-body p {
+    margin: 0;
+  }
+
+  .modal-body form {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-3);
+  }
+
+  .modal-body .form-grid {
+    width: 100%;
+  }
+
+  .modal-close {
+    position: absolute;
+    top: var(--space-3);
+    right: var(--space-3);
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--color-ink-muted);
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .modal-close:hover {
+    border-color: var(--color-control-edge);
+    background: var(--color-raised);
+    color: var(--color-ink);
+  }
+
+  .modal-close:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  /* Cancel left of the main action, both at the end of the dialog. */
+  .modal-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+
+  /* Delete confirmations: the caller's form contributes its note and danger
+     button; with the form box removed from layout they share one row with
+     Cancel (Cancel first, the action last). */
+  .confirm-dialog {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-3) var(--space-2);
+  }
+
+  .confirm-dialog > form {
+    display: contents;
+  }
+
+  .confirm-dialog p,
+  .confirm-dialog .form-error,
+  .confirm-dialog .field {
+    flex-basis: 100%;
+    margin: 0;
+    text-align: left;
+  }
+
+  .confirm-dialog [type="submit"] {
+    order: 2;
+  }
+
+  .confirm-dialog .btn.small {
+    min-height: var(--control-h);
+    padding-inline: var(--space-3);
+    font-size: var(--text-base);
+  }
+
+  .modal .api-token-reveal {
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+
+  .bar-delete-form .field {
+    max-width: none;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .modal[open] {
+      animation: modal-in 160ms ease-out;
+    }
+
+    .modal[open]::backdrop {
+      animation: modal-fade 160ms ease-out;
+    }
+  }
+
+  @keyframes modal-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+  }
+
+  @keyframes modal-fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  /* Phones: the dialog becomes a full-screen sheet. */
+  @media (max-width: 640px) {
+    .modal,
+    .modal-wide {
+      inset: 0;
+      width: 100%;
+      max-width: 100%;
+      height: 100%;
+      max-height: 100%;
+      margin: 0;
+      border: 0;
+      border-radius: 0;
+    }
+
+    .modal-danger {
+      border-top: 3px solid var(--color-danger);
+    }
+
+    .modal-box {
+      min-height: 100%;
+      padding: var(--space-4);
+    }
+
+    .modal-actions,
+    .confirm-dialog {
+      margin-top: auto;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .modal-close {
+      width: 44px;
+      height: 44px;
+    }
+  }
+}
+
+/* Inside a dialog the people picker's results take space in the flow, so the
+   dialog grows with them instead of clipping a floating list. */
+@layer pages {
+  .modal .picker-list {
+    position: static;
+    margin-top: var(--space-1);
+    box-shadow: none;
+  }
+
+  .modal-body form > .btn,
+  .modal-body form > button[type="submit"] {
+    align-self: flex-end;
   }
 }

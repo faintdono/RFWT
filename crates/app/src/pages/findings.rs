@@ -152,8 +152,12 @@ pub fn FindingsPage() -> impl IntoView {
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     // The new-finding form remounts with these values when a library entry is picked.
     let seed = RwSignal::new((0_i64, Draft::default()));
+    // `?from_item=` (from a checklist item): open the panel linked to that
+    // item; the item's evidence is linked to the new finding on create.
+    let from_item =
+        use_query_map().with_untracked(|q| q.get("from_item").and_then(|v| v.parse::<i64>().ok()));
     // The new-finding panel, opened from the page header.
-    let creating = RwSignal::new(false);
+    let creating = RwSignal::new(from_item.is_some());
     // Focus the title once the panel has mounted.
     let new_panel = NodeRef::<leptos::html::Section>::new();
     Effect::new(move |_| {
@@ -181,6 +185,9 @@ pub fn FindingsPage() -> impl IntoView {
                 };
                 let entries = StoredValue::new(library.await.unwrap_or_default());
                 let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
+                let source_item = StoredValue::new(from_item.and_then(|i| {
+                    checklist_items.with_value(|l| l.iter().find(|c| c.id == i).cloned())
+                }));
                 let eid = e.id;
                 let can_contribute = e.role.can_contribute();
                 let total = items.len();
@@ -250,6 +257,19 @@ pub fn FindingsPage() -> impl IntoView {
                                         <h2 id="new-finding-h">"New finding"</h2>
                                         <ActionForm action=create>
                                             <input type="hidden" name="id" value=eid/>
+                                            {source_item
+                                                .get_value()
+                                                .map(|item| {
+                                                    view! {
+                                                        <input type="hidden" name="from_item" value=item.id/>
+                                                        <p class="from-item" role="status">
+                                                            "From checklist item "
+                                                            <span class="mono">{item.item_ref.clone()}</span>
+                                                            " " {item.title.clone()}
+                                                            ". Its evidence is linked to the new finding."
+                                                        </p>
+                                                    }
+                                                })}
                                             {entries
                                                 .with_value(|list| !list.is_empty())
                                                 .then(|| {
@@ -293,7 +313,13 @@ pub fn FindingsPage() -> impl IntoView {
                                                     }
                                                 })}
                                             {move || {
-                                                let draft = seed.get().1;
+                                                let mut draft = seed.get().1;
+                                                if let Some(item) = source_item.get_value() {
+                                                    draft.checklist_ref.get_or_insert(item.item_ref);
+                                                    if draft.title.is_empty() {
+                                                        draft.title = item.title;
+                                                    }
+                                                }
                                                 view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
                                             }}
                                             {form_status(create.value(), None)}
@@ -1301,6 +1327,7 @@ pub fn FindingPage() -> impl IntoView {
     let remove = ServerAction::<DeleteFinding>::new();
     let add_text = ServerAction::<AddTextEvidence>::new();
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
+    let links = super::evidence::LinkActions::provide();
     let to_library = ServerAction::<AddFindingToLibrary>::new();
     let is_admin = expect_context::<CurrentUser>().is_admin;
     let adding = RwSignal::new(use_query_map().with_untracked(|q| q.get("upload").is_some()));
@@ -1348,6 +1375,7 @@ pub fn FindingPage() -> impl IntoView {
                 update.version().get(),
                 add_text.version().get(),
                 remove_evidence.version().get(),
+                links.version(),
             )
         },
         |(id, fid, ..)| async move {
@@ -1516,6 +1544,7 @@ pub fn FindingPage() -> impl IntoView {
                                     </h2>
                                 </div>
                                 {form_status(remove_evidence.value(), None)}
+                                {form_status(links.unlink.value(), None)}
                                 {if f.evidence.is_empty() {
                                     view! {
                                         <p class="muted">
@@ -1541,6 +1570,8 @@ pub fn FindingPage() -> impl IntoView {
                                                             engagement=eid
                                                             removable=role.can_manage()
                                                             remove=remove_evidence
+                                                            owner=EvidenceOwner::Finding(finding_id)
+                                                            unlinkable=role.can_contribute()
                                                         />
                                                     }
                                                 })
@@ -1555,6 +1586,7 @@ pub fn FindingPage() -> impl IntoView {
                                 .then(|| {
                                     let first = f.evidence.is_empty();
                                     view! {
+                                        <div class="evidence-add-row">
                                         <Show
                                             when=move || first || adding.get()
                                             fallback=move || {
@@ -1592,6 +1624,8 @@ pub fn FindingPage() -> impl IntoView {
                                                     }
                                                 })}
                                         </Show>
+                                        <super::evidence::LinkExisting engagement=eid owner=EvidenceOwner::Finding(finding_id)/>
+                                        </div>
                                     }
                                 })}
                         </div>
@@ -1685,11 +1719,33 @@ pub fn FindingPage() -> impl IntoView {
 pub(super) fn EvidenceBlock(
     evidence: Evidence,
     engagement: i64,
-    /// Show Delete (PMs, and only where the evidence is owned by this page).
+    /// Show Delete (PMs). Deleting removes the evidence everywhere it is linked.
     removable: bool,
     remove: ServerAction<DeleteEvidence>,
+    /// Where the evidence is shown. With `unlinkable`, evidence that is also
+    /// linked elsewhere gets an Unlink button for this place.
+    #[prop(optional)]
+    owner: Option<EvidenceOwner>,
+    #[prop(optional)] unlinkable: bool,
 ) -> impl IntoView {
     let ev = evidence;
+    let elsewhere: Vec<String> = owner
+        .map(|o| {
+            ev.links_besides(o)
+                .into_iter()
+                .map(|l| l.label.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let unlink_from = owner.filter(|_| unlinkable && !elsewhere.is_empty());
+    let unlink = use_context::<super::evidence::LinkActions>().map(|a| a.unlink);
+    let unlink_label = format!("Unlink evidence {} from here", ev.title);
+    let delete_note = (!elsewhere.is_empty()).then(|| {
+        format!(
+            "This removes it everywhere, including {}.",
+            super::evidence::join_labels(&elsewhere)
+        )
+    });
     let heading_id = format!("evidence-{}-h", ev.id);
     let labelled_by = heading_id.clone();
     let delete_label = format!("Delete evidence {}", ev.title);
@@ -1746,6 +1802,20 @@ pub(super) fn EvidenceBlock(
                                 </a>
                             }
                         })}
+                    {unlink_from
+                        .zip(unlink)
+                        .map(|(o, action)| {
+                            view! {
+                                <ActionForm action=action>
+                                    <input type="hidden" name="id" value=engagement/>
+                                    <input type="hidden" name="evidence_id" value=ev.id/>
+                                    <input type="hidden" name=o.field() value=o.id()/>
+                                    <button class="btn small" type="submit" aria-label=unlink_label.clone()>
+                                        "Unlink"
+                                    </button>
+                                </ActionForm>
+                            }
+                        })}
                     {removable
                         .then(|| {
                             view! {
@@ -1753,6 +1823,7 @@ pub(super) fn EvidenceBlock(
                                     <ActionForm action=remove>
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="evidence_id" value=ev.id/>
+                                        {delete_note.clone().map(|n| view! { <p class="muted">{n}</p> })}
                                         <button class="btn danger small" type="submit">
                                             "Delete evidence"
                                         </button>
@@ -1762,6 +1833,12 @@ pub(super) fn EvidenceBlock(
                         })}
                 </div>
             </header>
+            {(!elsewhere.is_empty())
+                .then(|| {
+                    view! {
+                        <p class="also-on muted">"Also on " {super::evidence::join_labels(&elsewhere)}</p>
+                    }
+                })}
             {body}
             <footer class="viewer-foot hash mono" title="SHA-256 recorded when the evidence was added">
                 "sha256 " {ev.sha256.clone()}
@@ -1772,6 +1849,10 @@ pub(super) fn EvidenceBlock(
 
 const UPLOAD_MESSAGES: &[(&str, &str)] = &[
     ("ok", "Screenshot uploaded."),
+    (
+        "linked",
+        "This image is already on the engagement, so it was linked here instead of stored again.",
+    ),
     ("type", "Only PNG, JPEG, GIF and WebP images are accepted."),
     ("size", "File is larger than 10\u{a0}MB."),
     ("empty", "Choose a file to upload."),
@@ -1791,10 +1872,10 @@ pub(super) fn AddEvidence(
     engagement: i64,
     owner: EvidenceOwner,
     action: ServerAction<AddTextEvidence>,
-    /// Inside a section that already has an h3 (the checklist page): the
-    /// heading becomes an h4 instead of an h2.
+    /// Inside a `<Modal>`: omit the outer card and duplicate heading, since
+    /// the modal already provides both.
     #[prop(optional)]
-    nested: bool,
+    in_modal: bool,
 ) -> impl IntoView {
     let query = use_query_map();
     // Coming back from an upload: stay on the Screenshot tab.
@@ -1827,13 +1908,7 @@ pub(super) fn AddEvidence(
         }
     });
 
-    view! {
-        <section class="section panel-static evidence-add" aria-labelledby="add-h">
-            {if nested {
-                view! { <h4 id="add-h">"Add evidence"</h4> }.into_any()
-            } else {
-                view! { <h2 id="add-h">"Add evidence"</h2> }.into_any()
-            }}
+    let body = view! {
             {upload}
             <fieldset class="segmented">
                 <legend class="visually-hidden">"Evidence type"</legend>
@@ -1926,6 +2001,17 @@ pub(super) fn AddEvidence(
                     {move || if uploading.get() { "Uploading…" } else { "Upload screenshot" }}
                 </button>
             </form>
-        </section>
+    };
+
+    if in_modal {
+        body.into_any()
+    } else {
+        view! {
+            <section class="section panel-static evidence-add" aria-labelledby="add-h">
+                <h2 id="add-h">"Add evidence"</h2>
+                {body}
+            </section>
+        }
+        .into_any()
     }
 }
