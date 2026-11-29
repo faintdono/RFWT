@@ -17,6 +17,7 @@ http = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 # Browser-only: reading a picked CSV file.
@@ -27,6 +28,8 @@ wasm-bindgen-futures = { workspace = true, optional = true }
 hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen-futures"]
 ssr = [
     "leptos/ssr",
+    # Per-request CSP nonces; server only (the wasm build cannot use its RNG).
+    "leptos/nonce",
     "leptos_meta/ssr",
     "leptos_router/ssr",
     "dep:leptos_axum",
@@ -34,6 +37,7 @@ ssr = [
     "dep:sqlx",
     "dep:argon2",
     "dep:sha2",
+    "dep:serde_json",
     "dep:getrandom",
     "dep:tokio",
 ]

@@ -65,24 +65,61 @@ pub fn ChecklistsPage() -> impl IntoView {
         if let Some(el) = document().get_element_by_id("builder-h") {
             el.scroll_into_view();
         }
+        // Editing starts in the first field of the builder.
+        if let Some(el) = document().get_element_by_id("cl-name") {
+            use leptos::wasm_bindgen::JsCast;
+            if let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>() {
+                let _ = el.focus();
+            }
+        }
     };
 
     view! {
         <Title text="Checklists | RFWT"/>
-        <header class="page-header">
-            <h1>"Checklists"</h1>
-            <p class="muted">
-                "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
-            </p>
-        </header>
-        {form_status(delete.value(), None)}
+        // Transition, not Suspense: keep the page on screen while it refreshes.
         <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 match templates.await {
                     Err(e) => error_view(e),
-                    Ok(list) => {
+                    Ok(list) if list.is_empty() => {
                         view! {
-                            <div class="table-wrap">
+                            <header class="page-header">
+                                <div class="page-title">
+                                    <h1>"Checklists"</h1>
+                                    <p class="page-meta">"No checklists yet"</p>
+                                </div>
+                            </header>
+                            <p class="muted templates-intro">
+                                "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
+                            </p>
+                            {form_status(delete.value(), None)}
+                            <div class="empty">
+                                <h2>"No checklists yet"</h2>
+                                <p class="muted">"Build one below, or import a CSV with ref, category and title columns."</p>
+                            </div>
+                        }
+                            .into_any()
+                    }
+                    Ok(list) => {
+                        let list_total = list.len();
+                        let items_total: i64 = list.iter().map(|t| t.item_count).sum();
+                        view! {
+                            <header class="page-header">
+                                <div class="page-title">
+                                    <h1>"Checklists"</h1>
+                                    <p class="page-meta">
+                                        <span class="num">{list_total}</span>
+                                        {if list_total == 1 { " checklist · " } else { " checklists · " }}
+                                        <span class="num">{items_total}</span>
+                                        {if items_total == 1 { " item" } else { " items" }}
+                                    </p>
+                                </div>
+                            </header>
+                            <p class="muted templates-intro">
+                                "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
+                            </p>
+                            {form_status(delete.value(), None)}
+                            <div class="table-wrap templates-table" tabindex="0" role="region" aria-label="Checklists">
                                 <table class="data-table">
                                     <thead>
                                         <tr>
@@ -98,11 +135,12 @@ pub fn ChecklistsPage() -> impl IntoView {
                                             .map(|t| {
                                                 let tid = t.id;
                                                 let for_edit = t.clone();
+                                                let delete_label = format!("Delete {}", t.name);
                                                 view! {
                                                     <tr>
-                                                        <th scope="row">{t.name.clone()}</th>
-                                                        <td>{t.engagement_type.clone()}</td>
-                                                        <td class="mono num">{t.item_count}</td>
+                                                        <th scope="row" class="template-title-cell">{t.name.clone()}</th>
+                                                        <td data-label="Type">{t.engagement_type.clone()}</td>
+                                                        <td class="mono num" data-label="Items">{t.item_count}</td>
                                                         <td class="row-actions">
                                                             <button
                                                                 type="button"
@@ -114,7 +152,7 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                             <a class="btn small" href=format!("/checklists/{tid}/csv") download="">
                                                                 "Export CSV"
                                                             </a>
-                                                            <ConfirmDelete label="Delete">
+                                                            <ConfirmDelete label="Delete" aria_label=delete_label>
                                                                 <ActionForm action=delete>
                                                                     <input type="hidden" name="template_id" value=tid/>
                                                                     <p class="help">"Engagements using it keep their items."</p>
@@ -152,6 +190,8 @@ fn Builder(
     let kind = RwSignal::new(String::new());
     let file_input = NodeRef::<html::Input>::new();
     let import_note = RwSignal::new(None::<Result<String, String>>);
+    // True while the picked file is read and parsed.
+    let importing = RwSignal::new(false);
     // Validation shows once the user tries to save, not on a fresh form.
     let attempted = RwSignal::new(false);
 
@@ -186,6 +226,7 @@ fn Builder(
         let Some(input) = file_input.get() else {
             return;
         };
+        importing.set(true);
         leptos::task::spawn_local(async move {
             let result = read_picked_file(input.clone()).await.and_then(|text| {
                 parse_checklist_csv(&text).map(|items| {
@@ -199,6 +240,7 @@ fn Builder(
             });
             input.set_value("");
             import_note.set(Some(result));
+            importing.set(false);
         });
     };
 
@@ -241,7 +283,7 @@ fn Builder(
                     <input
                         id="cl-name"
                         maxlength="120"
-                        placeholder="Internal web methodology"
+                        placeholder="Internal web methodology…"
                         prop:value=move || name.get()
                         on:input=move |ev| name.set(event_target_value(&ev))
                     />
@@ -251,7 +293,7 @@ fn Builder(
                     <input
                         id="cl-type"
                         maxlength="100"
-                        placeholder="Web application"
+                        placeholder="Web application…"
                         prop:value=move || kind.get()
                         on:input=move |ev| kind.set(event_target_value(&ev))
                     />
@@ -272,7 +314,15 @@ fn Builder(
                         </a>
                     </p>
                 </div>
-                <button type="button" class="btn" on:click=import>"Import"</button>
+                <button
+                    type="button"
+                    class="btn"
+                    on:click=import
+                    disabled=move || importing.get()
+                    aria-busy=move || importing.get().to_string()
+                >
+                    {move || if importing.get() { "Importing…" } else { "Import" }}
+                </button>
             </div>
             {move || {
                 import_note
@@ -283,7 +333,7 @@ fn Builder(
                     })
             }}
 
-            <div class="table-wrap builder-table">
+            <div class="table-wrap builder-table" tabindex="0" role="region" aria-label="Checklist items">
                 <table class="data-table">
                     <thead>
                         <tr>
@@ -306,7 +356,7 @@ fn Builder(
                                 };
                                 view! {
                                     <tr>
-                                        <td>
+                                        <td class="builder-cell-ref" data-label="Ref">
                                             <input
                                                 class="cell-input mono"
                                                 aria-label=format!("Ref, row {}", i + 1)
@@ -315,7 +365,7 @@ fn Builder(
                                                 on:change=move |ev| set(|it, v| it.item_ref = v.trim().to_owned(), event_target_value(&ev))
                                             />
                                         </td>
-                                        <td>
+                                        <td class="builder-cell-cat" data-label="Category">
                                             <input
                                                 class="cell-input"
                                                 aria-label=format!("Category, row {}", i + 1)
@@ -324,7 +374,7 @@ fn Builder(
                                                 on:change=move |ev| set(|it, v| it.category = v.trim().to_owned(), event_target_value(&ev))
                                             />
                                         </td>
-                                        <td class="wide-cell">
+                                        <td class="wide-cell builder-cell-title" data-label="Title">
                                             <input
                                                 class="cell-input"
                                                 aria-label=format!("Title, row {}", i + 1)
@@ -333,10 +383,10 @@ fn Builder(
                                                 on:change=move |ev| set(|it, v| it.title = v.trim().to_owned(), event_target_value(&ev))
                                             />
                                         </td>
-                                        <td class="num">
+                                        <td class="num builder-cell-remove">
                                             <button
                                                 type="button"
-                                                class="btn small"
+                                                class="btn small danger-quiet"
                                                 aria-label=format!("Remove row {}", i + 1)
                                                 on:click=move |_| rows.update(|r| {
                                                     r.remove(i);
@@ -366,7 +416,7 @@ fn Builder(
                 >
                     "Add item"
                 </button>
-                <span class="muted">{move || item_count(rows.with(Vec::len) as i64)}</span>
+                <span class="muted builder-count" aria-live="polite">{move || item_count(rows.with(Vec::len) as i64)}</span>
             </div>
             {move || {
                 attempted
@@ -382,8 +432,17 @@ fn Builder(
                     class="btn primary"
                     on:click=submit
                     disabled=move || save.pending().get()
+                    aria-busy=move || save.pending().get().to_string()
                 >
-                    {move || if editing.get().is_some() { "Save changes" } else { "Create checklist" }}
+                    {move || {
+                        if save.pending().get() {
+                            "Saving…"
+                        } else if editing.get().is_some() {
+                            "Save changes"
+                        } else {
+                            "Create checklist"
+                        }
+                    }}
                 </button>
             </div>
         </section>

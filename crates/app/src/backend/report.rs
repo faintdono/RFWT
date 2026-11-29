@@ -1,0 +1,468 @@
+//! Engagement exports for reporting: a JSON bundle other tools can import, and
+//! a Markdown report draft. Both are read-only views over the stored data;
+//! screenshots are referenced by download path and SHA-256, not embedded.
+
+use serde::Serialize;
+use sqlx::SqlitePool;
+
+use super::AppError;
+use crate::model::{ItemStatus, Severity};
+
+#[derive(Serialize)]
+pub struct Export {
+    /// Format version, bumped when fields change meaning.
+    pub format: &'static str,
+    pub exported_at: String,
+    pub engagement: Engagement,
+    pub findings: Vec<Finding>,
+    pub checklist: Vec<ChecklistItem>,
+    pub oplog: Vec<OplogEntry>,
+}
+
+#[derive(Serialize)]
+pub struct Engagement {
+    pub id: i64,
+    pub name: String,
+    pub client: String,
+    pub kind: String,
+    pub starts_on: String,
+    pub ends_on: String,
+    pub status: String,
+    pub scope: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct Finding {
+    pub id: i64,
+    pub title: String,
+    #[serde(serialize_with = "severity_key")]
+    pub severity: Severity,
+    pub cvss_vector: String,
+    pub cvss_score: Option<f64>,
+    pub target: String,
+    pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    pub references: Vec<String>,
+    pub checklist_ref: Option<String>,
+    pub reported_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub evidence: Vec<Evidence>,
+}
+
+#[derive(Serialize)]
+pub struct Evidence {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    /// Request (HTTP) or tool output; empty for screenshots.
+    pub body: String,
+    /// Response (HTTP only).
+    pub body2: String,
+    pub file_name: Option<String>,
+    /// Path to fetch a screenshot with the same session.
+    pub download: Option<String>,
+    pub sha256: String,
+    pub added_by: String,
+    pub added_at: String,
+}
+
+#[derive(Serialize)]
+pub struct ChecklistItem {
+    pub item_ref: String,
+    pub category: String,
+    pub title: String,
+    #[serde(serialize_with = "status_key")]
+    pub status: ItemStatus,
+    pub note: String,
+    pub evidence: Vec<Evidence>,
+}
+
+#[derive(Serialize)]
+pub struct OplogEntry {
+    pub at: String,
+    pub operator: String,
+    pub source: String,
+    pub destination: String,
+    pub user_context: String,
+    pub tool: String,
+    pub command: String,
+    pub output: String,
+    pub note: String,
+    pub finding_id: Option<i64>,
+}
+
+/// id, kind, title, body, body2, original_name, sha256, added_by, created_at, finding_id, item_id
+type EvidenceRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// Everything on one engagement that a report is written from.
+pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, AppError> {
+    let (id, name, client, kind, starts_on, ends_on, status, scope): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT id, name, client, kind, starts_on, ends_on, status, scope FROM engagements WHERE id = ?",
+    )
+    .bind(engagement_id)
+    .fetch_one(pool)
+    .await?;
+    let (exported_at,): (String,) = sqlx::query_as("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')")
+        .fetch_one(pool)
+        .await?;
+
+    let evidence: Vec<EvidenceRow> = sqlx::query_as(
+        "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256, u.display_name,
+                v.created_at, v.finding_id, v.checklist_item_id
+         FROM evidence v JOIN users u ON u.id = v.created_by
+         LEFT JOIN findings f ON f.id = v.finding_id
+         LEFT JOIN checklist_items c ON c.id = v.checklist_item_id
+         WHERE f.engagement_id = ?1 OR c.engagement_id = ?1
+         ORDER BY v.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(pool)
+    .await?;
+    let evidence_for = |owner: &dyn Fn(Option<i64>, Option<i64>) -> bool| -> Vec<Evidence> {
+        evidence
+            .iter()
+            .filter(|r| owner(r.9, r.10))
+            .map(|r| Evidence {
+                id: r.0,
+                kind: r.1.clone(),
+                title: r.2.clone(),
+                body: r.3.clone(),
+                body2: r.4.clone(),
+                file_name: r.5.clone(),
+                download: (r.1 == "screenshot").then(|| format!("/files/{}/download", r.0)),
+                sha256: r.6.clone(),
+                added_by: r.7.clone(),
+                added_at: r.8.clone(),
+            })
+            .collect()
+    };
+
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+    )> = sqlx::query_as(
+        "SELECT f.id, f.title, f.severity, f.cvss_vector, f.target, f.description, f.impact,
+                f.remediation, f.refs, f.checklist_ref, u.display_name, f.created_at, f.updated_at
+         FROM findings f JOIN users u ON u.id = f.created_by
+         WHERE f.engagement_id = ? ORDER BY f.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(pool)
+    .await?;
+    let mut findings = Vec::with_capacity(rows.len());
+    for r in rows {
+        let fid = r.0;
+        findings.push(Finding {
+            id: fid,
+            title: r.1,
+            severity: Severity::from_key(&r.2).ok_or(AppError::Internal)?,
+            cvss_score: (!r.3.is_empty())
+                .then(|| crate::cvss::parse(&r.3).ok().map(|c| c.score))
+                .flatten(),
+            cvss_vector: r.3,
+            target: r.4,
+            description: r.5,
+            impact: r.6,
+            remediation: r.7,
+            references: lines(&r.8),
+            checklist_ref: r.9,
+            reported_by: r.10,
+            created_at: r.11,
+            updated_at: r.12,
+            evidence: evidence_for(&|f, _| f == Some(fid)),
+        });
+    }
+    // Most severe first, as a report lists them (Severity::ALL runs critical to info).
+    let rank = |s: Severity| Severity::ALL.iter().position(|x| *x == s);
+    findings.sort_by(|a, b| {
+        rank(a.severity)
+            .cmp(&rank(b.severity))
+            .then(a.id.cmp(&b.id))
+    });
+
+    let items: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, ref, category, title, status, note FROM checklist_items
+         WHERE engagement_id = ? ORDER BY position",
+    )
+    .bind(engagement_id)
+    .fetch_all(pool)
+    .await?;
+    let mut checklist = Vec::with_capacity(items.len());
+    for (iid, item_ref, category, title, status, note) in items {
+        checklist.push(ChecklistItem {
+            item_ref,
+            category,
+            title,
+            status: ItemStatus::from_key(&status).ok_or(AppError::Internal)?,
+            note,
+            evidence: evidence_for(&|_, i| i == Some(iid)),
+        });
+    }
+
+    let oplog = super::oplog::list(pool, engagement_id)
+        .await?
+        .into_iter()
+        .map(|e| OplogEntry {
+            at: e.at,
+            operator: e.operator,
+            source: e.source,
+            destination: e.destination,
+            user_context: e.user_context,
+            tool: e.tool,
+            command: e.command,
+            output: e.output,
+            note: e.note,
+            finding_id: e.finding.map(|(id, _)| id),
+        })
+        .collect();
+
+    Ok(Export {
+        format: "rfwt-engagement/1",
+        exported_at,
+        engagement: Engagement {
+            id,
+            name,
+            client,
+            kind,
+            starts_on,
+            ends_on,
+            status,
+            scope: lines(&scope),
+        },
+        findings,
+        checklist,
+        oplog,
+    })
+}
+
+// Enums are exported by their storage keys ("high", "no-issue").
+fn severity_key<S: serde::Serializer>(v: &Severity, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.key())
+}
+
+fn status_key<S: serde::Serializer>(v: &ItemStatus, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(v.key())
+}
+
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The JSON bundle.
+pub fn json(export: &Export) -> Result<String, AppError> {
+    serde_json::to_string_pretty(export).map_err(|e| {
+        eprintln!("export error: {e}");
+        AppError::Internal
+    })
+}
+
+/// A Markdown report draft: summary, findings with their write-ups and
+/// evidence, and checklist coverage. Meant to be pasted into a report
+/// template and edited, not delivered as is.
+pub fn markdown(export: &Export) -> String {
+    let e = &export.engagement;
+    let mut md = String::new();
+    let mut line = |s: &str| {
+        md.push_str(s);
+        md.push('\n');
+    };
+    line(&format!("# {}", e.name));
+    line("");
+    line(&format!(
+        "{} · {} · {} to {} · exported {}",
+        e.client, e.kind, e.starts_on, e.ends_on, export.exported_at
+    ));
+    line("");
+    line("> Draft generated by RFWT. Review every section before delivery.");
+    line("");
+    if !e.scope.is_empty() {
+        line("## Scope");
+        line("");
+        for s in &e.scope {
+            line(&format!("- `{}`", s.replace('`', "'")));
+        }
+        line("");
+    }
+
+    line("## Summary of findings");
+    line("");
+    if export.findings.is_empty() {
+        line("No findings were recorded.");
+    } else {
+        line("| # | Finding | Severity | Score |");
+        line("|---|---|---|---|");
+        for (n, f) in export.findings.iter().enumerate() {
+            let score_cell = match (f.cvss_score, crate::cvss::parse(&f.cvss_vector).ok()) {
+                (Some(s), Some(p)) => format!("{s:.1} ({})", p.kind.short_label()),
+                (Some(s), None) => format!("{s:.1}"),
+                (None, _) => "–".to_owned(),
+            };
+            line(&format!(
+                "| {} | {} | {} | {} |",
+                n + 1,
+                cell(&f.title),
+                f.severity.label(),
+                score_cell
+            ));
+        }
+    }
+    line("");
+
+    for (n, f) in export.findings.iter().enumerate() {
+        line(&format!("## {}. {}", n + 1, f.title));
+        line("");
+        line(&format!("- **Severity:** {}", f.severity.label()));
+        if let Some(score) = f.cvss_score {
+            let scheme = crate::cvss::parse(&f.cvss_vector)
+                .map(|p| p.kind.label())
+                .unwrap_or("Score");
+            line(&format!("- **{scheme}:** {score:.1} (`{}`)", f.cvss_vector));
+        }
+        if !f.target.is_empty() {
+            line(&format!("- **Affected:** `{}`", f.target.replace('`', "'")));
+        }
+        if let Some(r) = &f.checklist_ref {
+            line(&format!("- **Checklist:** {r}"));
+        }
+        line("");
+        for (heading, text) in [
+            ("Description", &f.description),
+            ("Impact", &f.impact),
+            ("Remediation", &f.remediation),
+        ] {
+            line(&format!("### {heading}"));
+            line("");
+            line(if text.trim().is_empty() {
+                "_Not written yet._"
+            } else {
+                text.trim()
+            });
+            line("");
+        }
+        if !f.references.is_empty() {
+            line("### References");
+            line("");
+            for r in &f.references {
+                line(&format!("- {r}"));
+            }
+            line("");
+        }
+        if !f.evidence.is_empty() {
+            line("### Evidence");
+            line("");
+            for v in &f.evidence {
+                let short = v.sha256.get(..12).unwrap_or(&v.sha256);
+                match v.kind.as_str() {
+                    "screenshot" => line(&format!(
+                        "- Screenshot: {} (`{}`, sha256 `{short}…`)",
+                        v.title,
+                        v.file_name.as_deref().unwrap_or("image")
+                    )),
+                    "http" => {
+                        line(&format!("**{}** (sha256 `{short}…`)", v.title));
+                        line("");
+                        line(&fenced("http", &v.body));
+                        if !v.body2.trim().is_empty() {
+                            line(&fenced("http", &v.body2));
+                        }
+                    }
+                    _ => {
+                        line(&format!("**{}** (sha256 `{short}…`)", v.title));
+                        line("");
+                        line(&fenced("text", &v.body));
+                    }
+                }
+                line("");
+            }
+        }
+    }
+
+    if !export.checklist.is_empty() {
+        line("## Test coverage");
+        line("");
+        line("| Ref | Check | Result |");
+        line("|---|---|---|");
+        for i in &export.checklist {
+            line(&format!(
+                "| {} | {} | {} |",
+                cell(&i.item_ref),
+                cell(&i.title),
+                i.status.label()
+            ));
+        }
+        line("");
+    }
+    md
+}
+
+/// Table cell text: no pipes or line breaks.
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// A code block whose fence is longer than any backtick run inside it.
+fn fenced(lang: &str, body: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in body.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}{lang}\n{}\n{fence}", body.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fences_outlast_backticks_in_the_body() {
+        assert_eq!(fenced("text", "a ``` b"), "````text\na ``` b\n````");
+        assert_eq!(fenced("http", "GET /"), "```http\nGET /\n```");
+    }
+
+    #[test]
+    fn table_cells_stay_on_one_row() {
+        assert_eq!(cell("a|b\nc"), "a\\|b c");
+    }
+}

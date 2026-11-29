@@ -1,154 +1,1122 @@
+use std::cmp::Ordering;
+
 use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::hooks::use_query_map;
 
-use super::{ConfirmDelete, Loading, SeverityTag, error_view, form_status, use_id, with_id};
+use super::{
+    ConfirmDelete, Loading, SeverityStrip, SeverityTag, error_view, form_status, use_engagement,
+    use_id, with_id,
+};
 use crate::{
     api::*,
-    model::{Evidence, EvidenceKind, EvidenceOwner, Finding, Severity},
+    model::{
+        ChecklistEntry, CurrentUser, Evidence, EvidenceKind, EvidenceOwner, Finding,
+        FindingSummary, FindingTemplate, Severity,
+    },
 };
+
+/// How the findings table is ordered. Every order puts the most serious or
+/// most recent rows first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Severity,
+    Updated,
+    Cvss,
+}
+
+impl SortKey {
+    const ALL: [SortKey; 3] = [SortKey::Severity, SortKey::Updated, SortKey::Cvss];
+
+    fn key(self) -> &'static str {
+        match self {
+            SortKey::Severity => "severity",
+            SortKey::Updated => "updated",
+            SortKey::Cvss => "cvss",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Severity => "Sort: Severity",
+            SortKey::Updated => "Sort: Updated",
+            SortKey::Cvss => "Sort: Score",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.key() == key)
+            .unwrap_or(SortKey::Severity)
+    }
+}
+
+/// Position in `Severity::ALL`: critical is 0.
+fn severity_rank(s: Severity) -> usize {
+    Severity::ALL
+        .iter()
+        .position(|x| *x == s)
+        .unwrap_or(Severity::ALL.len())
+}
+
+/// Empty score cell: a dash on screen, words for screen readers.
+pub(super) fn not_scored() -> impl IntoView {
+    view! {
+        <span aria-hidden="true">"\u{2014}"</span>
+        <span class="visually-hidden">"Not scored"</span>
+    }
+}
+
+/// Score cell in tables: numeric score plus a compact calculator scheme label.
+pub(super) fn score_cell(vector: &str) -> AnyView {
+    match crate::cvss::parse(vector) {
+        Ok(c) if !vector.trim().is_empty() => view! {
+            <span class="score-cell">
+                <span class="mono num score-num">{format!("{:.1}", c.score)}</span>
+                <span class="score-kind">{c.kind.short_label()}</span>
+            </span>
+        }
+        .into_any(),
+        _ => not_scored().into_any(),
+    }
+}
+
+/// Moves keyboard focus to the element with `id`. Only called from event
+/// handlers and effects, which run in the browser.
+pub(super) fn focus_id(id: &str) {
+    use leptos::wasm_bindgen::JsCast;
+    if let Some(el) = document().get_element_by_id(id)
+        && let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>()
+    {
+        let _ = el.focus();
+    }
+}
+
+/// The loaded rows that match the toolbar, in the chosen order. Search looks
+/// at the title and the target, ignoring case.
+fn shown_findings(
+    items: &[FindingSummary],
+    query: &str,
+    severity: Option<Severity>,
+    sort: SortKey,
+) -> Vec<FindingSummary> {
+    let q = query.trim().to_lowercase();
+    let mut rows: Vec<FindingSummary> = items
+        .iter()
+        .filter(|f| severity.is_none_or(|s| f.severity == s))
+        .filter(|f| {
+            q.is_empty()
+                || f.title.to_lowercase().contains(&q)
+                || f.target.to_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect();
+    let by_severity = |a: &FindingSummary, b: &FindingSummary| {
+        severity_rank(a.severity).cmp(&severity_rank(b.severity))
+    };
+    // Scored rows first, highest score first.
+    let by_score = |a: &FindingSummary, b: &FindingSummary| {
+        match (cvss_score(&a.cvss_vector), cvss_score(&b.cvss_vector)) {
+            (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(Ordering::Equal),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    };
+    // Timestamps are ISO 8601, so text order is time order.
+    let by_updated = |a: &FindingSummary, b: &FindingSummary| b.updated_at.cmp(&a.updated_at);
+    rows.sort_by(|a, b| match sort {
+        SortKey::Severity => by_severity(a, b)
+            .then_with(|| by_score(a, b))
+            .then_with(|| by_updated(a, b)),
+        SortKey::Updated => by_updated(a, b),
+        SortKey::Cvss => by_score(a, b)
+            .then_with(|| by_severity(a, b))
+            .then_with(|| by_updated(a, b)),
+    });
+    rows
+}
 
 #[component]
 pub fn FindingsPage() -> impl IntoView {
     let id = use_id("id");
     let create = ServerAction::<CreateFinding>::new();
-    let engagement = Resource::new(move || id.get(), |id| with_id(id, get_engagement));
+    let engagement = use_engagement();
     let findings = Resource::new(
         move || (id.get(), create.version().get()),
         |(id, _)| with_id(id, list_findings),
     );
+    let library = Resource::new(|| (), |_| list_finding_templates());
+    let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
+    // The new-finding form remounts with these values when a library entry is picked.
+    let seed = RwSignal::new((0_i64, Draft::default()));
+    // The new-finding panel, opened from the page header.
+    let creating = RwSignal::new(false);
+    // Focus the title once the panel has mounted.
+    let new_panel = NodeRef::<leptos::html::Section>::new();
+    Effect::new(move |_| {
+        if new_panel.get().is_some() {
+            focus_id("f-title");
+        }
+    });
+    // Toolbar state. It filters and orders the rows already loaded; no server calls.
+    let query = RwSignal::new(String::new());
+    let severity_filter = RwSignal::new(None::<Severity>);
+    let sort = RwSignal::new(SortKey::Severity);
+    Effect::new(move |_| {
+        if let Some(Ok(())) = create.value().get() {
+            seed.set((0, Draft::default()));
+            creating.set(false);
+        }
+    });
 
     view! {
-        <Suspense fallback=Loading>
-            {move || Suspend::new(async move {
-                let (e, items) = match (engagement.await, findings.await) {
-                    (Ok(e), Ok(f)) => (e, f),
-                    (Err(err), _) | (_, Err(err)) => return error_view(err),
-                };
-                let eid = e.id;
-                view! {
-                    <Title text=format!("Findings | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <h1>"Findings"</h1>
-                        <p class="muted">{e.name.clone()}</p>
-                    </header>
-                    {if items.is_empty() {
-                        view! {
-                            <div class="empty">
-                                <h2>"No findings yet"</h2>
-                                <p class="muted">
-                                    {if e.role.can_contribute() {
-                                        "Record the first finding below, then attach HTTP requests, tool output or screenshots to it."
-                                    } else {
-                                        "Findings recorded by the team appear here."
-                                    }}
+            <Suspense fallback=Loading>
+                {move || Suspend::new(async move {
+                    let (e, items) = match (engagement.await, findings.await) {
+                        (Ok(e), Ok(f)) => (e, f),
+                        (Err(err), _) | (_, Err(err)) => return error_view(err),
+                    };
+                    let entries = StoredValue::new(library.await.unwrap_or_default());
+                    let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
+                    let eid = e.id;
+                    let can_contribute = e.role.can_contribute();
+                    let total = items.len();
+                    let evidence_total: i64 = items.iter().map(|f| f.evidence_count).sum();
+                    let latest = items.iter().map(|f| f.updated_at.clone()).max();
+                    let counts: Vec<(Severity, i64)> = Severity::ALL
+                        .iter()
+                        .map(|s| {
+                            let n = items.iter().filter(|f| f.severity == *s).count();
+                            (*s, i64::try_from(n).unwrap_or(i64::MAX))
+                        })
+                        .collect();
+                    let rows = StoredValue::new(items);
+                    let shown = Memo::new(move |_| {
+                        rows.with_value(|list| {
+                            shown_findings(list, &query.get(), severity_filter.get(), sort.get())
+                        })
+                    });
+                    view! {
+                        <Title text=format!("Findings | {} | RFWT", e.name)/>
+                        <header class="page-header">
+                            <div class="page-title">
+                                <h1>"Findings"</h1>
+                                <p class="page-meta">
+                                    <span class="num">{total}</span>
+                                    {if total == 1 { " finding" } else { " findings" }}
+                                    " · "
+                                    <span class="num">{evidence_total}</span>
+                                    {if evidence_total == 1 { " evidence item" } else { " evidence items" }}
+                                    {latest
+                                        .map(|t| {
+                                            view! {
+                                                " · updated "
+                                                <span class="num mono">{t}</span>
+                                            }
+                                        })}
                                 </p>
                             </div>
-                        }
-                            .into_any()
-                    } else {
-                        view! {
-                            <div class="table-wrap">
-                                <table class="data-table">
-                                    <thead>
-                                        <tr>
-                                            <th scope="col">"Severity"</th>
-                                            <th scope="col">"Finding"</th>
-                                            <th scope="col">"Target"</th>
-                                            <th scope="col" class="num">"Evidence"</th>
-                                            <th scope="col">"Updated"</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {items
-                                            .into_iter()
-                                            .map(|f| {
+                            {can_contribute
+                                .then(|| {
+                                    view! {
+                                        <div class="page-actions">
+                                            <button
+                                                type="button"
+                                                class="btn primary"
+                                                id="new-finding-toggle"
+                                                aria-controls="new-finding"
+                                                aria-expanded=move || creating.get().to_string()
+                                                on:click=move |_| creating.update(|open| *open = !*open)
+                                            >
+                                                "New finding"
+                                            </button>
+                                        </div>
+                                    }
+                                })}
+                        </header>
+                        {can_contribute
+                            .then(|| {
+                                view! {
+                                    <Show when=move || creating.get()>
+                                        <section
+                                            id="new-finding"
+                                            node_ref=new_panel
+                                            class="section panel-static new-finding"
+                                            aria-labelledby="new-finding-h"
+                                        >
+                                            <h2 id="new-finding-h">"New finding"</h2>
+                                            <ActionForm action=create>
+                                                <input type="hidden" name="id" value=eid/>
+                                                {entries
+                                                    .with_value(|list| !list.is_empty())
+                                                    .then(|| {
+                                                        view! {
+                                                            // No name: picking an entry fills the form and is not submitted.
+                                                            <div class="field library-pick">
+                                                                <label for="f-library">"Start from"</label>
+                                                                <select
+                                                                    id="f-library"
+                                                                    aria-describedby="f-library-help"
+                                                                    on:change=move |ev| {
+                                                                        let chosen = event_target_value(&ev).parse::<i64>().ok();
+                                                                        let draft = chosen
+                                                                            .and_then(|tid| {
+                                                                                entries.with_value(|l| l.iter().find(|t| t.id == tid).cloned())
+                                                                            })
+                                                                            .map(Draft::from)
+                                                                            .unwrap_or_default();
+                                                                        seed.set((chosen.unwrap_or(0), draft));
+                                                                    }
+                                                                >
+                                                                    <option value="">"A blank finding"</option>
+                                                                    <optgroup label="Finding library">
+                                                                        {entries
+                                                                            .get_value()
+                                                                            .into_iter()
+                                                                            .map(|t| {
+                                                                                view! {
+                                                                                    <option value=t.id selected=move || seed.with(|(id, _)| *id == t.id)>
+                                                                                        {t.title}
+                                                                                    </option>
+                                                                                }
+                                                                            })
+                                                                            .collect_view()}
+                                                                    </optgroup>
+                                                                </select>
+                                                                <p id="f-library-help" class="help">
+                                                                    "Copies an approved write-up into the form. Editing it here never changes the library."
+                                                                </p>
+                                                            </div>
+                                                        }
+                                                    })}
+                                                {move || {
+                                                    let draft = seed.get().1;
+                                                    view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
+                                                }}
+                                                {form_status(create.value(), None)}
+                                                <div class="finding-form-actions">
+                                                    <button
+                                                        class="btn primary"
+                                                        type="submit"
+                                                        disabled=move || create.pending().get()
+                                                        aria-busy=move || create.pending().get().to_string()
+                                                    >
+                                                        {move || if create.pending().get() { "Creating…" } else { "Create finding" }}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn"
+                                                        on:click=move |_| {
+                                                            creating.set(false);
+                                                            focus_id("new-finding-toggle");
+                                                        }
+                                                    >
+                                                        "Cancel"
+                                                    </button>
+                                                </div>
+                                            </ActionForm>
+                                        </section>
+                                    </Show>
+                                }
+                            })}
+                        {if total == 0 {
+                            view! {
+                                <div class="empty">
+                                    <h2>"No findings yet"</h2>
+                                    <p class="muted">
+                                        {if can_contribute {
+                                            "Choose New finding to record the first one, then attach HTTP requests, tool output or screenshots to it."
+                                        } else {
+                                            "Findings recorded by the team appear here."
+                                        }}
+                                    </p>
+                                </div>
+                            }
+                                .into_any()
+                        } else {
+                            view! {
+                                <SeverityStrip counts=counts show_total=true/>
+                                <div class="toolbar" role="search" aria-label="Filter findings">
+                                    <input
+                                        class="toolbar-search"
+                                        type="search"
+                                        aria-label="Search findings by title or target"
+                                        placeholder="Search findings, targets…"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        prop:value=move || query.get()
+                                        on:input=move |ev| query.set(event_target_value(&ev))
+                                    />
+                                    <select
+                                        class="toolbar-select"
+                                        aria-label="Filter by severity"
+                                        prop:value=move || severity_filter.get().map_or("", Severity::key)
+                                        on:change=move |ev| {
+                                            severity_filter.set(Severity::from_key(&event_target_value(&ev)));
+                                        }
+                                    >
+                                        <option value="">"Severity: All"</option>
+                                        {Severity::ALL
+                                            .iter()
+                                            .map(|s| {
                                                 view! {
-                                                    <tr>
-                                                        <td>
-                                                            <SeverityTag severity=f.severity/>
-                                                        </td>
-                                                        <th scope="row">
-                                                            <a href=format!(
-                                                                "/engagements/{eid}/findings/{}",
-                                                                f.id,
-                                                            )>{f.title}</a>
-                                                        </th>
-                                                        <td class="mono muted cell-clip">{f.target}</td>
-                                                        <td class="mono num">{f.evidence_count}</td>
-                                                        <td class="mono muted">{f.updated_at}</td>
-                                                    </tr>
+                                                    <option value=s.key()>{format!("Severity: {}", s.label())}</option>
                                                 }
                                             })
                                             .collect_view()}
-                                    </tbody>
-                                </table>
-                            </div>
-                        }
-                            .into_any()
-                    }}
-                    {e
-                        .role
-                        .can_contribute()
-                        .then(|| {
-                            view! {
-                                <details class="panel">
-                                    <summary class="btn primary">"New finding"</summary>
-                                    <ActionForm action=create>
-                                        <input type="hidden" name="id" value=eid/>
-                                        <FindingFields engagement=eid finding=None/>
-                                        {form_status(create.value(), None)}
-                                        <button
-                                            class="btn primary"
-                                            type="submit"
-                                            disabled=move || create.pending().get()
-                                        >
-                                            "Create finding"
-                                        </button>
-                                    </ActionForm>
-                                </details>
+                                    </select>
+                                    <select
+                                        class="toolbar-select"
+                                        aria-label="Sort findings"
+                                        prop:value=move || sort.get().key()
+                                        on:change=move |ev| sort.set(SortKey::from_key(&event_target_value(&ev)))
+                                    >
+                                        {SortKey::ALL
+                                            .into_iter()
+                                            .map(|k| view! { <option value=k.key()>{k.label()}</option> })
+                                            .collect_view()}
+                                    </select>
+                                    <span class="toolbar-count" role="status">
+                                        {move || format!("Showing {} of {total}", shown.with(Vec::len))}
+                                    </span>
+                                </div>
+                                {move || {
+                                    if shown.with(Vec::is_empty) {
+                                        view! {
+                                            <div class="empty findings-no-match">
+                                                <h2>"No findings match"</h2>
+                                                <p class="muted">
+                                                    "Nothing matches the current search and severity filter."
+                                                </p>
+                                                <button
+                                                    type="button"
+                                                    class="btn"
+                                                    on:click=move |_| {
+                                                        query.set(String::new());
+                                                        severity_filter.set(None);
+                                                    }
+                                                >
+                                                    "Clear filters"
+                                                </button>
+                                            </div>
+                                        }
+                                            .into_any()
+                                    } else {
+                                        let order = sort.get();
+                                        let aria_sort = move |k: SortKey| (order == k).then_some("descending");
+                                        view! {
+                                            <div class="table-wrap" tabindex="0" role="region" aria-label="Findings">
+                                                <table class="data-table findings-table">
+                                                    <thead>
+                                                        <tr>
+                                                            <th scope="col" class="col-severity" aria-sort=aria_sort(SortKey::Severity)>
+                                                                "Severity"
+                                                            </th>
+                                                            <th scope="col" class="num col-cvss" aria-sort=aria_sort(SortKey::Cvss)>
+                                                                "Score"
+                                                            </th>
+                                                            <th scope="col">"Finding"</th>
+                                                            <th scope="col" class="col-target">"Target"</th>
+                                                            <th scope="col" class="num col-evidence">"Evidence"</th>
+                                                            <th scope="col" class="col-updated" aria-sort=aria_sort(SortKey::Updated)>
+                                                                "Updated"
+                                                            </th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {shown
+                                                            .get()
+                                                            .into_iter()
+                                                            .map(|f| {
+                                                                let href = format!("/engagements/{eid}/findings/{}", f.id);
+                                                                let score = score_cell(&f.cvss_vector);
+                                                                let target = f.target.clone();
+                                                                let evidence = if f.evidence_count == 0 {
+                                                                    view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                                                } else {
+                                                                    view! { <span class="mono">{f.evidence_count}</span> }.into_any()
+                                                                };
+                                                                view! {
+                                                                    <tr>
+                                                                        <td class="cell-severity" data-label="Severity">
+                                                                            <SeverityTag severity=f.severity/>
+                                                                        </td>
+                                                                        <td class="mono num cell-cvss" data-label="Score">{score}</td>
+                                                                        <th scope="row" class="finding-title-cell">
+                                                                            <a href=href>{f.title}</a>
+                                                                        </th>
+                                                                        <td class="mono muted cell-clip cell-target" data-label="Target" title=target>
+                                                                            {f.target}
+                                                                        </td>
+                                                                        <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
+                                                                        <td class="mono muted cell-updated" data-label="Updated">{f.updated_at}</td>
+                                                                    </tr>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        }
+                                            .into_any()
+                                    }
+                                }}
                             }
-                        })}
-                }
-                    .into_any()
-            })}
-        </Suspense>
+                                .into_any()
+                        }}
+                    }
+                        .into_any()
+                })}
+            </Suspense>
+        }
+}
+
+/// Starting values for [`FindingFields`]: an existing finding, a library
+/// entry, or blank.
+#[derive(Clone, Default)]
+pub(super) struct Draft {
+    title: String,
+    severity: Option<Severity>,
+    target: String,
+    description: String,
+    impact: String,
+    remediation: String,
+    refs: String,
+    cvss_vector: String,
+    checklist_ref: Option<String>,
+}
+
+impl From<Finding> for Draft {
+    fn from(f: Finding) -> Self {
+        Self {
+            title: f.title,
+            severity: Some(f.severity),
+            target: f.target,
+            description: f.description,
+            impact: f.impact,
+            remediation: f.remediation,
+            refs: f.refs,
+            cvss_vector: f.cvss_vector,
+            checklist_ref: f.checklist_ref,
+        }
     }
 }
 
-/// Inputs shared by the new-finding and edit-finding forms.
+impl From<FindingTemplate> for Draft {
+    fn from(t: FindingTemplate) -> Self {
+        Self {
+            title: t.title,
+            severity: Some(t.severity),
+            description: t.description,
+            impact: t.impact,
+            remediation: t.remediation,
+            refs: t.refs,
+            cvss_vector: t.cvss_vector,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalcMode {
+    None,
+    Cvss31,
+    RiskMatrix,
+    Owasp,
+    Dread,
+}
+
+impl CalcMode {
+    const ALL: [CalcMode; 5] = [
+        CalcMode::None,
+        CalcMode::Cvss31,
+        CalcMode::RiskMatrix,
+        CalcMode::Owasp,
+        CalcMode::Dread,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Unscored",
+            Self::Cvss31 => "CVSS 3.1",
+            Self::RiskMatrix => "Risk Matrix",
+            Self::Owasp => "OWASP Risk",
+            Self::Dread => "DREAD",
+        }
+    }
+}
+
+/// Interactive multi-scheme score calculator (CVSS 3.1, 5x5 Risk Matrix,
+/// OWASP Risk Rating, and DREAD) bound to a hidden `cvss_vector` input.
 #[component]
-fn FindingFields(engagement: i64, finding: Option<Finding>) -> impl IntoView {
-    let checklist = Resource::new(move || engagement, get_checklist);
-    let title = finding
-        .as_ref()
-        .map(|f| f.title.clone())
-        .unwrap_or_default();
-    let severity = finding.as_ref().map_or(Severity::Medium, |f| f.severity);
-    let target = finding
-        .as_ref()
-        .map(|f| f.target.clone())
-        .unwrap_or_default();
-    let description = finding
-        .as_ref()
-        .map(|f| f.description.clone())
-        .unwrap_or_default();
-    let checklist_ref = finding.as_ref().and_then(|f| f.checklist_ref.clone());
+fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl IntoView {
+    use crate::cvss::{CalcKind, CvssMetrics, DreadMetrics, OwaspMetrics, RiskMatrixMetrics};
+
+    let trimmed = initial_vector.trim().to_owned();
+    let initial_mode = if trimmed.is_empty() {
+        CalcMode::None
+    } else {
+        match crate::cvss::parse(&trimmed).map(|p| p.kind) {
+            Ok(CalcKind::RiskMatrix) => CalcMode::RiskMatrix,
+            Ok(CalcKind::Owasp) => CalcMode::Owasp,
+            Ok(CalcKind::Dread) => CalcMode::Dread,
+            _ => CalcMode::Cvss31,
+        }
+    };
+
+    let mode = RwSignal::new(initial_mode);
+    let cvss_m = RwSignal::new(CvssMetrics::from_vector(&trimmed).unwrap_or_default());
+    let risk_m = RwSignal::new(RiskMatrixMetrics::from_vector(&trimmed).unwrap_or_default());
+    let owasp_m = RwSignal::new(OwaspMetrics::from_vector(&trimmed).unwrap_or_default());
+    let dread_m = RwSignal::new(DreadMetrics::from_vector(&trimmed).unwrap_or_default());
+    let vector = RwSignal::new(trimmed.clone());
+
+    let switch_mode = move |next: CalcMode| {
+        mode.set(next);
+        let next_vec = match next {
+            CalcMode::None => String::new(),
+            CalcMode::Cvss31 => cvss_m.get_untracked().to_vector(),
+            CalcMode::RiskMatrix => risk_m.get_untracked().to_vector(),
+            CalcMode::Owasp => owasp_m.get_untracked().to_vector(),
+            CalcMode::Dread => dread_m.get_untracked().to_vector(),
+        };
+        vector.set(next_vec);
+    };
+
+    let scored = Memo::new(move |_| {
+        let v = vector.get();
+        (!v.trim().is_empty()).then(|| crate::cvss::parse(&v))
+    });
+
+    let score_display = move || match scored.get() {
+        Some(Ok(c)) => format!("{:.1}", c.score),
+        Some(Err(_)) => "?".to_owned(),
+        None => "\u{2014}".to_owned(),
+    };
+    let score_severity = move || match scored.get() {
+        Some(Ok(c)) => c.rating.map(Severity::key),
+        _ => None,
+    };
+    let score_status = move || match scored.get() {
+        None => view! {
+            <p id="f-cvss-help" class="help">
+                "Optional. Pick a calculator above to compute a CVSS or risk score."
+            </p>
+        }
+        .into_any(),
+        Some(Err(e)) => view! { <p id="f-cvss-help" class="help is-error">{e}</p> }.into_any(),
+        Some(Ok(c)) => match c.rating {
+            None => view! {
+                <p id="f-cvss-help" class="help">
+                    {format!("{} scores 0.0 (informational).", c.kind.label())}
+                </p>
+            }
+            .into_any(),
+            Some(r) if r == severity.get() => view! {
+                <p id="f-cvss-help" class="help">
+                    {format!("{} rates {}, matching the finding severity.", c.kind.label(), r.label())}
+                </p>
+            }
+            .into_any(),
+            Some(r) => view! {
+                <p id="f-cvss-help" class="help calc-sync-line">
+                    <span>{format!("{} rates {}. ", c.kind.label(), r.label())}</span>
+                    <button
+                        type="button"
+                        class="btn small"
+                        on:click=move |_| severity.set(r)
+                    >
+                        {format!("Set severity to {}", r.label())}
+                    </button>
+                </p>
+            }
+            .into_any(),
+        },
+    };
+
+    let set_cvss = move |f: fn(&mut CvssMetrics, char), ch: char| {
+        cvss_m.update(|m| f(m, ch));
+        vector.set(cvss_m.get_untracked().to_vector());
+    };
+
+    const LIKELIHOOD_LABELS: [(u8, &str); 5] = [
+        (1, "1 · Rare"),
+        (2, "2 · Unlikely"),
+        (3, "3 · Possible"),
+        (4, "4 · Likely"),
+        (5, "5 · Certain"),
+    ];
+    const IMPACT_LABELS: [(u8, &str); 5] = [
+        (1, "1 · Negligible"),
+        (2, "2 · Minor"),
+        (3, "3 · Moderate"),
+        (4, "4 · Major"),
+        (5, "5 · Critical"),
+    ];
+
+    view! {
+        <div class="field wide">
+            <div class="calc-box">
+                <div class="calc-head">
+                    <div class="calc-head-title">
+                        <span class="calc-label">"Risk & score calculator"</span>
+                        <fieldset class="segmented calc-tabs">
+                            <legend class="visually-hidden">"Scoring calculator"</legend>
+                            {CalcMode::ALL
+                                .into_iter()
+                                .map(|m| {
+                                    view! {
+                                        <label>
+                                            <input
+                                                type="radio"
+                                                name="score-calc-mode"
+                                                value=m.label()
+                                                checked=move || mode.get() == m
+                                                on:change=move |_| switch_mode(m)
+                                            />
+                                            {m.label()}
+                                        </label>
+                                    }
+                                })
+                                .collect_view()}
+                        </fieldset>
+                    </div>
+                    <div class="calc-readout">
+                        <output class="cvss-score mono" data-severity=score_severity aria-live="polite">
+                            <span class="calc-score-num">{score_display}</span>
+                            {move || match scored.get() {
+                                Some(Ok(c)) => c
+                                    .rating
+                                    .map(|r| view! { <span class="calc-score-sev">{r.label()}</span> }),
+                                _ => None,
+                            }}
+                        </output>
+                    </div>
+                </div>
+
+                <input
+                    type="hidden"
+                    name="cvss_vector"
+                    value=initial_vector
+                    prop:value=move || vector.get()
+                />
+
+                // 1. Interactive CVSS 3.1 calculator + two-way vector box
+                <div class="calc-body" hidden=move || mode.get() != CalcMode::Cvss31>
+                    <div class="calc-columns">
+                        <div class="calc-group">
+                            <h4 class="calc-group-title">"Exploitability"</h4>
+                            <CvssMetricRow
+                                label="Attack Vector (AV)"
+                                options=&[('N', "Network"), ('A', "Adjacent"), ('L', "Local"), ('P', "Physical")]
+                                current=Signal::derive(move || cvss_m.get().av)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.av = v, c))
+                            />
+                            <CvssMetricRow
+                                label="Attack Complexity (AC)"
+                                options=&[('L', "Low"), ('H', "High")]
+                                current=Signal::derive(move || cvss_m.get().ac)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.ac = v, c))
+                            />
+                            <CvssMetricRow
+                                label="Privileges Required (PR)"
+                                options=&[('N', "None"), ('L', "Low"), ('H', "High")]
+                                current=Signal::derive(move || cvss_m.get().pr)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.pr = v, c))
+                            />
+                            <CvssMetricRow
+                                label="User Interaction (UI)"
+                                options=&[('N', "None"), ('R', "Required")]
+                                current=Signal::derive(move || cvss_m.get().ui)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.ui = v, c))
+                            />
+                            <CvssMetricRow
+                                label="Scope (S)"
+                                options=&[('U', "Unchanged"), ('C', "Changed")]
+                                current=Signal::derive(move || cvss_m.get().s)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.s = v, c))
+                            />
+                        </div>
+                        <div class="calc-group">
+                            <h4 class="calc-group-title">"Impact"</h4>
+                            <CvssMetricRow
+                                label="Confidentiality (C)"
+                                options=&[('N', "None"), ('L', "Low"), ('H', "High")]
+                                current=Signal::derive(move || cvss_m.get().c)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.c = v, c))
+                            />
+                            <CvssMetricRow
+                                label="Integrity (I)"
+                                options=&[('N', "None"), ('L', "Low"), ('H', "High")]
+                                current=Signal::derive(move || cvss_m.get().i)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.i = v, c))
+                            />
+                            <CvssMetricRow
+                                label="Availability (A)"
+                                options=&[('N', "None"), ('L', "Low"), ('H', "High")]
+                                current=Signal::derive(move || cvss_m.get().a)
+                                on_pick=Callback::new(move |c| set_cvss(|m, v| m.a = v, c))
+                            />
+                            <div class="field calc-vector-field">
+                                <label for="f-cvss">"CVSS 3.1 vector (click metrics or paste)"</label>
+                                <input
+                                    id="f-cvss"
+                                    class="mono"
+                                    maxlength="200"
+                                    spellcheck="false"
+                                    autocomplete="off"
+                                    placeholder="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+                                    aria-describedby="f-cvss-help"
+                                    aria-invalid=move || matches!(scored.get(), Some(Err(_))).then_some("true")
+                                    prop:value=move || vector.get()
+                                    on:input=move |ev| {
+                                        let val = event_target_value(&ev);
+                                        if let Some(parsed) = CvssMetrics::from_vector(&val) {
+                                            cvss_m.set(parsed);
+                                        }
+                                        vector.set(val);
+                                    }
+                                />
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                // 2. 5x5 Risk Matrix (Likelihood x Impact)
+                <div class="calc-body" hidden=move || mode.get() != CalcMode::RiskMatrix>
+                    <div class="calc-columns risk-matrix-layout">
+                        <div class="calc-group">
+                            <div class="calc-metric">
+                                <span class="calc-metric-label">"Likelihood"</span>
+                                <div class="calc-pills" role="group" aria-label="Likelihood">
+                                    {LIKELIHOOD_LABELS
+                                        .into_iter()
+                                        .map(|(lvl, text)| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="calc-pill"
+                                                    aria-pressed=move || (risk_m.get().likelihood == lvl).to_string()
+                                                    on:click=move |_| {
+                                                        risk_m.update(|m| m.likelihood = lvl);
+                                                        vector.set(risk_m.get_untracked().to_vector());
+                                                    }
+                                                >
+                                                    {text}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </div>
+                            <div class="calc-metric">
+                                <span class="calc-metric-label">"Impact"</span>
+                                <div class="calc-pills" role="group" aria-label="Impact">
+                                    {IMPACT_LABELS
+                                        .into_iter()
+                                        .map(|(lvl, text)| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="calc-pill"
+                                                    aria-pressed=move || (risk_m.get().impact == lvl).to_string()
+                                                    on:click=move |_| {
+                                                        risk_m.update(|m| m.impact = lvl);
+                                                        vector.set(risk_m.get_untracked().to_vector());
+                                                    }
+                                                >
+                                                    {text}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </div>
+                            <p class="mono muted calc-vector-preview">{move || vector.get()}</p>
+                        </div>
+                        <div class="risk-grid-wrap">
+                            <span class="calc-metric-label">"5×5 matrix (click a cell)"</span>
+                            <div class="risk-grid" role="group" aria-label="5 by 5 risk matrix">
+                                {(1..=5_u8)
+                                    .rev()
+                                    .flat_map(|l| (1..=5_u8).map(move |i| (l, i)))
+                                    .map(|(l, i)| {
+                                        let prod = u16::from(l) * u16::from(i);
+                                        let cell_sev = match prod {
+                                            20..=25 => "critical",
+                                            12..=19 => "high",
+                                            6..=11 => "medium",
+                                            _ => "low",
+                                        };
+                                        let val = f64::from(prod * 4) / 10.0;
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="risk-cell mono num"
+                                                data-severity=cell_sev
+                                                aria-label=format!("Likelihood {l}, Impact {i}, score {val:.1}")
+                                                aria-pressed=move || {
+                                                    let cur = risk_m.get();
+                                                    (cur.likelihood == l && cur.impact == i).to_string()
+                                                }
+                                                on:click=move |_| {
+                                                    risk_m.set(RiskMatrixMetrics { likelihood: l, impact: i });
+                                                    vector.set(risk_m.get_untracked().to_vector());
+                                                }
+                                            >
+                                                {format!("{val:.1}")}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                            <div class="risk-axis-hint muted">
+                                <span>"Impact → (1 to 5)"</span>
+                                <span>"↑ Likelihood (1 to 5)"</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                // 3. OWASP Risk Rating calculator
+                <div class="calc-body" hidden=move || mode.get() != CalcMode::Owasp>
+                    <div class="calc-columns">
+                        <div class="calc-group">
+                            <h4 class="calc-group-title">
+                                "Likelihood factors · "
+                                <span class="mono num">{move || format!("{:.1}/9", owasp_m.get().likelihood())}</span>
+                            </h4>
+                            <SliderRow
+                                id="owasp-ta"
+                                label="Threat agent factors"
+                                help="Skill level, motive, opportunity, population size"
+                                max=9
+                                value=Signal::derive(move || owasp_m.get().threat_agent)
+                                on_change=Callback::new(move |v| {
+                                    owasp_m.update(|m| m.threat_agent = v);
+                                    vector.set(owasp_m.get_untracked().to_vector());
+                                })
+                            />
+                            <SliderRow
+                                id="owasp-vf"
+                                label="Vulnerability factors"
+                                help="Ease of discovery, ease of exploit, awareness, intrusion detection"
+                                max=9
+                                value=Signal::derive(move || owasp_m.get().vulnerability)
+                                on_change=Callback::new(move |v| {
+                                    owasp_m.update(|m| m.vulnerability = v);
+                                    vector.set(owasp_m.get_untracked().to_vector());
+                                })
+                            />
+                        </div>
+                        <div class="calc-group">
+                            <h4 class="calc-group-title">
+                                "Impact factors · "
+                                <span class="mono num">{move || format!("{:.1}/9", owasp_m.get().impact())}</span>
+                            </h4>
+                            <SliderRow
+                                id="owasp-ti"
+                                label="Technical impact"
+                                help="Loss of confidentiality, integrity, availability, accountability"
+                                max=9
+                                value=Signal::derive(move || owasp_m.get().technical_impact)
+                                on_change=Callback::new(move |v| {
+                                    owasp_m.update(|m| m.technical_impact = v);
+                                    vector.set(owasp_m.get_untracked().to_vector());
+                                })
+                            />
+                            <SliderRow
+                                id="owasp-bi"
+                                label="Business impact"
+                                help="Financial damage, reputation, non-compliance, privacy violation"
+                                max=9
+                                value=Signal::derive(move || owasp_m.get().business_impact)
+                                on_change=Callback::new(move |v| {
+                                    owasp_m.update(|m| m.business_impact = v);
+                                    vector.set(owasp_m.get_untracked().to_vector());
+                                })
+                            />
+                        </div>
+                    </div>
+                    <p class="mono muted calc-vector-preview">{move || vector.get()}</p>
+                </div>
+
+                // 4. DREAD calculator
+                <div class="calc-body" hidden=move || mode.get() != CalcMode::Dread>
+                    <div class="calc-columns">
+                        <div class="calc-group">
+                            <SliderRow
+                                id="dread-d"
+                                label="Damage potential"
+                                help="How bad is an exploit if triggered?"
+                                max=10
+                                value=Signal::derive(move || dread_m.get().damage)
+                                on_change=Callback::new(move |v| {
+                                    dread_m.update(|m| m.damage = v);
+                                    vector.set(dread_m.get_untracked().to_vector());
+                                })
+                            />
+                            <SliderRow
+                                id="dread-r"
+                                label="Reproducibility"
+                                help="How reliably can the attack be reproduced?"
+                                max=10
+                                value=Signal::derive(move || dread_m.get().reproducibility)
+                                on_change=Callback::new(move |v| {
+                                    dread_m.update(|m| m.reproducibility = v);
+                                    vector.set(dread_m.get_untracked().to_vector());
+                                })
+                            />
+                            <SliderRow
+                                id="dread-e"
+                                label="Exploitability"
+                                help="How much effort, tooling or privilege is needed?"
+                                max=10
+                                value=Signal::derive(move || dread_m.get().exploitability)
+                                on_change=Callback::new(move |v| {
+                                    dread_m.update(|m| m.exploitability = v);
+                                    vector.set(dread_m.get_untracked().to_vector());
+                                })
+                            />
+                        </div>
+                        <div class="calc-group">
+                            <SliderRow
+                                id="dread-a"
+                                label="Affected users"
+                                help="Proportion of users, tenants or systems impacted"
+                                max=10
+                                value=Signal::derive(move || dread_m.get().affected_users)
+                                on_change=Callback::new(move |v| {
+                                    dread_m.update(|m| m.affected_users = v);
+                                    vector.set(dread_m.get_untracked().to_vector());
+                                })
+                            />
+                            <SliderRow
+                                id="dread-dv"
+                                label="Discoverability"
+                                help="How easily an attacker locates the weakness"
+                                max=10
+                                value=Signal::derive(move || dread_m.get().discoverability)
+                                on_change=Callback::new(move |v| {
+                                    dread_m.update(|m| m.discoverability = v);
+                                    vector.set(dread_m.get_untracked().to_vector());
+                                })
+                            />
+                            <p class="mono muted calc-vector-preview">{move || vector.get()}</p>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="calc-foot" aria-live="polite">{score_status}</div>
+            </div>
+        </div>
+    }
+        .into_any()
+}
+
+#[component]
+fn CvssMetricRow(
+    label: &'static str,
+    options: &'static [(char, &'static str)],
+    current: Signal<char>,
+    on_pick: Callback<char>,
+) -> impl IntoView {
+    view! {
+        <div class="calc-metric">
+            <span class="calc-metric-label">{label}</span>
+            <div class="calc-pills" role="group" aria-label=label>
+                {options
+                    .iter()
+                    .copied()
+                    .map(|(code, name)| {
+                        view! {
+                            <button
+                                type="button"
+                                class="calc-pill"
+                                aria-pressed=move || (current.get() == code).to_string()
+                                on:click=move |_| on_pick.run(code)
+                            >
+                                <span>{name}</span>
+                                <span class="mono muted calc-pill-code">{code.to_string()}</span>
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn SliderRow(
+    id: &'static str,
+    label: &'static str,
+    help: &'static str,
+    max: u8,
+    value: Signal<u8>,
+    on_change: Callback<u8>,
+) -> impl IntoView {
+    view! {
+        <div class="calc-slider-row">
+            <div class="calc-slider-top">
+                <label for=id>{label}</label>
+                <span class="mono num calc-slider-val">
+                    {move || format!("{}/{max}", value.get())}
+                </span>
+            </div>
+            <input
+                id=id
+                type="range"
+                class="calc-range"
+                min="0"
+                max=max.to_string()
+                step="1"
+                prop:value=move || value.get().to_string()
+                on:input=move |ev| {
+                    if let Ok(v) = event_target_value(&ev).parse::<u8>() {
+                        on_change.run(v.min(max));
+                    }
+                }
+            />
+            <p class="help">{help}</p>
+        </div>
+    }
+}
+
+/// Inputs shared by the finding forms and the library editor. Textareas get
+/// `prop:value` too: their text children only render on the server, and the
+/// form remounts in the browser when a library entry is picked.
+#[component]
+pub(super) fn FindingFields(checklist: Option<Vec<ChecklistEntry>>, draft: Draft) -> impl IntoView {
+    let on_engagement = checklist.is_some();
+    let severity = RwSignal::new(draft.severity.unwrap_or(Severity::Medium));
+    let initial_severity = severity.get_untracked();
 
     view! {
         <div class="form-grid">
             <div class="field wide">
                 <label for="f-title">"Title"</label>
-                <input id="f-title" name="title" required maxlength="300" value=title/>
+                <input id="f-title" name="title" required maxlength="300" autocomplete="off" value=draft.title/>
             </div>
             <div class="field">
                 <label for="f-severity">"Severity"</label>
-                <select id="f-severity" name="severity">
+                <select
+                    id="f-severity"
+                    name="severity"
+                    prop:value=move || severity.get().key()
+                    on:change=move |ev| {
+                        if let Some(s) = Severity::from_key(&event_target_value(&ev)) {
+                            severity.set(s);
+                        }
+                    }
+                >
                     {Severity::ALL
                         .iter()
                         .map(|s| {
                             view! {
-                                <option value=s.key() selected=*s == severity>
+                                <option value=s.key() selected=*s == initial_severity>
                                     {s.label()}
                                 </option>
                             }
@@ -156,66 +1124,170 @@ fn FindingFields(engagement: i64, finding: Option<Finding>) -> impl IntoView {
                         .collect_view()}
                 </select>
             </div>
-            <div class="field">
-                <label for="f-checklist">"Checklist item"</label>
-                <select id="f-checklist" name="checklist_ref">
-                    <option value="" selected=checklist_ref.is_none()>
-                        "Not linked"
-                    </option>
-                    <Suspense>
-                        {move || {
-                            let checklist_ref = checklist_ref.clone();
-                            Suspend::new(async move {
-                                let items = checklist.await.unwrap_or_default();
-                                // One group per category, in checklist order.
-                                let mut categories: Vec<String> = Vec::new();
-                                for i in &items {
-                                    if !categories.contains(&i.category) {
-                                        categories.push(i.category.clone());
-                                    }
-                                }
-                                categories
-                                    .into_iter()
-                                    .map(|category| {
-                                        let options = items
-                                            .iter()
-                                            .filter(|i| i.category == category)
-                                            .map(|i| {
-                                                let selected = checklist_ref.as_deref() == Some(i.item_ref.as_str());
-                                                view! {
-                                                    <option value=i.item_ref.clone() selected=selected>
-                                                        {format!("{} {}", i.item_ref, i.title)}
-                                                    </option>
-                                                }
-                                            })
-                                            .collect_view();
-                                        view! { <optgroup label=category>{options}</optgroup> }
-                                    })
-                                    .collect_view()
-                            })
-                        }}
-                    </Suspense>
-                </select>
-            </div>
-            <div class="field wide">
-                <label for="f-target">"Affected target"</label>
-                <input
-                    id="f-target"
-                    name="target"
-                    maxlength="2000"
-                    value=target
-                    aria-describedby="f-target-help"
-                />
-                <p id="f-target-help" class="help">"URL, endpoint or host, for example GET /api/v2/invoices/{id}"</p>
-            </div>
+            {checklist
+                .map(|items| view! { <ChecklistSelect items=items selected=draft.checklist_ref.clone()/> })}
+            <ScoreCalculator initial_vector=draft.cvss_vector severity=severity/>
+            {on_engagement
+                .then(|| {
+                    view! {
+                        <div class="field wide">
+                            <label for="f-target">"Affected target"</label>
+                            <input
+                                id="f-target"
+                                name="target"
+                                autocomplete="off"
+                                spellcheck="false"
+                                maxlength="2000"
+                                value=draft.target.clone()
+                                aria-describedby="f-target-help"
+                            />
+                            <p id="f-target-help" class="help">
+                                "URL, endpoint or host, for example GET /api/v2/invoices/{id}"
+                            </p>
+                        </div>
+                    }
+                })}
             <div class="field wide">
                 <label for="f-description">"Description"</label>
-                <textarea id="f-description" name="description" rows="6">
-                    {description}
+                <textarea id="f-description" name="description" prop:value=draft.description rows="6">
+                    {draft.description.clone()}
                 </textarea>
+            </div>
+            <div class="field wide">
+                <label for="f-impact">"Impact"</label>
+                <textarea id="f-impact" name="impact" prop:value=draft.impact rows="3" aria-describedby="f-impact-help">
+                    {draft.impact.clone()}
+                </textarea>
+                <p id="f-impact-help" class="help">"What an attacker gains, and who is affected."</p>
+            </div>
+            <div class="field wide">
+                <label for="f-remediation">"Remediation"</label>
+                <textarea id="f-remediation" name="remediation" prop:value=draft.remediation rows="3">
+                    {draft.remediation.clone()}
+                </textarea>
+            </div>
+            <div class="field wide">
+                <label for="f-refs">"References"</label>
+                <textarea
+                    id="f-refs"
+                    name="refs" prop:value=draft.refs
+                    rows="3"
+                    class="mono"
+                    spellcheck="false"
+                    aria-describedby="f-refs-help"
+                >
+                    {draft.refs.clone()}
+                </textarea>
+                <p id="f-refs-help" class="help">"One per line: URLs, CWE or CVE IDs."</p>
             </div>
         </div>
     }
+        .into_any()
+}
+
+/// The checklist item a finding is linked to, grouped by category.
+#[component]
+fn ChecklistSelect(items: Vec<ChecklistEntry>, selected: Option<String>) -> impl IntoView {
+    // One group per category, in checklist order.
+    let mut categories: Vec<String> = Vec::new();
+    for i in &items {
+        if !categories.contains(&i.category) {
+            categories.push(i.category.clone());
+        }
+    }
+    let groups = categories
+        .into_iter()
+        .map(|category| {
+            let options = items
+                .iter()
+                .filter(|i| i.category == category)
+                .map(|i| {
+                    let is = selected.as_deref() == Some(i.item_ref.as_str());
+                    view! {
+                        <option value=i.item_ref.clone() selected=is>
+                            {format!("{} {}", i.item_ref, i.title)}
+                        </option>
+                    }
+                })
+                .collect_view();
+            view! { <optgroup label=category>{options}</optgroup> }
+        })
+        .collect_view();
+    view! {
+        <div class="field">
+            <label for="f-checklist">"Checklist item"</label>
+            <select id="f-checklist" name="checklist_ref">
+                <option value="" selected=selected.is_none()>
+                    "Not linked"
+                </option>
+                {groups}
+            </select>
+        </div>
+    }
+}
+
+/// A write-up section on the finding page. Empty sections prompt the people
+/// who can fill them in and are left out for everyone else.
+#[component]
+fn WriteUp(heading: &'static str, id: &'static str, text: String, editable: bool) -> impl IntoView {
+    let empty = text.trim().is_empty();
+    (!empty || editable).then(|| {
+        view! {
+            <section class="section" aria-labelledby=id>
+                <h2 id=id>{heading}</h2>
+                {if empty {
+                    view! { <p class="muted">"Not written yet."</p> }.into_any()
+                } else {
+                    view! { <div class="description">{text}</div> }.into_any()
+                }}
+            </section>
+        }
+    })
+}
+
+/// References, one per line; web links open in a new tab.
+#[component]
+fn References(refs: String) -> impl IntoView {
+    let lines: Vec<String> = refs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!lines.is_empty()).then(|| {
+        view! {
+            <section class="section" aria-labelledby="refs-h">
+                <h2 id="refs-h">"References"</h2>
+                <ul class="refs">
+                    {lines
+                        .into_iter()
+                        .map(|l| {
+                            if l.starts_with("https://") || l.starts_with("http://") {
+                                let href = l.clone();
+                                view! {
+                                    <li>
+                                        <a class="mono" href=href target="_blank" rel="noopener noreferrer">
+                                            {l}
+                                        </a>
+                                    </li>
+                                }
+                                    .into_any()
+                            } else {
+                                view! { <li class="mono">{l}</li> }.into_any()
+                            }
+                        })
+                        .collect_view()}
+                </ul>
+            </section>
+        }
+    })
+}
+
+/// The score for a stored vector, for lists and the finding page.
+pub(super) fn cvss_score(vector: &str) -> Option<f64> {
+    (!vector.is_empty())
+        .then(|| crate::cvss::parse(vector).ok().map(|c| c.score))
+        .flatten()
 }
 
 #[component]
@@ -226,8 +1298,45 @@ pub fn FindingPage() -> impl IntoView {
     let remove = ServerAction::<DeleteFinding>::new();
     let add_text = ServerAction::<AddTextEvidence>::new();
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
+    let to_library = ServerAction::<AddFindingToLibrary>::new();
+    let is_admin = expect_context::<CurrentUser>().is_admin;
+    let adding = RwSignal::new(use_query_map().with_untracked(|q| q.get("upload").is_some()));
+    // The edit panel at the top of the main column, opened from the aside.
+    let editing = RwSignal::new(false);
+    let edit_panel = NodeRef::<leptos::html::Section>::new();
+    Effect::new(move |_| {
+        if edit_panel.get().is_some() {
+            focus_id("f-title");
+        }
+    });
+    // Add evidence: move focus only when the user opened or closed the form,
+    // not when it is shown on load.
+    let add_panel = NodeRef::<leptos::html::Div>::new();
+    let add_toggle = NodeRef::<leptos::html::Button>::new();
+    let focus_add = RwSignal::new(None::<bool>);
+    Effect::new(move |_| {
+        let mounted = add_panel.get().is_some();
+        if mounted && focus_add.get_untracked() == Some(true) {
+            focus_add.set(None);
+            focus_id("ev-title");
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(button) = add_toggle.get()
+            && focus_add.get_untracked() == Some(false)
+        {
+            focus_add.set(None);
+            let _ = button.focus();
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(_)) = update.value().get() {
+            editing.set(false);
+        }
+    });
 
-    let engagement = Resource::new(move || id.get(), |id| with_id(id, get_engagement));
+    let engagement = use_engagement();
+    let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let finding = Resource::new(
         move || {
             (
@@ -250,11 +1359,14 @@ pub fn FindingPage() -> impl IntoView {
                     (Ok(e), Ok(f)) => (e, f),
                     (Err(err), _) | (_, Err(err)) => return error_view(err),
                 };
+                let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
                 let eid = e.id;
                 let role = e.role;
                 // Copies for the form closures below, which take ownership of what they use.
                 let finding_id = f.id;
-                let editable = f.clone();
+                let editable = StoredValue::new(f.clone());
+                let evidence_count = f.evidence.len();
+                let delete_label = format!("Delete finding {}", f.title);
                 let checklist = match (&f.checklist_ref, &f.checklist_title) {
                     (Some(r), Some(t)) => format!("{r} {t}"),
                     (Some(r), None) => r.clone(),
@@ -266,109 +1378,287 @@ pub fn FindingPage() -> impl IntoView {
                         <a href=format!("/engagements/{eid}/findings")>"Findings"</a>
                     </nav>
                     <header class="page-header finding-header">
-                        <div class="title-row">
-                            <h1>{f.title.clone()}</h1>
-                            <SeverityTag severity=f.severity/>
+                        <div class="page-title">
+                            <div class="finding-title-row">
+                                <h1>{f.title.clone()}</h1>
+                                <SeverityTag severity=f.severity/>
+                            </div>
+                            <p class="page-meta">
+                                {if f.target.is_empty() {
+                                    view! { <span>"No target recorded"</span> }.into_any()
+                                } else {
+                                    view! { <span class="mono finding-target">{f.target.clone()}</span> }.into_any()
+                                }}
+                            </p>
                         </div>
-                        <p class="mono muted target">
-                            {if f.target.is_empty() { "No target recorded".to_owned() } else { f.target.clone() }}
-                        </p>
+                        {(role.can_contribute() || is_admin)
+                            .then(|| {
+                                view! {
+                                    <div class="page-actions">
+                                        {role
+                                            .can_contribute()
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn primary"
+                                                        id="edit-finding-toggle"
+                                                        aria-controls="edit-finding"
+                                                        aria-expanded=move || editing.get().to_string()
+                                                        on:click=move |_| editing.update(|open| *open = !*open)
+                                                    >
+                                                        {move || if editing.get() { "Close editor" } else { "Edit finding" }}
+                                                    </button>
+                                                }
+                                            })}
+                                        {is_admin
+                                            .then(|| {
+                                                view! {
+                                                    <ActionForm action=to_library attr:class="finding-library-save">
+                                                        <input type="hidden" name="id" value=eid/>
+                                                        <input type="hidden" name="finding_id" value=finding_id/>
+                                                        <button
+                                                            class="btn"
+                                                            type="submit"
+                                                            disabled=move || to_library.pending().get()
+                                                            aria-busy=move || to_library.pending().get().to_string()
+                                                        >
+                                                            {move || if to_library.pending().get() { "Saving…" } else { "Save to library" }}
+                                                        </button>
+                                                        {form_status(to_library.value(), Some("Saved to the finding library."))}
+                                                    </ActionForm>
+                                                }
+                                            })}
+                                    </div>
+                                }
+                            })}
                     </header>
-                    <dl class="facts inline">
-                        <div>
-                            <dt>"Checklist"</dt>
-                            <dd>{checklist}</dd>
-                        </div>
-                        <div>
-                            <dt>"Reported by"</dt>
-                            <dd>{f.created_by.clone()}</dd>
-                        </div>
-                        <div>
-                            <dt>"Updated"</dt>
-                            <dd class="mono">{f.updated_at.clone()}</dd>
-                        </div>
-                    </dl>
-                    <section class="section" aria-labelledby="desc-h">
-                        <h2 id="desc-h">"Description"</h2>
-                        {if f.description.trim().is_empty() {
-                            view! { <p class="muted">"No description yet."</p> }.into_any()
-                        } else {
-                            view! { <div class="description">{f.description.clone()}</div> }.into_any()
-                        }}
-                    </section>
-                    {role
-                        .can_contribute()
-                        .then(|| {
-                            view! {
-                                <details class="panel">
-                                    <summary class="btn">"Edit finding"</summary>
-                                    <ActionForm action=update>
-                                        <input type="hidden" name="id" value=eid/>
-                                        <input type="hidden" name="finding_id" value=finding_id/>
-                                        <FindingFields engagement=eid finding=Some(editable)/>
-                                        {form_status(update.value(), Some("Saved."))}
-                                        <button
-                                            class="btn primary"
-                                            type="submit"
-                                            disabled=move || update.pending().get()
-                                        >
-                                            "Save finding"
-                                        </button>
-                                    </ActionForm>
-                                </details>
-                            }
-                        })}
-                    <section class="section" aria-labelledby="evidence-h">
-                        <h2 id="evidence-h">"Evidence"</h2>
-                        {form_status(remove_evidence.value(), None)}
-                        {if f.evidence.is_empty() {
-                            view! {
-                                <p class="muted">
-                                    "No evidence attached. Add an HTTP request and response, tool output or a screenshot."
-                                </p>
-                            }
-                                .into_any()
-                        } else {
-                            f.evidence
-                                .iter()
-                                .cloned()
-                                .map(|ev| {
+                    {move || {
+                        matches!(update.value().get(), Some(Ok(_)))
+                            .then(|| view! { <p class="form-ok finding-saved-banner" role="status">"Finding saved."</p> })
+                    }}
+                    <div class="detail-layout">
+                        <div class="detail-main">
+                            {role
+                                .can_contribute()
+                                .then(|| {
                                     view! {
-                                        <EvidenceBlock
-                                            evidence=ev
-                                            engagement=eid
-                                            removable=role.can_manage()
-                                            remove=remove_evidence
-                                        />
+                                        <Show when=move || editing.get()>
+                                            <section
+                                                id="edit-finding"
+                                                node_ref=edit_panel
+                                                class="section panel-static finding-edit"
+                                                aria-labelledby="edit-finding-h"
+                                            >
+                                                <h2 id="edit-finding-h">"Edit finding"</h2>
+                                                <ActionForm action=update>
+                                                    <input type="hidden" name="id" value=eid/>
+                                                    <input type="hidden" name="finding_id" value=finding_id/>
+                                                    <FindingFields
+                                                        checklist=Some(checklist_items.get_value())
+                                                        draft=Draft::from(editable.get_value())
+                                                    />
+                                                    {form_status(update.value(), None)}
+                                                    <div class="finding-form-actions">
+                                                        <button
+                                                            class="btn primary"
+                                                            type="submit"
+                                                            disabled=move || update.pending().get()
+                                                            aria-busy=move || update.pending().get().to_string()
+                                                        >
+                                                            {move || if update.pending().get() { "Saving…" } else { "Save finding" }}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="btn"
+                                                            on:click=move |_| {
+                                                                editing.set(false);
+                                                                focus_id("edit-finding-toggle");
+                                                            }
+                                                        >
+                                                            "Cancel"
+                                                        </button>
+                                                    </div>
+                                                </ActionForm>
+                                            </section>
+                                        </Show>
                                     }
-                                })
-                                .collect_view()
-                                .into_any()
-                        }}
-                    </section>
-                    {role
-                        .can_contribute()
-                        .then(|| view! { <AddEvidence engagement=eid owner=EvidenceOwner::Finding(finding_id) action=add_text/> })}
-                    {role
-                        .can_manage()
-                        .then(|| {
-                            view! {
-                                <section class="section danger-zone" aria-labelledby="danger-h">
-                                    <h2 id="danger-h">"Delete finding"</h2>
-                                    <p class="muted">"Removes the finding and all of its evidence, including uploaded files."</p>
-                                    <ConfirmDelete label="Delete finding">
-                                        <ActionForm action=remove>
-                                            <input type="hidden" name="id" value=eid/>
-                                            <input type="hidden" name="finding_id" value=finding_id/>
-                                            {form_status(remove.value(), None)}
-                                            <button class="btn danger" type="submit">
-                                                "Delete permanently"
-                                            </button>
-                                        </ActionForm>
-                                    </ConfirmDelete>
-                                </section>
-                            }
-                        })}
+                                })}
+                            <section class="section finding-section" aria-labelledby="desc-h">
+                                <h2 id="desc-h">"Description"</h2>
+                                {if f.description.trim().is_empty() {
+                                    view! { <p class="muted">"No description yet."</p> }.into_any()
+                                } else {
+                                    view! { <div class="description">{f.description.clone()}</div> }.into_any()
+                                }}
+                            </section>
+                            <WriteUp heading="Impact" id="impact-h" text=f.impact.clone() editable=role.can_contribute()/>
+                            <WriteUp
+                                heading="Remediation"
+                                id="remediation-h"
+                                text=f.remediation.clone()
+                                editable=role.can_contribute()
+                            />
+                            <References refs=f.refs.clone()/>
+                            <section class="section finding-evidence" aria-labelledby="evidence-h">
+                                <div class="finding-evidence-head">
+                                    <h2 id="evidence-h">
+                                        "Evidence" <span class="finding-evidence-count num">{evidence_count}</span>
+                                    </h2>
+                                </div>
+                                {form_status(remove_evidence.value(), None)}
+                                {if f.evidence.is_empty() {
+                                    view! {
+                                        <p class="muted">
+                                            {if role.can_contribute() {
+                                                "No evidence attached. Add an HTTP request and response, tool output or a screenshot."
+                                            } else {
+                                                "No evidence attached."
+                                            }}
+                                        </p>
+                                    }
+                                        .into_any()
+                                } else {
+                                    view! {
+                                        <div class="evidence-list">
+                                            {f
+                                                .evidence
+                                                .iter()
+                                                .cloned()
+                                                .map(|ev| {
+                                                    view! {
+                                                        <EvidenceBlock
+                                                            evidence=ev
+                                                            engagement=eid
+                                                            removable=role.can_manage()
+                                                            remove=remove_evidence
+                                                        />
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </div>
+                                    }
+                                        .into_any()
+                                }}
+                            </section>
+                            {role
+                                .can_contribute()
+                                .then(|| {
+                                    let first = f.evidence.is_empty();
+                                    view! {
+                                        <Show
+                                            when=move || first || adding.get()
+                                            fallback=move || {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn add-evidence-toggle"
+                                                        node_ref=add_toggle
+                                                        on:click=move |_| {
+                                                            focus_add.set(Some(true));
+                                                            adding.set(true);
+                                                        }
+                                                    >
+                                                        "Add evidence"
+                                                    </button>
+                                                }
+                                            }
+                                        >
+                                            <div node_ref=add_panel>
+                                                <AddEvidence engagement=eid owner=EvidenceOwner::Finding(finding_id) action=add_text/>
+                                            </div>
+                                            {(!first)
+                                                .then(|| {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="btn small add-evidence-toggle"
+                                                            on:click=move |_| {
+                                                                focus_add.set(Some(false));
+                                                                adding.set(false);
+                                                            }
+                                                        >
+                                                            "Close"
+                                                        </button>
+                                                    }
+                                                })}
+                                        </Show>
+                                    }
+                                })}
+                        </div>
+                        <aside class="detail-aside" aria-label="Finding details">
+                            <dl class="meta-list">
+                                <div>
+                                    <dt>"Severity"</dt>
+                                    <dd>
+                                        <SeverityTag severity=f.severity/>
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Risk score"</dt>
+                                    <dd>
+                                        {match crate::cvss::parse(&f.cvss_vector) {
+                                            Ok(c) if !f.cvss_vector.trim().is_empty() => view! {
+                                                <div class="finding-score-row">
+                                                    <span class="mono num finding-cvss">{format!("{:.1}", c.score)}</span>
+                                                    <span class="chip neutral">{c.kind.label()}</span>
+                                                </div>
+                                                <span class="mono muted cvss-vector">{f.cvss_vector.clone()}</span>
+                                            }
+                                                .into_any(),
+                                            _ => view! { <span class="muted">"Not scored"</span> }.into_any(),
+                                        }}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Checklist"</dt>
+                                    <dd>{checklist}</dd>
+                                </div>
+                                <div>
+                                    <dt>"Evidence"</dt>
+                                    <dd>
+                                        {if evidence_count == 0 {
+                                            view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                        } else {
+                                            view! {
+                                                <span class="num">{evidence_count}</span>
+                                                {if evidence_count == 1 { " item" } else { " items" }}
+                                            }
+                                                .into_any()
+                                        }}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Reported by"</dt>
+                                    <dd>{f.created_by.clone()}</dd>
+                                </div>
+                                <div>
+                                    <dt>"Updated"</dt>
+                                    <dd class="mono">{f.updated_at.clone()}</dd>
+                                </div>
+                            </dl>
+                            {role
+                                .can_manage()
+                                .then(|| {
+                                    view! {
+                                        <section class="danger-zone finding-delete" aria-labelledby="danger-h">
+                                            <h2 id="danger-h">"Delete finding"</h2>
+                                            <p class="muted">"Removes the finding and all of its evidence, including uploaded files."</p>
+                                            <ConfirmDelete label="Delete finding" aria_label=delete_label.clone()>
+                                                <ActionForm action=remove>
+                                                    <input type="hidden" name="id" value=eid/>
+                                                    <input type="hidden" name="finding_id" value=finding_id/>
+                                                    {form_status(remove.value(), None)}
+                                                    <button class="btn danger" type="submit">
+                                                        "Delete permanently"
+                                                    </button>
+                                                </ActionForm>
+                                            </ConfirmDelete>
+                                        </section>
+                                    }
+                                })}
+                        </aside>
+                    </div>
                 }
                     .into_any()
             })}
@@ -376,6 +1666,9 @@ pub fn FindingPage() -> impl IntoView {
     }
 }
 
+/// One evidence item as a `.viewer`. Captured content is only ever rendered
+/// as text nodes inside `<pre>`, so HTML in a request, response or tool output
+/// stays inert.
 #[component]
 pub(super) fn EvidenceBlock(
     evidence: Evidence,
@@ -385,14 +1678,23 @@ pub(super) fn EvidenceBlock(
     remove: ServerAction<DeleteEvidence>,
 ) -> impl IntoView {
     let ev = evidence;
-    // Captured content is only ever rendered as text nodes, so HTML in a
-    // response or tool output stays inert.
+    let heading_id = format!("evidence-{}-h", ev.id);
+    let labelled_by = heading_id.clone();
+    let delete_label = format!("Delete evidence {}", ev.title);
     let body = match ev.kind {
         EvidenceKind::Http => view! {
-            <h4>"Request"</h4>
-            <pre class="code">{ev.body.clone()}</pre>
-            <h4>"Response"</h4>
-            <pre class="code">{ev.body2.clone()}</pre>
+            <div class="evidence-part">
+                <h4 class="evidence-part-label">"Request"</h4>
+                <pre class="code">{ev.body.clone()}</pre>
+            </div>
+            <div class="evidence-part">
+                <h4 class="evidence-part-label">"Response"</h4>
+                {if ev.body2.is_empty() {
+                    view! { <p class="muted evidence-part-empty">"No response captured."</p> }.into_any()
+                } else {
+                    view! { <pre class="code">{ev.body2.clone()}</pre> }.into_any()
+                }}
+            </div>
         }
         .into_any(),
         EvidenceKind::Output => view! { <pre class="code">{ev.body.clone()}</pre> }.into_any(),
@@ -408,21 +1710,23 @@ pub(super) fn EvidenceBlock(
     };
 
     view! {
-        <article class="evidence-block">
-            <header class="evidence-head">
-                <div>
-                    <h3>{ev.title.clone()}</h3>
-                    <p class="muted evidence-meta">
-                        {ev.kind.label()} ", added by " {ev.created_by.clone()} " on "
-                        <span class="mono">{ev.created_at.clone()}</span>
-                    </p>
+        <section class="viewer evidence-viewer" data-kind=ev.kind.key() aria-labelledby=labelled_by>
+            // `evidence-head` stays for the checklist page, which hides the title in its rows.
+            <header class="viewer-head evidence-head">
+                <div class="viewer-title">
+                    <h3 id=heading_id>{ev.title.clone()}</h3>
+                    <span class="chip neutral">{ev.kind.label()}</span>
+                    <span class="evidence-meta muted">
+                        {ev.created_by.clone()} " · "
+                        <time class="mono" datetime=ev.created_at.clone()>{ev.created_at.clone()}</time>
+                    </span>
                 </div>
-                <div class="evidence-actions">
+                <div class="viewer-actions">
                     {(ev.kind == EvidenceKind::Screenshot)
                         .then(|| {
                             view! {
                                 <a
-                                    class="btn"
+                                    class="btn small"
                                     href=format!("/files/{}/download", ev.id)
                                     download=ev.original_name.clone().unwrap_or_default()
                                 >
@@ -433,7 +1737,7 @@ pub(super) fn EvidenceBlock(
                     {removable
                         .then(|| {
                             view! {
-                                <ConfirmDelete label="Delete">
+                                <ConfirmDelete label="Delete" aria_label=delete_label.clone()>
                                     <ActionForm action=remove>
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="evidence_id" value=ev.id/>
@@ -447,17 +1751,17 @@ pub(super) fn EvidenceBlock(
                 </div>
             </header>
             {body}
-            <p class="hash mono muted" title="SHA-256 recorded when the evidence was added">
+            <footer class="viewer-foot hash mono" title="SHA-256 recorded when the evidence was added">
                 "sha256 " {ev.sha256.clone()}
-            </p>
-        </article>
+            </footer>
+        </section>
     }
 }
 
 const UPLOAD_MESSAGES: &[(&str, &str)] = &[
     ("ok", "Screenshot uploaded."),
     ("type", "Only PNG, JPEG, GIF and WebP images are accepted."),
-    ("size", "File is larger than 10 MB."),
+    ("size", "File is larger than 10\u{a0}MB."),
     ("empty", "Choose a file to upload."),
     (
         "title",
@@ -475,6 +1779,10 @@ pub(super) fn AddEvidence(
     engagement: i64,
     owner: EvidenceOwner,
     action: ServerAction<AddTextEvidence>,
+    /// Inside a section that already has an h3 (the checklist page): the
+    /// heading becomes an h4 instead of an h2.
+    #[prop(optional)]
+    nested: bool,
 ) -> impl IntoView {
     let query = use_query_map();
     // Coming back from an upload: stay on the Screenshot tab.
@@ -497,6 +1805,8 @@ pub(super) fn AddEvidence(
                 view! { <p class=class role=role>{*msg}</p> }
             })
     };
+    // The upload is a full-page form post; lock the button once it is sent.
+    let uploading = RwSignal::new(false);
     // Reset the inputs after a successful save.
     let form = NodeRef::<leptos::html::Form>::new();
     Effect::new(move |_| {
@@ -506,8 +1816,12 @@ pub(super) fn AddEvidence(
     });
 
     view! {
-        <section class="section panel-static" aria-labelledby="add-h">
-            <h2 id="add-h">"Add evidence"</h2>
+        <section class="section panel-static evidence-add" aria-labelledby="add-h">
+            {if nested {
+                view! { <h4 id="add-h">"Add evidence"</h4> }.into_any()
+            } else {
+                view! { <h2 id="add-h">"Add evidence"</h2> }.into_any()
+            }}
             {upload}
             <fieldset class="segmented">
                 <legend class="visually-hidden">"Evidence type"</legend>
@@ -538,7 +1852,7 @@ pub(super) fn AddEvidence(
                     <div class="form-grid">
                         <div class="field wide">
                             <label for="ev-title">"Title"</label>
-                            <input id="ev-title" name="title" required maxlength="300"/>
+                            <input id="ev-title" name="title" required maxlength="300" autocomplete="off"/>
                         </div>
                         <div class="field wide">
                             <label for="ev-body">
@@ -552,8 +1866,13 @@ pub(super) fn AddEvidence(
                         </div>
                     </div>
                     {form_status(action.value(), Some("Evidence added."))}
-                    <button class="btn primary" type="submit" disabled=move || action.pending().get()>
-                        "Add evidence"
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || action.pending().get()
+                        aria-busy=move || action.pending().get().to_string()
+                    >
+                        {move || if action.pending().get() { "Adding…" } else { "Add evidence" }}
                     </button>
                 </ActionForm>
             </div>
@@ -564,13 +1883,14 @@ pub(super) fn AddEvidence(
                 method="post"
                 action="/upload"
                 enctype="multipart/form-data"
+                on:submit=move |_| uploading.set(true)
             >
                 <input type="hidden" name="id" value=engagement/>
                 <input type="hidden" name=owner.field() value=owner.id()/>
                 <div class="form-grid">
                     <div class="field wide">
                         <label for="up-title">"Title"</label>
-                        <input id="up-title" name="title" required maxlength="300"/>
+                        <input id="up-title" name="title" required maxlength="300" autocomplete="off"/>
                     </div>
                     <div class="field wide">
                         <label for="up-file">"Screenshot"</label>
@@ -582,11 +1902,16 @@ pub(super) fn AddEvidence(
                             required
                             aria-describedby="up-file-help"
                         />
-                        <p id="up-file-help" class="help">"PNG, JPEG, GIF or WebP, up to 10 MB."</p>
+                        <p id="up-file-help" class="help">"PNG, JPEG, GIF or WebP, up to 10\u{a0}MB."</p>
                     </div>
                 </div>
-                <button class="btn primary" type="submit">
-                    "Upload screenshot"
+                <button
+                    class="btn primary"
+                    type="submit"
+                    disabled=move || uploading.get()
+                    aria-busy=move || uploading.get().to_string()
+                >
+                    {move || if uploading.get() { "Uploading…" } else { "Upload screenshot" }}
                 </button>
             </form>
         </section>

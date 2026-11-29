@@ -1,8 +1,15 @@
 //! Server-only code: database, authentication, authorization and evidence files.
 
+pub mod activity;
 pub mod auth;
 pub mod checklists;
 pub mod files;
+pub mod mcp;
+pub mod oplog;
+pub mod report;
+pub mod rest_api;
+pub mod security;
+pub mod tokens;
 
 use std::{fmt, path::PathBuf, str::FromStr};
 

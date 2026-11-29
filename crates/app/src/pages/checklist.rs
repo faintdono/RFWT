@@ -1,12 +1,12 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use leptos_router::hooks::use_query_map;
+use leptos_router::hooks::{use_navigate, use_query_map};
 
 use super::{
-    Loading, SeverityTag, err_text, error_view,
+    ConfirmDelete, Loading, ProgressMeter, SeverityTag, err_text, error_view,
     findings::{AddEvidence, EvidenceBlock},
-    form_status, use_id, with_id,
+    form_status, use_engagement, use_id, with_id,
 };
 use crate::{
     api::*,
@@ -55,15 +55,49 @@ pub fn ChecklistPage() -> impl IntoView {
     let add_comment = ServerAction::<AddChecklistComment>::new();
     let delete_comment = ServerAction::<DeleteChecklistComment>::new();
     let add_checklist = ServerAction::<AddChecklistToEngagement>::new();
+    let remove_checklist = ServerAction::<RemoveChecklistFromEngagement>::new();
     let add_evidence = ServerAction::<AddTextEvidence>::new();
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
     // The expanded row survives refreshes after each save. `?item=` (set after
-    // a screenshot upload) reopens that row.
+    // a screenshot upload) reopens that row; `?list=` picks the tab.
     let query = use_query_map();
     let open =
         RwSignal::new(query.with_untracked(|q| q.get("item").and_then(|v| v.parse::<i64>().ok())));
+    let chosen = RwSignal::new(query.with_untracked(|q| q.get("list")));
+    let adding = RwSignal::new(false);
+    // A successful add opens the new tab, so the add panel closes.
+    Effect::new(move |prev: Option<usize>| {
+        let v = add_checklist.version().get();
+        if prev.is_some_and(|p| p != v)
+            && matches!(add_checklist.value().get_untracked(), Some(Ok(_)))
+        {
+            adding.set(false);
+            // The panel held the focused button; hand focus back to its toggle.
+            focus_id("add-checklist-toggle");
+        }
+        v
+    });
+    // Keep the open tab in the URL (click, keyboard or a newly added checklist),
+    // so links and reloads land on the same tab.
+    let navigate = use_navigate();
+    Effect::new(move |prev: Option<Option<String>>| {
+        let now = chosen.get();
+        if prev.is_some_and(|p| p != now)
+            && let Some(name) = &now
+        {
+            navigate(
+                &format!("?list={}", encode_query(name)),
+                leptos_router::NavigateOptions {
+                    replace: true,
+                    scroll: false,
+                    ..Default::default()
+                },
+            );
+        }
+        now
+    });
 
-    let engagement = Resource::new(move || id.get(), |id| with_id(id, get_engagement));
+    let engagement = use_engagement();
     let items = Resource::new(
         move || {
             (
@@ -73,13 +107,18 @@ pub fn ChecklistPage() -> impl IntoView {
                 add_comment.version().get(),
                 delete_comment.version().get(),
                 add_checklist.version().get(),
+                remove_checklist.version().get(),
                 add_evidence.version().get(),
                 remove_evidence.version().get(),
             )
         },
         |(id, ..)| with_id(id, get_checklist),
     );
-    let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
+    // Removing a checklist unlinks findings, so they refresh too.
+    let findings = Resource::new(
+        move || (id.get(), remove_checklist.version().get()),
+        |(id, _)| with_id(id, list_findings),
+    );
 
     view! {
         // Transition, not Suspense: keep the page on screen while it refreshes.
@@ -91,101 +130,383 @@ pub fn ChecklistPage() -> impl IntoView {
                 };
                 let eid = e.id;
                 let role = e.role;
-                let tested = items.iter().filter(|i| i.status != ItemStatus::NotStarted).count();
-                let with_findings = items.iter().filter(|i| i.status == ItemStatus::Finding).count();
-                let total = items.len();
+                let lists = grouped(&items);
+                let names: Vec<String> = lists.iter().map(|(s, _)| s.clone()).collect();
+                // The tab to show: the chosen one if it still exists, else the
+                // one holding the reopened item, else the first.
+                let fallback = open
+                    .get_untracked()
+                    .and_then(|o| items.iter().find(|i| i.id == o))
+                    .map(|i| i.source.clone())
+                    .or_else(|| names.first().cloned());
+                let current = {
+                    let names = names.clone();
+                    let fallback = fallback.clone();
+                    move || chosen.get().filter(|c| names.contains(c)).or_else(|| fallback.clone())
+                };
+                let list_total = lists.len();
+                let item_total_all = items.len();
+                let tested_all = items
+                    .iter()
+                    .filter(|i| i.status != ItemStatus::NotStarted)
+                    .count();
+                let findings = StoredValue::new(findings);
+                let lists = StoredValue::new(lists);
 
                 view! {
                     <Title text=format!("Checklist | {} | RFWT", e.name)/>
-                    <header class="page-header page-header-actions">
-                        <div>
+                    <header class="page-header">
+                        <div class="page-title">
                             <h1>"Checklist"</h1>
-                            <p class="muted">{e.name.clone()}</p>
+                            {(!items.is_empty())
+                                .then(|| {
+                                    view! {
+                                        <p class="page-meta">
+                                            {(list_total > 1)
+                                                .then(|| {
+                                                    view! {
+                                                        <span class="num">{list_total}</span>
+                                                        " checklists · "
+                                                    }
+                                                })}
+                                            <span class="num">{item_total_all}</span>
+                                            {if item_total_all == 1 { " item · " } else { " items · " }}
+                                            <span class="num">{tested_all}</span>
+                                            " tested"
+                                        </p>
+                                    }
+                                })}
                         </div>
-                        {(total > 0)
+                        {(!items.is_empty())
                             .then(|| {
                                 view! {
-                                    <a class="btn" href=format!("/engagements/{eid}/checklist/csv") download="">
-                                        "Export CSV"
-                                    </a>
+                                    <div class="page-actions">
+                                        <a class="btn" href=format!("/engagements/{eid}/checklist/csv") download="">
+                                            "Export CSV"
+                                        </a>
+                                        {role
+                                            .can_manage()
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn"
+                                                        id="add-checklist-toggle"
+                                                        aria-expanded=move || adding.get().to_string()
+                                                        aria-controls=move || adding.get().then_some("add-checklist-panel")
+                                                        on:click=move |_| adding.update(|a| *a = !*a)
+                                                    >
+                                                        {move || if adding.get() { "Cancel" } else { "Add checklist" }}
+                                                    </button>
+                                                }
+                                            })}
+                                    </div>
                                 }
                             })}
                     </header>
-                    {if total == 0 {
+                    {form_status(set_status.value(), None)}
+                    {form_status(remove_checklist.value(), Some("Checklist removed."))}
+                    {if items.is_empty() {
                         view! {
                             <div class="empty">
                                 <h2>"No checklist on this engagement"</h2>
                                 <p class="muted">
                                     {if role.can_manage() {
-                                        "Add a checklist below to start tracking what has been tested."
+                                        "Add a checklist to start tracking what has been tested."
                                     } else {
                                         "A PM on this engagement can add one."
                                     }}
                                 </p>
                             </div>
+                            {role.can_manage().then(|| view! { <AddChecklist engagement=eid action=add_checklist chosen=chosen/> })}
                         }
                             .into_any()
                     } else {
                         view! {
-                            <p class="summary mono">
-                                {format!("{tested} of {total} tested, {with_findings} with findings")}
-                            </p>
-                            {form_status(set_status.value(), None)}
-                            {grouped(&items)
-                                .into_iter()
-                                .map(|(source, categories)| {
-                                    view! {
-                                        <section class="check-source">
-                                            <h2>{source}</h2>
-                                            {categories
-                                                .into_iter()
-                                                .map(|(category, rows)| {
-                                                    view! {
-                                                        <div class="check-group">
-                                                            <h3>{category}</h3>
-                                                            <ul class="plain">
-                                                                {rows
-                                                                    .into_iter()
-                                                                    .map(|item| {
-                                                                        let linked: Vec<FindingSummary> = findings
-                                                                            .iter()
+                            <ChecklistTabs lists=lists current=current.clone() chosen=chosen/>
+                            <Show when=move || adding.get() && role.can_manage()>
+                                <FocusFirst>
+                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen/>
+                                </FocusFirst>
+                            </Show>
+                            {move || {
+                                let name = current()?;
+                                let (source, categories) = lists
+                                    .with_value(|l| l.iter().find(|(s, _)| *s == name).cloned())?;
+                                let index = lists.with_value(|l| l.iter().position(|(s, _)| *s == source))?;
+                                let statuses: Vec<ItemStatus> = categories
+                                    .iter()
+                                    .flat_map(|(_, rows)| rows.iter().map(|i| i.status))
+                                    .collect();
+                                let item_total = statuses.len();
+                                Some(view! {
+                                    <section
+                                        class="tab-panel"
+                                        role="tabpanel"
+                                        id="checklist-panel"
+                                        aria-labelledby=format!("checklist-tab-{index}")
+                                    >
+                                        <ProgressMeter statuses=statuses/>
+                                        {categories
+                                            .into_iter()
+                                            .map(|(category, rows)| {
+                                                let group_total = rows.len();
+                                                let group_tested = rows
+                                                    .iter()
+                                                    .filter(|i| i.status != ItemStatus::NotStarted)
+                                                    .count();
+                                                view! {
+                                                    <div class="check-group">
+                                                        <h2 class="check-group-head">
+                                                            <span class="check-group-name">{category}</span>
+                                                            <span class="check-group-count num">
+                                                                {format!("{group_tested}/{group_total}")}
+                                                                <span class="visually-hidden">" tested"</span>
+                                                            </span>
+                                                        </h2>
+                                                        <ul class="plain check-list">
+                                                            {rows
+                                                                .into_iter()
+                                                                .map(|item| {
+                                                                    let linked: Vec<FindingSummary> = findings.with_value(|f| {
+                                                                        f.iter()
                                                                             .filter(|f| f.checklist_ref.as_deref() == Some(item.item_ref.as_str()))
                                                                             .cloned()
-                                                                            .collect();
-                                                                        view! {
-                                                                            <CheckRow
-                                                                                engagement=eid
-                                                                                role=role
-                                                                                item=item
-                                                                                linked=linked
-                                                                                open=open
-                                                                                set_status=set_status
-                                                                                set_note=set_note
-                                                                                add_comment=add_comment
-                                                                                delete_comment=delete_comment
-                                                                                add_evidence=add_evidence
-                                                                                remove_evidence=remove_evidence
-                                                                            />
-                                                                        }
-                                                                    })
-                                                                    .collect_view()}
-                                                            </ul>
-                                                        </div>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </section>
-                                    }
+                                                                            .collect()
+                                                                    });
+                                                                    view! {
+                                                                        <CheckRow
+                                                                            engagement=eid
+                                                                            role=role
+                                                                            item=item
+                                                                            linked=linked
+                                                                            open=open
+                                                                            set_status=set_status
+                                                                            set_note=set_note
+                                                                            add_comment=add_comment
+                                                                            delete_comment=delete_comment
+                                                                            add_evidence=add_evidence
+                                                                            remove_evidence=remove_evidence
+                                                                        />
+                                                                    }
+                                                                })
+                                                                .collect_view()}
+                                                        </ul>
+                                                    </div>
+                                                }
+                                            })
+                                            .collect_view()}
+                                        {role
+                                            .can_manage()
+                                            .then(|| {
+                                                view! {
+                                                    <RemoveChecklist
+                                                        engagement=eid
+                                                        source=source.clone()
+                                                        item_total=item_total
+                                                        action=remove_checklist
+                                                    />
+                                                }
+                                            })}
+                                    </section>
                                 })
-                                .collect_view()}
+                            }}
                         }
                             .into_any()
                     }}
-                    {role.can_manage().then(|| view! { <AddChecklist engagement=eid action=add_checklist/> })}
                 }
                     .into_any()
             })}
         </Transition>
+    }
+}
+
+/// Moves keyboard focus to the element with `id`, if it is on the page.
+/// Only called from event handlers and effects, so only in the browser.
+fn focus_id(id: &str) {
+    if let Some(el) = document().get_element_by_id(id) {
+        use leptos::wasm_bindgen::JsCast;
+        if let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>() {
+            let _ = el.focus();
+        }
+    }
+}
+
+/// Wraps a form that opens on request and moves focus to its first field
+/// once it is on the page (effects run in the browser only).
+#[component]
+fn FocusFirst(children: Children) -> impl IntoView {
+    let wrap = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        if let Some(el) = wrap.get()
+            && let Ok(Some(field)) = el.query_selector(
+                "input:not([type=hidden]), select, textarea",
+            )
+        {
+            use leptos::wasm_bindgen::JsCast;
+            if let Ok(field) = field.dyn_into::<leptos::web_sys::HtmlElement>() {
+                let _ = field.focus();
+            }
+        }
+    });
+    view! { <div class="focus-first" node_ref=wrap>{children()}</div> }
+}
+
+/// Percent-encodes a checklist name for the `?list=` query.
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// One tab per checklist on the engagement (WAI-ARIA tabs: arrow keys, Home
+/// and End move between tabs). The open tab is kept in the URL.
+#[component]
+fn ChecklistTabs(
+    lists: StoredValue<Vec<Source>>,
+    current: impl Fn() -> Option<String> + Clone + Send + Sync + 'static,
+    chosen: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let tabs: Vec<(String, usize, usize)> = lists.with_value(|l| {
+        l.iter()
+            .map(|(name, cats)| {
+                let all: Vec<&ChecklistEntry> = cats.iter().flat_map(|(_, r)| r.iter()).collect();
+                let tested = all
+                    .iter()
+                    .filter(|i| i.status != ItemStatus::NotStarted)
+                    .count();
+                (name.clone(), tested, all.len())
+            })
+            .collect()
+    });
+    let names: Vec<String> = tabs.iter().map(|(n, ..)| n.clone()).collect();
+    let select = move |name: String| chosen.set(Some(name));
+    let on_keydown = {
+        let names = names.clone();
+        let current = current.clone();
+
+        move |ev: leptos::ev::KeyboardEvent| {
+            let Some(at) = current().and_then(|c| names.iter().position(|n| *n == c)) else {
+                return;
+            };
+            let last = names.len() - 1;
+            let next = match ev.key().as_str() {
+                "ArrowRight" => {
+                    if at == last {
+                        0
+                    } else {
+                        at + 1
+                    }
+                }
+                "ArrowLeft" => {
+                    if at == 0 {
+                        last
+                    } else {
+                        at - 1
+                    }
+                }
+                "Home" => 0,
+                "End" => last,
+                _ => return,
+            };
+            ev.prevent_default();
+            select(names[next].clone());
+            if let Some(el) = document().get_element_by_id(&format!("checklist-tab-{next}")) {
+                use leptos::wasm_bindgen::JsCast;
+                if let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>() {
+                    let _ = el.focus();
+                }
+            }
+        }
+    };
+
+    view! {
+        <div class="tabbar">
+            <div class="tabs" role="tablist" aria-label="Checklists" on:keydown=on_keydown>
+                {tabs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, tested, total))| {
+                        let is_current = {
+                            let current = current.clone();
+                            let name = name.clone();
+                            move || current().as_deref() == Some(name.as_str())
+                        };
+
+                        let pick = name.clone();
+                        view! {
+                            <button
+                                type="button"
+                                role="tab"
+                                class="tab"
+                                id=format!("checklist-tab-{i}")
+                                aria-controls="checklist-panel"
+                                aria-selected={
+                                    let is_current = is_current.clone();
+                                    move || is_current().to_string()
+                                }
+                                tabindex=move || if is_current() { "0" } else { "-1" }
+                                on:click=move |_| select(pick.clone())
+                            >
+                                <span class="tab-name">{name}</span>
+                                <span class="tab-count mono">
+                                    {format!("{tested}/{total}")}
+                                    <span class="visually-hidden">" tested"</span>
+                                </span>
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        </div>
+    }
+}
+
+/// PM-only, at the bottom of a checklist's tab.
+#[component]
+fn RemoveChecklist(
+    engagement: i64,
+    source: String,
+    item_total: usize,
+    action: ServerAction<RemoveChecklistFromEngagement>,
+) -> impl IntoView {
+    view! {
+        <section class="section danger-zone" aria-labelledby="remove-checklist-h">
+            <h2 id="remove-checklist-h">"Remove this checklist"</h2>
+            <p class="muted">
+                {format!(
+                    "Deletes its {} from this engagement, with their notes, comments and evidence. Findings linked to them stay but are unlinked. The checklist template is not affected.",
+                    item_count(item_total as i64),
+                )}
+            </p>
+            <ConfirmDelete label="Remove checklist">
+                <ActionForm action=action>
+                    <input type="hidden" name="id" value=engagement/>
+                    <input type="hidden" name="source" value=source.clone()/>
+                    <button
+                        class="btn danger"
+                        type="submit"
+                        disabled=move || action.pending().get()
+                        aria-busy=move || action.pending().get().to_string()
+                    >
+                        {move || {
+                            if action.pending().get() {
+                                "Removing…".to_owned()
+                            } else {
+                                format!("Remove {source}")
+                            }
+                        }}
+                    </button>
+                </ActionForm>
+            </ConfirmDelete>
+        </section>
     }
 }
 
@@ -219,21 +540,34 @@ fn CheckRow(
         })
     };
 
-    let markers = {
+    // Counts as chips. A tested item with no proof gets the same warning chip
+    // as a finding without evidence.
+    let markers: Vec<(&'static str, String)> = {
         let mut m = Vec::new();
         if item.finding_count > 0 {
-            m.push(plural(item.finding_count, "finding", "findings"));
+            m.push((
+                "chip danger",
+                plural(item.finding_count, "finding", "findings"),
+            ));
         }
         if item.evidence_count > 0 {
-            m.push(plural(item.evidence_count, "evidence", "evidence"));
+            m.push((
+                "chip neutral",
+                plural(item.evidence_count, "evidence", "evidence"),
+            ));
+        } else if matches!(status, ItemStatus::NoIssue | ItemStatus::Finding) {
+            m.push(("chip warn", "No evidence yet".to_owned()));
         }
         if !item.note.is_empty() {
-            m.push("note".to_owned());
+            m.push(("chip neutral", "Note".to_owned()));
         }
         if item.comment_count > 0 {
-            m.push(plural(item.comment_count, "comment", "comments"));
+            m.push((
+                "chip neutral",
+                plural(item.comment_count, "comment", "comments"),
+            ));
         }
-        m.join(", ")
+        m
     };
 
     view! {
@@ -244,13 +578,21 @@ fn CheckRow(
                     type="button"
                     class="check-title"
                     aria-expanded=move || is_open().to_string()
-                    aria-controls=detail_id.clone()
+                    aria-controls={
+                        let detail_id = detail_id.clone();
+                        move || is_open().then(|| detail_id.clone())
+                    }
                     on:click=toggle
                 >
                     <span class="check-caret" aria-hidden="true"></span>
                     {item.title.clone()}
                 </button>
-                <span class="muted check-evidence">{markers}</span>
+                <span class="check-markers">
+                    {markers
+                        .into_iter()
+                        .map(|(class, text)| view! { <span class=class>{text}</span> })
+                        .collect_view()}
+                </span>
                 {if role.can_contribute() {
                     view! {
                         <label class="visually-hidden" for=select_id.clone()>
@@ -331,6 +673,9 @@ fn CheckDetail(
         move |_| list_checklist_comments(eid, item_id),
     );
     let note_id = format!("note-{item_id}");
+    let note_help = format!("note-{item_id}-help");
+    // Set when the add form closes, so the reappearing toggle takes focus.
+    let refocus_add = RwSignal::new(false);
     let note_heading = format!("note-{item_id}-h");
     let comment_id = format!("comment-{item_id}");
     let comment_heading = format!("comment-{item_id}-h");
@@ -338,8 +683,8 @@ fn CheckDetail(
     view! {
         <div class="check-detail" id=id>
             <div class="check-detail-main">
-                <section aria-labelledby=note_heading.clone()>
-                    <h4 id=note_heading.clone()>"Testing note"</h4>
+                <section class="check-section" aria-labelledby=note_heading.clone()>
+                    <h3 id=note_heading.clone()>"Testing note"</h3>
                     {if role.can_contribute() {
                         view! {
                             <ActionForm action=set_note attr:class="note-form">
@@ -350,13 +695,22 @@ fn CheckDetail(
                                     id=note_id.clone()
                                     name="note"
                                     rows="4"
-                                    placeholder="What you tested and how, for example: tried 40 invoice IDs across two accounts, all returned 403"
+                                    aria-describedby=note_help.clone()
+                                    placeholder="Tried 40 invoice IDs across two accounts, all returned 403…"
                                 >
                                     {item.note.clone()}
                                 </textarea>
+                                <p id=note_help.clone() class="help">
+                                    "What you tested and how: inputs, accounts and what came back."
+                                </p>
                                 <div class="form-actions">
-                                    <button class="btn" type="submit" disabled=move || set_note.pending().get()>
-                                        "Save note"
+                                    <button
+                                        class="btn"
+                                        type="submit"
+                                        disabled=move || set_note.pending().get()
+                                        aria-busy=move || set_note.pending().get().to_string()
+                                    >
+                                        {move || if set_note.pending().get() { "Saving…" } else { "Save note" }}
                                     </button>
                                     {form_status(set_note.value(), Some("Note saved."))}
                                 </div>
@@ -381,8 +735,8 @@ fn CheckDetail(
                         })}
                 </section>
 
-                <section aria-labelledby=evidence_heading.clone()>
-                    <h4 id=evidence_heading.clone()>"Evidence"</h4>
+                <section class="check-section" aria-labelledby=evidence_heading.clone()>
+                    <h3 id=evidence_heading.clone()>"Evidence"</h3>
                     <Suspense fallback=Loading>
                         {move || Suspend::new(async move {
                             match evidence.await {
@@ -390,7 +744,11 @@ fn CheckDetail(
                                 Ok(list) if list.is_empty() => {
                                     view! {
                                         <p class="muted">
-                                            "No evidence yet. Add a request and response, tool output or a screenshot that shows how this was tested."
+                                            {if role.can_contribute() {
+                                                "No evidence yet. Add a request and response, tool output or a screenshot that shows how this was tested."
+                                            } else {
+                                                "No evidence yet."
+                                            }}
                                         </p>
                                     }
                                         .into_any()
@@ -408,7 +766,7 @@ fn CheckDetail(
                                                         <li>
                                                             <details class="evidence-row">
                                                                 <summary>
-                                                                    <span class="tag">{e.evidence.kind.label()}</span>
+                                                                    <span class="chip neutral">{e.evidence.kind.label()}</span>
                                                                     <span class="evidence-row-title">{e.evidence.title.clone()}</span>
                                                                     <span class="muted evidence-row-origin">
                                                                         {match &from {
@@ -451,19 +809,44 @@ fn CheckDetail(
                                 <Show
                                     when=move || adding.get()
                                     fallback=move || {
+                                        let toggle = NodeRef::<leptos::html::Button>::new();
+                                        // Back from Close: focus returns to this toggle.
+                                        Effect::new(move |_| {
+                                            if let Some(button) = toggle.get()
+                                                && refocus_add.get_untracked()
+                                            {
+                                                refocus_add.set(false);
+                                                let _ = button.focus();
+                                            }
+                                        });
                                         view! {
-                                            <button type="button" class="btn add-evidence-toggle" on:click=move |_| adding.set(true)>
+                                            <button
+                                                type="button"
+                                                class="btn add-evidence-toggle"
+                                                node_ref=toggle
+                                                on:click=move |_| adding.set(true)
+                                            >
                                                 "Add evidence"
                                             </button>
                                         }
                                     }
                                 >
-                                    <AddEvidence
-                                        engagement=eid
-                                        owner=EvidenceOwner::ChecklistItem(item_id)
-                                        action=add_evidence
-                                    />
-                                    <button type="button" class="btn small add-evidence-toggle" on:click=move |_| adding.set(false)>
+                                    <FocusFirst>
+                                        <AddEvidence
+                                            engagement=eid
+                                            owner=EvidenceOwner::ChecklistItem(item_id)
+                                            action=add_evidence
+                                            nested=true
+                                        />
+                                    </FocusFirst>
+                                    <button
+                                        type="button"
+                                        class="btn small add-evidence-toggle"
+                                        on:click=move |_| {
+                                            refocus_add.set(true);
+                                            adding.set(false);
+                                        }
+                                    >
                                         "Close"
                                     </button>
                                 </Show>
@@ -471,8 +854,8 @@ fn CheckDetail(
                         })}
                 </section>
 
-                <section aria-labelledby=comment_heading.clone()>
-                    <h4 id=comment_heading.clone()>"Comments"</h4>
+                <section class="check-section" aria-labelledby=comment_heading.clone()>
+                    <h3 id=comment_heading.clone()>"Comments"</h3>
                     <Suspense fallback=Loading>
                         {move || {
                             let me = me.clone();
@@ -486,6 +869,7 @@ fn CheckDetail(
                                                 .into_iter()
                                                 .map(|c| {
                                                     let removable = role.can_manage() || (role.can_contribute() && c.author_id == me.id);
+                                                    let delete_label = format!("Delete comment by {}", c.author);
                                                     view! {
                                                         <li class="comment">
                                                             <div class="comment-head">
@@ -494,11 +878,17 @@ fn CheckDetail(
                                                                 {removable
                                                                     .then(|| {
                                                                         view! {
-                                                                            <ActionForm action=delete_comment attr:class="comment-delete">
-                                                                                <input type="hidden" name="id" value=eid/>
-                                                                                <input type="hidden" name="comment_id" value=c.id/>
-                                                                                <button class="btn small" type="submit">"Delete"</button>
-                                                                            </ActionForm>
+                                                                            <div class="comment-delete">
+                                                                                <ConfirmDelete label="Delete" aria_label=delete_label>
+                                                                                    <ActionForm action=delete_comment>
+                                                                                        <input type="hidden" name="id" value=eid/>
+                                                                                        <input type="hidden" name="comment_id" value=c.id/>
+                                                                                        <button class="btn danger small" type="submit">
+                                                                                            "Delete comment"
+                                                                                        </button>
+                                                                                    </ActionForm>
+                                                                                </ConfirmDelete>
+                                                                            </div>
                                                                         }
                                                                     })}
                                                             </div>
@@ -523,10 +913,21 @@ fn CheckDetail(
                                     <input type="hidden" name="id" value=eid/>
                                     <input type="hidden" name="item_id" value=item_id/>
                                     <label class="visually-hidden" for=comment_id.clone()>"New comment"</label>
-                                    <textarea id=comment_id.clone() name="body" rows="2" required placeholder="Add a comment"></textarea>
+                                    <textarea
+                                        id=comment_id.clone()
+                                        name="body"
+                                        rows="2"
+                                        required
+                                        placeholder="Retested after the patch, still reproduces…"
+                                    ></textarea>
                                     <div class="form-actions">
-                                        <button class="btn" type="submit" disabled=move || add_comment.pending().get()>
-                                            "Comment"
+                                        <button
+                                            class="btn"
+                                            type="submit"
+                                            disabled=move || add_comment.pending().get()
+                                            aria-busy=move || add_comment.pending().get().to_string()
+                                        >
+                                            {move || if add_comment.pending().get() { "Posting…" } else { "Comment" }}
                                         </button>
                                         {form_status(add_comment.value(), None)}
                                     </div>
@@ -537,10 +938,16 @@ fn CheckDetail(
             </div>
 
             <aside class="check-detail-side" aria-label="Linked findings">
-                <h4>"Linked findings"</h4>
+                <h3>"Linked findings"</h3>
                 {if linked.is_empty() {
                     view! {
-                        <p class="muted">"None. Link a finding to this item from the finding's checklist field."</p>
+                        <p class="muted">
+                            {if role.can_contribute() {
+                                "None. Link a finding to this item from the finding's checklist field."
+                            } else {
+                                "None."
+                            }}
+                        </p>
                     }
                         .into_any()
                 } else {
@@ -549,10 +956,19 @@ fn CheckDetail(
                             {linked
                                 .into_iter()
                                 .map(|f| {
+                                    let evidence = f.evidence_count;
                                     view! {
                                         <li>
                                             <SeverityTag severity=f.severity/>
                                             <a href=format!("/engagements/{eid}/findings/{}", f.id)>{f.title}</a>
+                                            {if evidence > 0 {
+                                                view! {
+                                                    <span class="chip neutral">{plural(evidence, "evidence", "evidence")}</span>
+                                                }
+                                                    .into_any()
+                                            } else {
+                                                view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                            }}
                                         </li>
                                     }
                                 })
@@ -566,10 +982,37 @@ fn CheckDetail(
     }
 }
 
-/// PM-only: copy another checklist template onto this engagement.
+/// PM-only: copy another checklist template onto this engagement, then show
+/// its tab.
 #[component]
-fn AddChecklist(engagement: i64, action: ServerAction<AddChecklistToEngagement>) -> impl IntoView {
+fn AddChecklist(
+    engagement: i64,
+    action: ServerAction<AddChecklistToEngagement>,
+    chosen: RwSignal<Option<String>>,
+) -> impl IntoView {
     let templates = Resource::new(|| (), |_| list_checklist_templates());
+    let picker = NodeRef::<leptos::html::Select>::new();
+    // Once an add succeeds, open the tab of the template that was picked.
+    Effect::new(move |prev: Option<usize>| {
+        let v = action.version().get();
+        if prev.is_some_and(|p| p != v)
+            && matches!(action.value().get_untracked(), Some(Ok(n)) if n > 0)
+        {
+            let picked = picker.get_untracked().map(|s| s.value());
+            let name = templates
+                .get_untracked()
+                .and_then(Result::ok)
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|t| Some(t.id.to_string()) == picked)
+                        .map(|t| t.name)
+                });
+            if name.is_some() {
+                chosen.set(name);
+            }
+        }
+        v
+    });
     let result = move || {
         match action.value().get()? {
         Ok(0) => Some(view! { <p class="form-ok" role="status">"Every item in that checklist is already here."</p> }.into_any()),
@@ -579,13 +1022,13 @@ fn AddChecklist(engagement: i64, action: ServerAction<AddChecklistToEngagement>)
     };
 
     view! {
-        <details class="panel">
-            <summary class="btn">"Add a checklist"</summary>
+        <section class="section panel-static add-checklist" id="add-checklist-panel" aria-labelledby="add-checklist-h">
+            <h2 id="add-checklist-h">"Add a checklist"</h2>
             <ActionForm action=action>
                 <input type="hidden" name="id" value=engagement/>
                 <div class="field">
                     <label for="add-template">"Checklist"</label>
-                    <select id="add-template" name="template_id" aria-describedby="add-template-help">
+                    <select id="add-template" name="template_id" node_ref=picker aria-describedby="add-template-help">
                         <Suspense>
                             {move || Suspend::new(async move {
                                 templates
@@ -606,10 +1049,15 @@ fn AddChecklist(engagement: i64, action: ServerAction<AddChecklistToEngagement>)
                     <p id="add-template-help" class="help">"Items already on this engagement are skipped."</p>
                 </div>
                 {result}
-                <button class="btn primary" type="submit" disabled=move || action.pending().get()>
-                    "Add checklist"
+                <button
+                    class="btn primary"
+                    type="submit"
+                    disabled=move || action.pending().get()
+                    aria-busy=move || action.pending().get().to_string()
+                >
+                    {move || if action.pending().get() { "Adding…" } else { "Add checklist" }}
                 </button>
             </ActionForm>
-        </details>
+        </section>
     }
 }

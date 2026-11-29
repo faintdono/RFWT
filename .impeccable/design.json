@@ -1,0 +1,821 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-28T23:15:23+00:00",
+  "title": "Design System: RFWT",
+  "extensions": {
+    "colorMeta": {
+      "ground": {
+        "role": "neutral",
+        "displayName": "Vault Night",
+        "canonical": "#0b1120",
+        "tonalRamp": [
+          "oklch(15% 0.015 266.6)",
+          "oklch(25% 0.019 266.6)",
+          "oklch(35% 0.024 266.6)",
+          "oklch(45% 0.028 266.6)",
+          "oklch(58% 0.031 266.6)",
+          "oklch(70% 0.026 266.6)",
+          "oklch(82% 0.021 266.6)",
+          "oklch(95% 0.015 266.6)"
+        ]
+      },
+      "ground-light": {
+        "role": "neutral",
+        "displayName": "Vault Night (light)",
+        "canonical": "#f5f7fa",
+        "tonalRamp": [
+          "oklch(15% 0.004 258.3)",
+          "oklch(25% 0.004 258.3)",
+          "oklch(35% 0.004 258.3)",
+          "oklch(45% 0.004 258.3)",
+          "oklch(58% 0.004 258.3)",
+          "oklch(70% 0.004 258.3)",
+          "oklch(82% 0.004 258.3)",
+          "oklch(95% 0.004 258.3)"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Shelf Slate",
+        "canonical": "#111a2c",
+        "tonalRamp": [
+          "oklch(15% 0.017 263.3)",
+          "oklch(25% 0.022 263.3)",
+          "oklch(35% 0.028 263.3)",
+          "oklch(45% 0.033 263.3)",
+          "oklch(58% 0.036 263.3)",
+          "oklch(70% 0.03 263.3)",
+          "oklch(82% 0.024 263.3)",
+          "oklch(95% 0.017 263.3)"
+        ]
+      },
+      "panel-light": {
+        "role": "neutral",
+        "displayName": "Shelf Slate (light)",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.004 89.9)",
+          "oklch(25% 0.004 89.9)",
+          "oklch(35% 0.004 89.9)",
+          "oklch(45% 0.004 89.9)",
+          "oklch(58% 0.004 89.9)",
+          "oklch(70% 0.004 89.9)",
+          "oklch(82% 0.004 89.9)",
+          "oklch(95% 0.004 89.9)"
+        ]
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "Raised Slate",
+        "canonical": "#1a2438",
+        "tonalRamp": [
+          "oklch(15% 0.018 263.5)",
+          "oklch(25% 0.024 263.5)",
+          "oklch(35% 0.029 263.5)",
+          "oklch(45% 0.035 263.5)",
+          "oklch(58% 0.039 263.5)",
+          "oklch(70% 0.032 263.5)",
+          "oklch(82% 0.026 263.5)",
+          "oklch(95% 0.018 263.5)"
+        ]
+      },
+      "raised-light": {
+        "role": "neutral",
+        "displayName": "Raised Slate (light)",
+        "canonical": "#eef2f7",
+        "tonalRamp": [
+          "oklch(15% 0.004 253.9)",
+          "oklch(25% 0.005 253.9)",
+          "oklch(35% 0.006 253.9)",
+          "oklch(45% 0.007 253.9)",
+          "oklch(58% 0.008 253.9)",
+          "oklch(70% 0.006 253.9)",
+          "oklch(82% 0.005 253.9)",
+          "oklch(95% 0.004 253.9)"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#233049",
+        "tonalRamp": [
+          "oklch(15% 0.022 262.8)",
+          "oklch(25% 0.029 262.8)",
+          "oklch(35% 0.035 262.8)",
+          "oklch(45% 0.042 262.8)",
+          "oklch(58% 0.047 262.8)",
+          "oklch(70% 0.039 262.8)",
+          "oklch(82% 0.031 262.8)",
+          "oklch(95% 0.022 262.8)"
+        ]
+      },
+      "rule-light": {
+        "role": "neutral",
+        "displayName": "Hairline (light)",
+        "canonical": "#dde3ec",
+        "tonalRamp": [
+          "oklch(15% 0.006 258.3)",
+          "oklch(25% 0.008 258.3)",
+          "oklch(35% 0.01 258.3)",
+          "oklch(45% 0.012 258.3)",
+          "oklch(58% 0.013 258.3)",
+          "oklch(70% 0.011 258.3)",
+          "oklch(82% 0.009 258.3)",
+          "oklch(95% 0.006 258.3)"
+        ]
+      },
+      "control-edge": {
+        "role": "neutral",
+        "displayName": "Control Edge",
+        "canonical": "#5f708c",
+        "tonalRamp": [
+          "oklch(15% 0.022 260.3)",
+          "oklch(25% 0.029 260.3)",
+          "oklch(35% 0.035 260.3)",
+          "oklch(45% 0.042 260.3)",
+          "oklch(58% 0.047 260.3)",
+          "oklch(70% 0.039 260.3)",
+          "oklch(82% 0.031 260.3)",
+          "oklch(95% 0.022 260.3)"
+        ]
+      },
+      "control-edge-light": {
+        "role": "neutral",
+        "displayName": "Control Edge (light)",
+        "canonical": "#6b7a90",
+        "tonalRamp": [
+          "oklch(15% 0.017 257.9)",
+          "oklch(25% 0.023 257.9)",
+          "oklch(35% 0.028 257.9)",
+          "oklch(45% 0.033 257.9)",
+          "oklch(58% 0.037 257.9)",
+          "oklch(70% 0.031 257.9)",
+          "oklch(82% 0.024 257.9)",
+          "oklch(95% 0.017 257.9)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#e6ebf2",
+        "tonalRamp": [
+          "oklch(15% 0.005 256.7)",
+          "oklch(25% 0.006 256.7)",
+          "oklch(35% 0.008 256.7)",
+          "oklch(45% 0.009 256.7)",
+          "oklch(58% 0.01 256.7)",
+          "oklch(70% 0.009 256.7)",
+          "oklch(82% 0.007 256.7)",
+          "oklch(95% 0.005 256.7)"
+        ]
+      },
+      "ink-light": {
+        "role": "neutral",
+        "displayName": "Ink (light)",
+        "canonical": "#0f172a",
+        "tonalRamp": [
+          "oklch(15% 0.018 265.8)",
+          "oklch(25% 0.024 265.8)",
+          "oklch(35% 0.029 265.8)",
+          "oklch(45% 0.034 265.8)",
+          "oklch(58% 0.038 265.8)",
+          "oklch(70% 0.032 265.8)",
+          "oklch(82% 0.025 265.8)",
+          "oklch(95% 0.018 265.8)"
+        ]
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Muted Slate",
+        "canonical": "#94a3b8",
+        "tonalRamp": [
+          "oklch(15% 0.016 256.8)",
+          "oklch(25% 0.021 256.8)",
+          "oklch(35% 0.026 256.8)",
+          "oklch(45% 0.03 256.8)",
+          "oklch(58% 0.034 256.8)",
+          "oklch(70% 0.028 256.8)",
+          "oklch(82% 0.022 256.8)",
+          "oklch(95% 0.016 256.8)"
+        ]
+      },
+      "ink-muted-light": {
+        "role": "neutral",
+        "displayName": "Muted Slate (light)",
+        "canonical": "#475569",
+        "tonalRamp": [
+          "oklch(15% 0.017 257.3)",
+          "oklch(25% 0.022 257.3)",
+          "oklch(35% 0.027 257.3)",
+          "oklch(45% 0.032 257.3)",
+          "oklch(58% 0.036 257.3)",
+          "oklch(70% 0.03 257.3)",
+          "oklch(82% 0.024 257.3)",
+          "oklch(95% 0.017 257.3)"
+        ]
+      },
+      "action": {
+        "role": "primary",
+        "displayName": "Signal Blue",
+        "canonical": "#6aa2ff",
+        "tonalRamp": [
+          "oklch(15% 0.068 260.0)",
+          "oklch(25% 0.088 260.0)",
+          "oklch(35% 0.108 260.0)",
+          "oklch(45% 0.129 260.0)",
+          "oklch(58% 0.143 260.0)",
+          "oklch(70% 0.118 260.0)",
+          "oklch(82% 0.094 260.0)",
+          "oklch(95% 0.068 260.0)"
+        ]
+      },
+      "action-light": {
+        "role": "primary",
+        "displayName": "Signal Blue (light)",
+        "canonical": "#1d4ed8",
+        "tonalRamp": [
+          "oklch(15% 0.099 264.4)",
+          "oklch(25% 0.128 264.4)",
+          "oklch(35% 0.158 264.4)",
+          "oklch(45% 0.188 264.4)",
+          "oklch(58% 0.208 264.4)",
+          "oklch(70% 0.173 264.4)",
+          "oklch(82% 0.137 264.4)",
+          "oklch(95% 0.099 264.4)"
+        ]
+      },
+      "on-action": {
+        "role": "primary",
+        "displayName": "On Signal",
+        "canonical": "#0b1120",
+        "tonalRamp": [
+          "oklch(15% 0.015 266.6)",
+          "oklch(25% 0.019 266.6)",
+          "oklch(35% 0.024 266.6)",
+          "oklch(45% 0.028 266.6)",
+          "oklch(58% 0.031 266.6)",
+          "oklch(70% 0.026 266.6)",
+          "oklch(82% 0.021 266.6)",
+          "oklch(95% 0.015 266.6)"
+        ]
+      },
+      "on-action-light": {
+        "role": "primary",
+        "displayName": "On Signal (light)",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.004 89.9)",
+          "oklch(25% 0.004 89.9)",
+          "oklch(35% 0.004 89.9)",
+          "oklch(45% 0.004 89.9)",
+          "oklch(58% 0.004 89.9)",
+          "oklch(70% 0.004 89.9)",
+          "oklch(82% 0.004 89.9)",
+          "oklch(95% 0.004 89.9)"
+        ]
+      },
+      "warn": {
+        "role": "secondary",
+        "displayName": "Evidence Amber",
+        "canonical": "#e3b341",
+        "tonalRamp": [
+          "oklch(15% 0.063 85.2)",
+          "oklch(25% 0.082 85.2)",
+          "oklch(35% 0.101 85.2)",
+          "oklch(45% 0.12 85.2)",
+          "oklch(58% 0.133 85.2)",
+          "oklch(70% 0.11 85.2)",
+          "oklch(82% 0.088 85.2)",
+          "oklch(95% 0.063 85.2)"
+        ]
+      },
+      "warn-light": {
+        "role": "secondary",
+        "displayName": "Evidence Amber (light)",
+        "canonical": "#8a5a00",
+        "tonalRamp": [
+          "oklch(15% 0.049 73.3)",
+          "oklch(25% 0.064 73.3)",
+          "oklch(35% 0.079 73.3)",
+          "oklch(45% 0.093 73.3)",
+          "oklch(58% 0.104 73.3)",
+          "oklch(70% 0.086 73.3)",
+          "oklch(82% 0.068 73.3)",
+          "oklch(95% 0.049 73.3)"
+        ]
+      },
+      "danger": {
+        "role": "tertiary",
+        "displayName": "Danger Coral",
+        "canonical": "#f07a6e",
+        "tonalRamp": [
+          "oklch(15% 0.067 27.4)",
+          "oklch(25% 0.087 27.4)",
+          "oklch(35% 0.107 27.4)",
+          "oklch(45% 0.127 27.4)",
+          "oklch(58% 0.141 27.4)",
+          "oklch(70% 0.117 27.4)",
+          "oklch(82% 0.093 27.4)",
+          "oklch(95% 0.067 27.4)"
+        ]
+      },
+      "danger-light": {
+        "role": "tertiary",
+        "displayName": "Danger Coral (light)",
+        "canonical": "#991b1b",
+        "tonalRamp": [
+          "oklch(15% 0.073 26.9)",
+          "oklch(25% 0.095 26.9)",
+          "oklch(35% 0.117 26.9)",
+          "oklch(45% 0.139 26.9)",
+          "oklch(58% 0.155 26.9)",
+          "oklch(70% 0.128 26.9)",
+          "oklch(82% 0.102 26.9)",
+          "oklch(95% 0.073 26.9)"
+        ]
+      },
+      "ok": {
+        "role": "tertiary",
+        "displayName": "No-issue Green",
+        "canonical": "#6fcf97",
+        "tonalRamp": [
+          "oklch(15% 0.056 156.5)",
+          "oklch(25% 0.072 156.5)",
+          "oklch(35% 0.089 156.5)",
+          "oklch(45% 0.106 156.5)",
+          "oklch(58% 0.118 156.5)",
+          "oklch(70% 0.097 156.5)",
+          "oklch(82% 0.077 156.5)",
+          "oklch(95% 0.056 156.5)"
+        ]
+      },
+      "ok-light": {
+        "role": "tertiary",
+        "displayName": "No-issue Green (light)",
+        "canonical": "#2f6b45",
+        "tonalRamp": [
+          "oklch(15% 0.04 153.6)",
+          "oklch(25% 0.052 153.6)",
+          "oklch(35% 0.064 153.6)",
+          "oklch(45% 0.076 153.6)",
+          "oklch(58% 0.084 153.6)",
+          "oklch(70% 0.07 153.6)",
+          "oklch(82% 0.056 153.6)",
+          "oklch(95% 0.04 153.6)"
+        ]
+      },
+      "sev-critical": {
+        "role": "tertiary",
+        "displayName": "Critical Rose",
+        "canonical": "#f0507b",
+        "tonalRamp": [
+          "oklch(15% 0.09 8.1)",
+          "oklch(25% 0.116 8.1)",
+          "oklch(35% 0.143 8.1)",
+          "oklch(45% 0.17 8.1)",
+          "oklch(58% 0.189 8.1)",
+          "oklch(70% 0.157 8.1)",
+          "oklch(82% 0.124 8.1)",
+          "oklch(95% 0.09 8.1)"
+        ]
+      },
+      "sev-critical-light": {
+        "role": "tertiary",
+        "displayName": "Critical Rose (light)",
+        "canonical": "#9f1239",
+        "tonalRamp": [
+          "oklch(15% 0.078 13.7)",
+          "oklch(25% 0.101 13.7)",
+          "oklch(35% 0.125 13.7)",
+          "oklch(45% 0.148 13.7)",
+          "oklch(58% 0.164 13.7)",
+          "oklch(70% 0.136 13.7)",
+          "oklch(82% 0.108 13.7)",
+          "oklch(95% 0.078 13.7)"
+        ]
+      },
+      "on-critical": {
+        "role": "tertiary",
+        "displayName": "On Critical",
+        "canonical": "#1a0b0a",
+        "tonalRamp": [
+          "oklch(15% 0.012 24.3)",
+          "oklch(25% 0.016 24.3)",
+          "oklch(35% 0.019 24.3)",
+          "oklch(45% 0.023 24.3)",
+          "oklch(58% 0.025 24.3)",
+          "oklch(70% 0.021 24.3)",
+          "oklch(82% 0.017 24.3)",
+          "oklch(95% 0.012 24.3)"
+        ]
+      },
+      "on-critical-light": {
+        "role": "tertiary",
+        "displayName": "On Critical (light)",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.004 89.9)",
+          "oklch(25% 0.004 89.9)",
+          "oklch(35% 0.004 89.9)",
+          "oklch(45% 0.004 89.9)",
+          "oklch(58% 0.004 89.9)",
+          "oklch(70% 0.004 89.9)",
+          "oklch(82% 0.004 89.9)",
+          "oklch(95% 0.004 89.9)"
+        ]
+      },
+      "sev-high": {
+        "role": "tertiary",
+        "displayName": "High Red",
+        "canonical": "#f85149",
+        "tonalRamp": [
+          "oklch(15% 0.093 27.0)",
+          "oklch(25% 0.121 27.0)",
+          "oklch(35% 0.149 27.0)",
+          "oklch(45% 0.177 27.0)",
+          "oklch(58% 0.196 27.0)",
+          "oklch(70% 0.163 27.0)",
+          "oklch(82% 0.129 27.0)",
+          "oklch(95% 0.093 27.0)"
+        ]
+      },
+      "sev-high-light": {
+        "role": "tertiary",
+        "displayName": "High Red (light)",
+        "canonical": "#b3261e",
+        "tonalRamp": [
+          "oklch(15% 0.081 28.7)",
+          "oklch(25% 0.105 28.7)",
+          "oklch(35% 0.13 28.7)",
+          "oklch(45% 0.154 28.7)",
+          "oklch(58% 0.171 28.7)",
+          "oklch(70% 0.142 28.7)",
+          "oklch(82% 0.113 28.7)",
+          "oklch(95% 0.081 28.7)"
+        ]
+      },
+      "sev-medium": {
+        "role": "tertiary",
+        "displayName": "Medium Orange",
+        "canonical": "#e8915c",
+        "tonalRamp": [
+          "oklch(15% 0.057 51.1)",
+          "oklch(25% 0.074 51.1)",
+          "oklch(35% 0.092 51.1)",
+          "oklch(45% 0.109 51.1)",
+          "oklch(58% 0.121 51.1)",
+          "oklch(70% 0.1 51.1)",
+          "oklch(82% 0.08 51.1)",
+          "oklch(95% 0.057 51.1)"
+        ]
+      },
+      "sev-medium-light": {
+        "role": "tertiary",
+        "displayName": "Medium Orange (light)",
+        "canonical": "#a64b00",
+        "tonalRamp": [
+          "oklch(15% 0.063 49.4)",
+          "oklch(25% 0.082 49.4)",
+          "oklch(35% 0.101 49.4)",
+          "oklch(45% 0.12 49.4)",
+          "oklch(58% 0.133 49.4)",
+          "oklch(70% 0.111 49.4)",
+          "oklch(82% 0.088 49.4)",
+          "oklch(95% 0.063 49.4)"
+        ]
+      },
+      "sev-low": {
+        "role": "tertiary",
+        "displayName": "Low Teal",
+        "canonical": "#4fd1c5",
+        "tonalRamp": [
+          "oklch(15% 0.052 186.6)",
+          "oklch(25% 0.068 186.6)",
+          "oklch(35% 0.083 186.6)",
+          "oklch(45% 0.099 186.6)",
+          "oklch(58% 0.11 186.6)",
+          "oklch(70% 0.091 186.6)",
+          "oklch(82% 0.072 186.6)",
+          "oklch(95% 0.052 186.6)"
+        ]
+      },
+      "sev-low-light": {
+        "role": "tertiary",
+        "displayName": "Low Teal (light)",
+        "canonical": "#0f766e",
+        "tonalRamp": [
+          "oklch(15% 0.039 186.4)",
+          "oklch(25% 0.051 186.4)",
+          "oklch(35% 0.063 186.4)",
+          "oklch(45% 0.074 186.4)",
+          "oklch(58% 0.083 186.4)",
+          "oklch(70% 0.068 186.4)",
+          "oklch(82% 0.054 186.4)",
+          "oklch(95% 0.039 186.4)"
+        ]
+      },
+      "action-soft": {
+        "role": "overlay",
+        "displayName": "Signal Blue Wash",
+        "canonical": "rgb(106 162 255 / 0.14)"
+      },
+      "action-soft-light": {
+        "role": "overlay",
+        "displayName": "Signal Blue Wash (light)",
+        "canonical": "rgb(29 78 216 / 0.08)"
+      },
+      "danger-soft": {
+        "role": "overlay",
+        "displayName": "Danger Wash",
+        "canonical": "rgb(240 122 110 / 0.14)"
+      },
+      "danger-soft-light": {
+        "role": "overlay",
+        "displayName": "Danger Wash (light)",
+        "canonical": "rgb(153 27 27 / 0.07)"
+      },
+      "ok-soft": {
+        "role": "overlay",
+        "displayName": "No-issue Wash",
+        "canonical": "rgb(111 207 151 / 0.14)"
+      },
+      "ok-soft-light": {
+        "role": "overlay",
+        "displayName": "No-issue Wash (light)",
+        "canonical": "rgb(47 107 69 / 0.08)"
+      },
+      "warn-soft": {
+        "role": "overlay",
+        "displayName": "Amber Wash",
+        "canonical": "rgb(227 179 65 / 0.12)"
+      },
+      "warn-soft-light": {
+        "role": "overlay",
+        "displayName": "Amber Wash (light)",
+        "canonical": "rgb(138 90 0 / 0.1)"
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Page title (h1), one per page."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Section headings (h2)."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Base interface text, nav links, table cells."
+      },
+      "control": {
+        "displayName": "Control",
+        "purpose": "Buttons, tabs, filter chips, field labels."
+      },
+      "meta": {
+        "displayName": "Meta",
+        "purpose": "Page meta line, context bar, breadcrumbs, help."
+      },
+      "small": {
+        "displayName": "Small",
+        "purpose": "Severity pills, chips, tags, captions, hashes, role lines."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Uppercase names for data: table headers, nav group labels, role pill, request/response labels. Never above a heading."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Captured content and identifiers: HTTP, commands, hashes, targets, dates, vectors."
+      },
+      "stat": {
+        "displayName": "Stat",
+        "purpose": "Summary strip values and the checklist progress headline."
+      },
+      "wordmark": {
+        "displayName": "Wordmark",
+        "purpose": "The RFWT home link at the top of the sidebar."
+      }
+    },
+    "shadows": [
+      {
+        "name": "float",
+        "value": "0 8px 24px rgb(0 0 0 / 0.35)",
+        "purpose": "--shadow-float; light theme 0 8px 24px rgb(15 23 42 / 0.12). Only on the live people and group search list floating over content."
+      },
+      {
+        "name": "cell-divider",
+        "value": "-1px 0 0 var(--color-rule), 0 -1px 0 var(--color-rule)",
+        "purpose": "Drawn dividers between summary strip cells; a line, not depth."
+      },
+      {
+        "name": "nav-current-ring",
+        "value": "inset 0 0 0 1px color-mix(in srgb, var(--color-action) 45%, transparent)",
+        "purpose": "Ring on the current sidebar item."
+      }
+    ],
+    "motion": [
+      {
+        "name": "state-transition",
+        "value": "120ms ease",
+        "purpose": "Background, border, color and transform on controls and table rows, only under prefers-reduced-motion: no-preference."
+      },
+      {
+        "name": "press",
+        "value": "transform: scale(0.98)",
+        "purpose": "Button :active."
+      },
+      {
+        "name": "skeleton-pulse",
+        "value": "1.4s ease-in-out infinite (opacity to 0.45)",
+        "purpose": "Loading placeholder bars, motion allowed only."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact-tables",
+        "value": "1100px"
+      },
+      {
+        "name": "detail-stack",
+        "value": "1024px"
+      },
+      {
+        "name": "mobile",
+        "value": "767px"
+      },
+      {
+        "name": "phone-table-reflow",
+        "value": "640px"
+      },
+      {
+        "name": "coarse-pointer",
+        "value": "(pointer: coarse)"
+      }
+    ],
+    "tokens": {
+      "row-h": "40px",
+      "control-h": "32px",
+      "control-h-small": "26px",
+      "sidebar": "232px",
+      "detail-aside": "280px",
+      "content-max": "1216px"
+    }
+  },
+  "components": [
+    {
+      "name": "Default Button",
+      "kind": "button",
+      "refersTo": "button",
+      "description": "The default action, plus the pressed toggle, busy and small variants. One shape for every action.",
+      "html": "<div style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\"><button class=\"ds-btn\">Save to library</button><button class=\"ds-btn\" aria-pressed=\"true\">Open only</button><button class=\"ds-btn\" aria-busy=\"true\">Saving…</button><button class=\"ds-btn ds-btn-small\">Edit</button></div>",
+      "css": ".ds-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 1px solid var(--color-control-edge); border-radius: 4px; background: var(--color-raised); color: var(--color-ink); font: 500 13px/1.25 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; white-space: nowrap; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-btn:hover { border-color: var(--color-ink-muted); } .ds-btn:active { transform: scale(0.98); } .ds-btn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; } .ds-btn[aria-busy='true'] { cursor: progress; } .ds-btn[aria-pressed='true'] { border-color: var(--color-action); background: var(--color-action-soft); color: var(--color-ink); } .ds-btn-small { min-height: 26px; padding: 0 10px; font-size: 12px; }"
+    },
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Solid Signal Blue; one per page header or form.",
+      "html": "<button class=\"ds-btn ds-btn-primary\">New finding</button>",
+      "css": ".ds-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 1px solid var(--color-control-edge); border-radius: 4px; background: var(--color-raised); color: var(--color-ink); font: 500 13px/1.25 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; white-space: nowrap; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-btn:hover { border-color: var(--color-ink-muted); } .ds-btn:active { transform: scale(0.98); } .ds-btn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; } .ds-btn[aria-busy='true'] { cursor: progress; } .ds-btn-primary { border-color: var(--color-action); background: var(--color-action); color: var(--color-on-action); font-weight: 600; } .ds-btn-primary:hover { background: color-mix(in srgb, var(--color-action) 86%, var(--color-ink)); }"
+    },
+    {
+      "name": "Quiet Danger Button",
+      "kind": "button",
+      "refersTo": "button-danger-quiet",
+      "description": "First step of a destructive action, then the solid danger confirm.",
+      "html": "<div style=\"display:flex;gap:8px\"><button class=\"ds-btn ds-btn-danger-quiet\">Delete finding</button><button class=\"ds-btn ds-btn-danger\">Yes, delete</button></div>",
+      "css": ".ds-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 1px solid var(--color-control-edge); border-radius: 4px; background: var(--color-raised); color: var(--color-ink); font: 500 13px/1.25 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; white-space: nowrap; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-btn:hover { border-color: var(--color-ink-muted); } .ds-btn:active { transform: scale(0.98); } .ds-btn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-btn:disabled { opacity: 0.55; cursor: not-allowed; transform: none; } .ds-btn[aria-busy='true'] { cursor: progress; } .ds-btn-danger-quiet { border-color: currentColor; background: transparent; color: var(--color-danger); } .ds-btn-danger-quiet:hover { background: var(--color-danger-soft); border-color: currentColor; } .ds-btn-danger { border-color: var(--color-danger); background: var(--color-danger); color: var(--color-ground); font-weight: 600; } .ds-btn-danger:hover { background: color-mix(in srgb, var(--color-danger) 86%, var(--color-ink)); }"
+    },
+    {
+      "name": "Severity Pills and State Chips",
+      "kind": "chip",
+      "refersTo": "sev-pill",
+      "description": "Severity as a dot plus the word (critical filled, info neutral); state chips each carry a non-color cue.",
+      "html": "<div style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\"><span class=\"ds-pill ds-crit\"><span class=\"ds-dot\"></span>Critical</span><span class=\"ds-pill ds-high\"><span class=\"ds-dot\"></span>High</span><span class=\"ds-pill ds-med\"><span class=\"ds-dot\"></span>Medium</span><span class=\"ds-pill ds-low\"><span class=\"ds-dot\"></span>Low</span><span class=\"ds-pill ds-info\"><span class=\"ds-dot\"></span>Info</span><span class=\"ds-chip ds-warn\">No evidence yet</span><span class=\"ds-chip ds-neutral\">HTTP</span><span class=\"ds-chip ds-ok\">No issue</span><span class=\"ds-chip ds-danger\">Finding</span><span class=\"ds-chip ds-action\">Linked</span></div>",
+      "css": ".ds-pill, .ds-chip { display: inline-flex; align-items: center; gap: 7px; padding: 1px 8px; border: 1px solid var(--color-rule); border-radius: 4px; font: 600 12px/18px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; white-space: nowrap; } .ds-chip { gap: 6px; font-weight: 500; color: var(--color-ink-muted); } .ds-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; } .ds-high { --sev: var(--color-sev-high); } .ds-med { --sev: var(--color-sev-medium); } .ds-low { --sev: var(--color-sev-low); } .ds-high, .ds-med, .ds-low { color: var(--sev); border-color: color-mix(in srgb, var(--sev) 45%, transparent); background: color-mix(in srgb, var(--sev) 8%, transparent); } .ds-crit { color: var(--color-on-critical); background: var(--color-sev-critical); border-color: var(--color-sev-critical); } .ds-info { color: var(--color-ink-muted); border-color: var(--color-control-edge); } .ds-info .ds-dot { background: var(--color-sev-info, var(--color-control-edge)); } .ds-neutral { border-color: var(--color-control-edge); } .ds-warn { border: 1px dashed color-mix(in srgb, var(--color-warn) 60%, transparent); background: var(--color-warn-soft); color: var(--color-warn); } .ds-ok { border-color: color-mix(in srgb, var(--color-ok) 45%, transparent); background: var(--color-ok-soft); color: var(--color-ok); } .ds-danger { border-color: color-mix(in srgb, var(--color-danger) 45%, transparent); background: var(--color-danger-soft); color: var(--color-danger); font-weight: 600; } .ds-action { border-color: color-mix(in srgb, var(--color-action) 45%, transparent); background: var(--color-action-soft); color: var(--color-action); }"
+    },
+    {
+      "name": "Summary Strip",
+      "kind": "custom",
+      "refersTo": "summary-cell",
+      "description": "One bordered strip of severity counts; zero counts recede with a hollow key.",
+      "html": "<ul class=\"ds-strip\"><li class=\"ds-cell ds-zero\" style=\"--sev: var(--color-sev-critical)\"><span class=\"ds-lab\"><span class=\"ds-key\"></span>Critical</span><span class=\"ds-val\">0</span></li><li class=\"ds-cell\" style=\"--sev: var(--color-sev-high)\"><span class=\"ds-lab\"><span class=\"ds-key\"></span>High</span><span class=\"ds-val\">1</span></li><li class=\"ds-cell ds-zero\" style=\"--sev: var(--color-sev-medium)\"><span class=\"ds-lab\"><span class=\"ds-key\"></span>Medium</span><span class=\"ds-val\">0</span></li><li class=\"ds-cell\"><span class=\"ds-lab\">Total</span><span class=\"ds-val ds-total\">1</span></li></ul>",
+      "css": ".ds-strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; overflow: hidden; border: 1px solid var(--color-rule); border-radius: 4px; background: var(--color-panel); font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-cell { display: flex; flex-direction: column; gap: 4px; padding: 14px 18px; box-shadow: -1px 0 0 var(--color-rule), 0 -1px 0 var(--color-rule); } .ds-lab { display: flex; align-items: center; gap: 8px; color: var(--color-ink-muted); font-size: 12px; line-height: 16px; } .ds-key { width: 8px; height: 8px; border-radius: 2px; background: var(--sev, var(--color-control-edge)); } .ds-val { color: var(--color-ink); font-size: 24px; font-weight: 600; line-height: 32px; font-variant-numeric: tabular-nums; } .ds-zero .ds-val, .ds-total { color: var(--color-ink-muted); } .ds-zero .ds-key { background: transparent; box-shadow: inset 0 0 0 1px var(--sev); }"
+    },
+    {
+      "name": "Toolbar and Data Table",
+      "kind": "custom",
+      "refersTo": "table-row",
+      "description": "Toolbar fused to the table it filters; uppercase sortable headers, 40px rows, the name as the link, an evidence count or the warn chip on every finding row.",
+      "html": "<div class=\"ds-tb\"><input class=\"ds-search\" type=\"search\" placeholder=\"Search findings, targets…\" aria-label=\"Search findings\"><select class=\"ds-search\" aria-label=\"Severity\"><option>Severity: All</option></select><span class=\"ds-count\">Showing 2 of 2</span></div><div class=\"ds-wrap\"><table class=\"ds-table\"><thead><tr><th aria-sort=\"descending\"><button>Severity</button></th><th>Finding</th><th>Target</th><th class=\"ds-num\">Evidence</th></tr></thead><tbody><tr><td><span class=\"ds-sev\" style=\"--sev: var(--color-sev-high)\"><span class=\"ds-d\"></span>High</span></td><th><a href=\"#\">Invoice IDOR exposes other customers’ invoices</a></th><td class=\"ds-mono\">GET /api/v2/invoices/{id}</td><td class=\"ds-num ds-mono\">3</td></tr><tr><td><span class=\"ds-sev\" style=\"--sev: var(--color-sev-low)\"><span class=\"ds-d\"></span>Low</span></td><th><a href=\"#\">Verbose server banner</a></th><td class=\"ds-mono\">api.example</td><td class=\"ds-num\"><span class=\"ds-warnchip\">No evidence yet</span></td></tr></tbody></table></div>",
+      "css": ".ds-tb { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; border: 1px solid var(--color-rule); border-radius: 4px 4px 0 0; background: var(--color-panel); font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-search { height: 32px; padding: 0 10px; border: 1px solid var(--color-control-edge); border-radius: 4px; background: var(--color-ground); color: var(--color-ink); font: 13px/1 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-search:hover { border-color: var(--color-ink-muted); } .ds-search:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-count { margin-left: auto; color: var(--color-ink-muted); font-size: 12px; font-variant-numeric: tabular-nums; } .ds-wrap { overflow-x: auto; border: 1px solid var(--color-rule); border-top: 0; border-radius: 0 0 4px 4px; background: var(--color-panel); } .ds-table { width: 100%; border-collapse: collapse; color: var(--color-ink); font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-table th, .ds-table td { padding: 6px 16px; text-align: left; vertical-align: middle; } .ds-table tbody > tr > * { height: 40px; } .ds-table thead th { padding-block: 10px; color: var(--color-ink-muted); font-size: 11px; font-weight: 600; line-height: 16px; letter-spacing: 0.06em; text-transform: uppercase; white-space: nowrap; border-bottom: 1px solid var(--color-rule); } .ds-table thead th button { padding: 4px 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; } .ds-table thead th button:hover { color: var(--color-ink); } .ds-table thead th button:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-table th[aria-sort] { color: var(--color-ink); } .ds-table th[aria-sort='descending']::after { content: ''; display: inline-block; margin-left: 6px; vertical-align: middle; border-inline: 4px solid transparent; border-top: 5px solid currentColor; } .ds-table tbody tr + tr > * { border-top: 1px solid var(--color-rule); } .ds-table tbody tr > * { transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-table tbody tr:hover > * { background: color-mix(in srgb, var(--color-raised) 60%, transparent); } .ds-table tbody th { font-weight: 500; } .ds-table tbody th a { color: var(--color-ink); text-decoration: none; } .ds-table tbody th a:hover { color: var(--color-action); text-decoration: underline; } .ds-table a:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-mono { font-family: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; } .ds-table .ds-num { text-align: right; } .ds-sev { display: inline-flex; align-items: center; gap: 7px; padding: 1px 8px; border: 1px solid color-mix(in srgb, var(--sev) 45%, transparent); border-radius: 4px; background: color-mix(in srgb, var(--sev) 8%, transparent); color: var(--sev); font-size: 12px; font-weight: 600; line-height: 18px; } .ds-d { width: 6px; height: 6px; border-radius: 50%; background: currentColor; } .ds-warnchip { display: inline-flex; padding: 1px 8px; border: 1px dashed color-mix(in srgb, var(--color-warn) 60%, transparent); border-radius: 4px; background: var(--color-warn-soft); color: var(--color-warn); font-size: 12px; font-weight: 500; line-height: 18px; white-space: nowrap; }"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Label above a Vault Night well; help or error below.",
+      "html": "<div class=\"ds-field\"><label for=\"ds-t\">Target</label><input id=\"ds-t\" class=\"ds-input ds-input-mono\" value=\"GET /api/v2/invoices/{id}\"><span class=\"ds-help\">As recorded, one per line.</span></div>",
+      "css": ".ds-field { display: flex; flex-direction: column; gap: 6px; max-width: 28rem; color: var(--color-ink); font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-field label { font-size: 13px; font-weight: 500; } .ds-input { min-height: 32px; padding: 5px 10px; border: 1px solid var(--color-control-edge); border-radius: 4px; background: var(--color-ground); color: var(--color-ink); font: inherit; caret-color: var(--color-action); transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-input-mono { font-family: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 13px; } .ds-input:hover { border-color: var(--color-ink-muted); } .ds-input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-input[aria-invalid='true'] { border-color: var(--color-danger); } .ds-help { color: var(--color-ink-muted); font-size: 12px; }"
+    },
+    {
+      "name": "Evidence Viewer",
+      "kind": "card",
+      "refersTo": "viewer",
+      "description": "Title, kind chip and actions over a labelled inert mono well; SHA-256 hash in the foot.",
+      "html": "<section class=\"ds-viewer\"><header class=\"ds-vhead\"><div class=\"ds-vtitle\">Invoice 10482 returned to another customer <span class=\"ds-vkind\">HTTP</span></div><button class=\"ds-vbtn\">Delete</button></header><div class=\"ds-part\"><span class=\"ds-plabel\">Request</span><pre class=\"ds-code\">GET /api/v2/invoices/10482 HTTP/1.1\nHost: api.example</pre></div><footer class=\"ds-vfoot\">sha256 9f2c…41ab</footer></section>",
+      "css": ".ds-viewer { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--color-rule); border-radius: 4px; background: var(--color-panel); color: var(--color-ink); font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-vhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px 16px; border-bottom: 1px solid var(--color-rule); } .ds-vtitle { display: flex; align-items: baseline; gap: 12px; font-size: 13px; font-weight: 600; } .ds-vkind { padding: 1px 8px; border: 1px solid var(--color-control-edge); border-radius: 4px; color: var(--color-ink-muted); font-size: 12px; font-weight: 500; } .ds-vbtn { min-height: 26px; padding: 0 10px; border: 1px solid currentColor; border-radius: 4px; background: transparent; color: var(--color-danger); font: 500 12px/1.25 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-vbtn:hover { background: var(--color-danger-soft); } .ds-vbtn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-part { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; } .ds-plabel { color: var(--color-ink-muted); font-size: 11px; font-weight: 600; line-height: 16px; letter-spacing: 0.06em; text-transform: uppercase; } .ds-code { margin: 0; padding: 14px 16px; border: 1px solid var(--color-rule); border-radius: 4px; background: var(--color-ground); font: 13px/1.6 ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; } .ds-vfoot { padding: 8px 16px; border-top: 1px solid var(--color-rule); color: var(--color-ink-muted); font: 12px ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace; overflow-wrap: anywhere; }"
+    },
+    {
+      "name": "Context Bar",
+      "kind": "nav",
+      "refersTo": "context-bar",
+      "description": "Engagement context across the top of content: name, client and type, mono date window, neutral role pill (dashed for viewers).",
+      "html": "<div class=\"ds-ctx\"><a class=\"ds-cname\" href=\"#\">Harbourline customer portal</a><span class=\"ds-sep\"></span><span class=\"ds-cmeta\">Harbourline Freight · Web application pentest</span><span class=\"ds-sep\"></span><span class=\"ds-cwin\">2026-11-16 to 2026-12-04</span><span class=\"ds-role\"><span class=\"ds-rpill\">PM</span></span></div>",
+      "css": ".ds-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 56px; padding: 12px 32px; border-bottom: 1px solid var(--color-rule); background: var(--color-panel); color: var(--color-ink); font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-cname { color: var(--color-ink); font-weight: 600; text-decoration: none; } .ds-cname:hover { color: var(--color-action); text-decoration: underline; } .ds-cname:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-sep { width: 1px; height: 16px; background: var(--color-control-edge); opacity: 0.6; } .ds-cmeta { color: var(--color-ink-muted); font-size: 13px; } .ds-cwin { color: var(--color-ink-muted); font: 12px ui-monospace, 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace; white-space: nowrap; } .ds-role { margin-left: auto; } .ds-rpill { padding: 2px 8px; border: 1px solid var(--color-control-edge); border-radius: 4px; color: var(--color-ink); font-size: 11px; font-weight: 600; line-height: 16px; letter-spacing: 0.06em; text-transform: uppercase; }"
+    },
+    {
+      "name": "Sidebar Navigation",
+      "kind": "nav",
+      "refersTo": "nav-link",
+      "description": "Wordmark, muted links with a soft blue current item, uppercase group label, and the user block with its avatar.",
+      "html": "<aside class=\"ds-side\"><a class=\"ds-mark\" href=\"#\">RFWT</a><nav class=\"ds-nav\"><a href=\"#\">Engagements</a><span class=\"ds-glabel\">This engagement</span><a href=\"#\">Overview</a><a href=\"#\" aria-current=\"page\">Findings</a><a href=\"#\">Checklist</a></nav><div class=\"ds-user\"><span class=\"ds-avatar\" aria-hidden=\"true\">DE</span><span><span class=\"ds-uname\">devadmin</span><span class=\"ds-urole\">Administrator</span></span></div></aside>",
+      "css": ".ds-side { display: flex; flex-direction: column; gap: 20px; width: 232px; padding: 20px 12px 16px; border-right: 1px solid var(--color-rule); background: var(--color-panel); font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; } .ds-mark { display: inline-flex; align-items: center; gap: 10px; padding: 4px 10px; color: var(--color-ink); font-weight: 700; font-size: 15px; line-height: 1; letter-spacing: 0.12em; text-decoration: none; } .ds-mark::before { content: ''; width: 8px; height: 8px; border-radius: 2px; background: var(--color-action); } .ds-nav { display: flex; flex-direction: column; gap: 2px; } .ds-nav a { padding: 6px 10px; border-radius: 4px; color: var(--color-ink-muted); line-height: 20px; text-decoration: none; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease; } .ds-nav a:hover { color: var(--color-ink); background: var(--color-raised); } .ds-nav a:focus-visible, .ds-mark:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; } .ds-nav a[aria-current='page'] { color: var(--color-ink); background: var(--color-action-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-action) 45%, transparent); } .ds-glabel { padding: 12px 10px 4px; color: var(--color-ink-muted); font-size: 11px; font-weight: 600; line-height: 16px; letter-spacing: 0.08em; text-transform: uppercase; } .ds-user { display: flex; align-items: center; gap: 10px; padding: 14px 10px 0; border-top: 1px solid var(--color-rule); font-size: 13px; color: var(--color-ink); } .ds-user > span:last-child { display: flex; flex-direction: column; } .ds-urole { color: var(--color-ink-muted); font-size: 12px; line-height: 16px; } .ds-avatar { display: inline-grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--color-control-edge); border-radius: 50%; background: var(--color-raised); color: var(--color-ink-muted); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Evidence Locker",
+    "overview": "RFWT looks like a well-kept evidence room. Everything is ordered, labelled and sealed, and nothing is there for decoration. This is the category standard for security work, played straight at Linear and GitHub craft: a dense dark workspace in cool slate, one blue for interaction, one 4px corner, system fonts only. The interface stays quiet so the captured material (requests, responses, tool output, screenshots, hashes) can be read and trusted. Wherever color appears it has a meaning. Blue is something you can act on. Rose, red, orange and teal are severity. Amber means \"needs attention\" (missing evidence). Green means \"no issue.\" Nothing else gets color.\n\nEvery signed-in page uses the same anatomy, top to bottom: a 232px sidebar, then on engagement pages a context bar across the full content column, a page header with a title and a meta line, a summary strip when the page has counts, a toolbar when the list can be filtered, and then the table. Detail pages swap the table for a main column with a 280px aside. Because the order is always the same, the pages read as one tool.\n\nThe default theme is dark, built for long operator shifts beside terminals and Burp. A full light theme follows `prefers-color-scheme`. Every text pair passes WCAG AA in both themes (4.5:1 for text, 3:1 for control edges). Components are utilitarian and exact: tool-like and literal, with form following the data. Tables are the main layout, numbers sit in tabular figures, and destructive controls stay quiet until hovered.",
+    "keyCharacteristics": [
+      "One page anatomy everywhere: context bar, title with meta line, summary strip, toolbar, table.",
+      "Dark first, in cool slate neutrals, with a light theme that is a full equal.",
+      "One accent (Signal Blue) reserved for actions, links, focus, selection and the current location.",
+      "One 4px corner on every box. Pills are only for tabs, filter chips, counts and meters, and circles only for avatars.",
+      "Flat. Depth comes from three tonal steps and 1px hairlines, never from shadows at rest.",
+      "System sans for the interface and system mono for anything captured, typed into a target or counted.",
+      "Dense: a 13 and 14px working size, 40px table rows, 32px controls."
+    ],
+    "rules": [
+      {
+        "name": "The Roles Never Overlap Rule",
+        "body": "Blue means \"you can act here or you are here.\" Rose, red, orange and teal mean severity. Amber means \"needs attention.\" Green means \"no issue.\" Coral means \"destructive or wrong.\" A color never takes a second meaning, and decoration gets no color at all.",
+        "section": "colors"
+      },
+      {
+        "name": "The Not Color Alone Rule",
+        "body": "Every colored state also has a non-color cue and words. Critical is filled, other severities are tinted with a dot, info is neutral. The warn chip is dashed, the danger chip is bold, a neutral chip has no fill, and the viewer role pill is dashed.",
+        "section": "colors"
+      },
+      {
+        "name": "The Two Layers Rule",
+        "body": "Raw values live only in the world layer. Components and page partials name role tokens (`--color-*`, `--space-*`, `--text-*`) and never a hex.",
+        "section": "colors"
+      },
+      {
+        "name": "The Both Themes Rule",
+        "body": "Every new color pair ships with dark and light values that each pass WCAG AA (4.5:1 for text, 3:1 for control edges).",
+        "section": "colors"
+      },
+      {
+        "name": "The Records Are Mono Rule",
+        "body": "If a value was captured, typed into a target or calculated (a request, a command, a hash, a host, a date, a vector), it is set in mono. Prose and interface text are set in sans.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tabular Figures Rule",
+        "body": "Counts, dates, toolbar counts and numeric columns use `tabular-nums`, right-aligned in tables, so columns line up and values don't shift as they change.",
+        "section": "typography"
+      },
+      {
+        "name": "The Fixed Ramp Rule",
+        "body": "Font sizes come from `--text-xs` to `--text-xl`. The only fixed sizes outside it are the stat (24px) and the wordmark (15px).",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Locker Rule",
+        "body": "Nothing at rest casts a shadow. A shadow means \"this is floating over content right now\" and nothing else.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** build every page from the shared anatomy, in order: context bar, page header with meta line, summary strip, toolbar, table (or detail layout).",
+      "**Do** name role tokens only (`--color-*`, `--space-*`, `--text-*`, `--radius`, `--row-h`, `--control-h`) in components and page partials. Raw values live in the world layer.",
+      "**Do** give every new color a light-theme value and check both against WCAG AA (4.5:1 for text, 3:1 for control edges).",
+      "**Do** set captured content, identifiers, dates and counts in mono with tabular figures.",
+      "**Do** show severity with the pill (dot plus word), and give every other state a non-color cue (dashed, bold, filled or hollow) as well as words.",
+      "**Do** show evidence counts, or the \"No evidence yet\" warn chip, on every finding row.",
+      "**Do** keep destructive actions quiet (`danger-quiet`, or a muted row toggle) behind a confirm step.",
+      "**Do** theme the surfaces the browser draws: text selection is a 35% Signal Blue wash under Ink, scrollbars use Control Edge on Vault Night, the caret is Signal Blue, and placeholders use Muted Slate.",
+      "**Do** wrap transitions in `prefers-reduced-motion: no-preference`, at 120ms ease on color, border, background and transform only."
+    ],
+    "donts": [
+      "**Don't** fetch fonts, icons, scripts or any other asset from a third party. RFWT runs on isolated networks and holds client data.",
+      "**Don't** use Signal Blue for decoration or emphasis, amber for anything but attention, or severity hues for anything but severity.",
+      "**Don't** add shadows to resting surfaces or introduce a second corner radius for boxes.",
+      "**Don't** render captured HTTP or tool output as HTML. It is always inert, pre-wrapped mono text.",
+      "**Don't** replace tables with card grids for lists of records, or scatter counts into separate tiles when one summary strip will do.",
+      "**Don't** put uppercase labels above page or section headings. The uppercase Label style names data (columns, groups, request and response), not headings."
+    ]
+  }
+}

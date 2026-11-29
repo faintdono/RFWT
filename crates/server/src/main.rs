@@ -1,3 +1,5 @@
+mod api_routes;
+
 use std::path::PathBuf;
 
 use axum::{
@@ -13,10 +15,11 @@ use leptos_axum::{LeptosRoutes, generate_route_list};
 use rfwt_app::{
     App,
     backend::{
-        AppError, AppState,
+        AppError, AppState, activity,
         auth::{Need, authorize, bootstrap_admin, user_from_headers},
         checklists, connect,
         files::{MAX_UPLOAD_BYTES, owner_engagement, store_screenshot},
+        report,
     },
     model::EvidenceOwner,
     shell,
@@ -24,9 +27,9 @@ use rfwt_app::{
 
 /// Router state: Leptos options for rendering plus the app's database and file store.
 #[derive(Clone)]
-struct ServerState {
+pub(crate) struct ServerState {
     leptos: LeptosOptions,
-    app: AppState,
+    pub(crate) app: AppState,
 }
 
 impl axum::extract::FromRef<ServerState> for LeptosOptions {
@@ -67,6 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app: app.clone(),
     };
 
+    let fallback_app = app.clone();
     let router = Router::new()
         // Headroom over the file limit for the other form fields and multipart framing.
         .route(
@@ -80,17 +84,76 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(engagement_checklist_csv),
         )
         .route("/checklists/{id}/csv", get(template_csv))
-        .leptos_routes_with_context(&state, routes, move || provide_context(app.clone()), {
-            let leptos_options = leptos_options.clone();
-            move || shell(leptos_options.clone())
-        })
-        .fallback(leptos_axum::file_and_error_handler::<ServerState, _>(shell))
+        .route("/engagements/{id}/activity/csv", get(activity_csv))
+        .route("/engagements/{id}/oplog/csv", get(oplog_csv))
+        .route("/engagements/{id}/report.md", get(report_markdown))
+        .route("/engagements/{id}/export.json", get(export_json))
+        .merge(api_routes::router())
+        .leptos_routes_with_context(
+            &state,
+            routes,
+            move || {
+                provide_context(app.clone());
+                // Per-request nonce for the page CSP (see backend::security).
+                leptos::nonce::provide_nonce();
+            },
+            {
+                let leptos_options = leptos_options.clone();
+                move || shell(leptos_options.clone())
+            },
+        )
+        // Unknown URLs render the app's not-found page: same context and nonce.
+        .fallback(leptos_axum::file_and_error_handler_with_context::<
+            ServerState,
+            _,
+        >(
+            {
+                let app = fallback_app;
+                move || {
+                    provide_context(app.clone());
+                    leptos::nonce::provide_nonce();
+                }
+            },
+            shell,
+        ))
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("listening on http://{addr}");
     axum::serve(listener, router.into_make_service()).await?;
     Ok(())
+}
+
+/// Baseline security headers on every response. Pages set their own nonce CSP;
+/// anything else (server functions, files, CSV) gets a deny-all policy.
+async fn security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    for (name, value) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+        (
+            header::HeaderName::from_static("cross-origin-opener-policy"),
+            "same-origin",
+        ),
+        (
+            header::HeaderName::from_static("permissions-policy"),
+            "camera=(), microphone=(), geolocation=()",
+        ),
+    ] {
+        h.entry(name).or_insert(HeaderValue::from_static(value));
+    }
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'",
+        ));
+    response
 }
 
 /// `POST /upload`: multipart screenshot upload from a finding or a checklist item.
@@ -171,8 +234,22 @@ async fn upload(
         &bytes,
     )
     .await;
+    if let Ok(digest) = &result {
+        let owner_label = activity::owner_label(&app.pool, owner)
+            .await
+            .unwrap_or_default();
+        let summary = activity::describe_evidence("screenshot", title.trim(), &owner_label, digest);
+        let _ = activity::record(
+            &app.pool,
+            engagement_id,
+            &user,
+            "evidence.added",
+            format!("Uploaded {summary}"),
+        )
+        .await;
+    }
     back(match result {
-        Ok(()) => "ok",
+        Ok(_) => "ok",
         Err(AppError::Invalid(msg)) => match msg.as_str() {
             m if m.starts_with("Only ") => "type",
             m if m.starts_with("File is larger") => "size",
@@ -185,12 +262,19 @@ async fn upload(
 
 /// A CSV download: UTF-8 with a byte order mark so spreadsheets read non-ASCII correctly.
 fn csv_download(file_name: &str, csv: String) -> Response {
+    // The byte-order mark makes spreadsheet apps read the file as UTF-8.
+    download(
+        "text/csv; charset=utf-8",
+        file_name,
+        format!("\u{feff}{csv}"),
+    )
+}
+
+/// A private, uncached attachment.
+fn download(content_type: &'static str, file_name: &str, body: String) -> Response {
     (
         [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/csv; charset=utf-8"),
-            ),
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             (
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_str(&attachment_header(0, file_name))
@@ -205,7 +289,7 @@ fn csv_download(file_name: &str, csv: String) -> Response {
                 HeaderValue::from_static("nosniff"),
             ),
         ],
-        format!("\u{feff}{csv}"),
+        body,
     )
         .into_response()
 }
@@ -247,7 +331,141 @@ async fn engagement_checklist_csv(
             .fetch_one(&app.pool)
             .await?;
         let csv = checklists::engagement_csv(&app.pool, id).await?;
+        activity::record(
+            &app.pool,
+            id,
+            &user,
+            "export.checklist",
+            "Exported the checklist results (CSV)",
+        )
+        .await?;
         Ok::<_, AppError>(csv_download(&format!("{}-checklist.csv", slug(&name)), csv))
+    }
+    .await;
+    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+/// `GET /engagements/{id}/activity/csv`: the activity log, for members only.
+/// The export itself is logged.
+async fn activity_csv(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let app = &state.app;
+        let user = user_from_headers(&app.pool, &headers)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        authorize(&app.pool, &user, id, Need::Read).await?;
+        let (name,): (String,) = sqlx::query_as("SELECT name FROM engagements WHERE id = ?")
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await?;
+        activity::record(
+            &app.pool,
+            id,
+            &user,
+            "export.activity",
+            "Exported the activity log (CSV)",
+        )
+        .await?;
+        let csv = activity::csv(&app.pool, id).await?;
+        Ok::<_, AppError>(csv_download(&format!("{}-activity.csv", slug(&name)), csv))
+    }
+    .await;
+    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+/// `GET /engagements/{id}/report.md`: a Markdown report draft, for members.
+async fn report_markdown(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::Markdown).await
+}
+
+/// `GET /engagements/{id}/export.json`: everything a report is built from.
+async fn export_json(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::Json).await
+}
+
+enum Export {
+    Json,
+    Markdown,
+}
+
+/// Engagement exports for members. Both include evidence, so both are logged.
+async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Export) -> Response {
+    let result = async {
+        let app = &state.app;
+        let user = user_from_headers(&app.pool, headers)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        authorize(&app.pool, &user, id, Need::Read).await?;
+        let data = report::collect(&app.pool, id).await?;
+        let name = slug(&data.engagement.name);
+        let (action, summary, response) = match format {
+            Export::Json => (
+                "export.json",
+                "Exported the engagement (JSON)",
+                download(
+                    "application/json",
+                    &format!("{name}-export.json"),
+                    report::json(&data)?,
+                ),
+            ),
+            Export::Markdown => (
+                "export.report",
+                "Exported a report draft (Markdown)",
+                download(
+                    "text/markdown; charset=utf-8",
+                    &format!("{name}-report.md"),
+                    report::markdown(&data),
+                ),
+            ),
+        };
+        activity::record(&app.pool, id, &user, action, summary).await?;
+        Ok::<_, AppError>(response)
+    }
+    .await;
+    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+/// `GET /engagements/{id}/oplog/csv`: the operation log, for members only.
+async fn oplog_csv(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let app = &state.app;
+        let user = user_from_headers(&app.pool, &headers)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        authorize(&app.pool, &user, id, Need::Read).await?;
+        let (name,): (String,) = sqlx::query_as("SELECT name FROM engagements WHERE id = ?")
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await?;
+        activity::record(
+            &app.pool,
+            id,
+            &user,
+            "export.oplog",
+            "Exported the operation log (CSV)",
+        )
+        .await?;
+        let csv = rfwt_app::backend::oplog::csv(&app.pool, id).await?;
+        Ok::<_, AppError>(csv_download(
+            &format!("{}-operation-log.csv", slug(&name)),
+            csv,
+        ))
     }
     .await;
     result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
@@ -371,6 +589,17 @@ async fn serve_file(
     // Stored names are server-generated hex; anything else is never opened.
     if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AppError::NotFound);
+    }
+    if disposition == Disposition::Download {
+        let label = activity::evidence_label(&app.pool, id).await?;
+        activity::record(
+            &app.pool,
+            engagement_id,
+            &user,
+            "evidence.downloaded",
+            format!("Downloaded {label}"),
+        )
+        .await?;
     }
     let bytes = tokio::fs::read(app.files_dir.join(&file_name)).await?;
     let mime = HeaderValue::from_str(&mime).map_err(|_| AppError::Internal)?;

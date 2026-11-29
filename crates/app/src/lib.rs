@@ -1,9 +1,11 @@
 //! UI shared by the server (SSR) and the browser (WASM hydration), plus the
 //! server functions it calls.
+#![recursion_limit = "256"]
 
 pub mod api;
 #[cfg(feature = "ssr")]
 pub mod backend;
+pub mod cvss;
 pub mod model;
 mod pages;
 
@@ -19,18 +21,25 @@ use leptos_router::{
 use api::{Login, Logout, get_current_user};
 use model::CurrentUser;
 use pages::{
-    AiAccessPage, ChecklistPage, ChecklistsPage, EngagementsPage, FindingPage, FindingsPage,
-    GroupsPage, LoginPage, MembersPage, NotFound, OverviewPage, UsersPage,
+    AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage,
+    EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage, LibraryPage,
+    LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SidebarUser, UsersPage,
 };
 
 /// The HTML document the server renders around [`App`].
 pub fn shell(options: LeptosOptions) -> impl IntoView {
+    #[cfg(feature = "ssr")]
+    backend::security::set_page_csp();
     view! {
         <!DOCTYPE html>
         <html lang="en">
             <head>
                 <meta charset="utf-8"/>
-                <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+                // Browser chrome matches the page ground in each theme. Plain tags:
+                // leptos_meta's <Meta> has no `media` prop.
+                <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b1120"/>
+                <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7fa"/>
                 <AutoReload options=options.clone()/>
                 <HydrationScripts options/>
                 <MetaTags/>
@@ -77,15 +86,26 @@ pub fn App() -> impl IntoView {
                 // Async SSR so sign-in redirects and 404s set real HTTP status codes.
                 <ParentRoute path=path!("") view=Workspace ssr=SsrMode::Async>
                     <Route path=path!("") view=EngagementsPage/>
-                    <Route path=path!("engagements/:id") view=OverviewPage/>
-                    <Route path=path!("engagements/:id/findings") view=FindingsPage/>
-                    <Route path=path!("engagements/:id/findings/:fid") view=FindingPage/>
-                    <Route path=path!("engagements/:id/checklist") view=ChecklistPage/>
-                    <Route path=path!("engagements/:id/members") view=MembersPage/>
-                    <Route path=path!("admin/users") view=UsersPage/>
-                    <Route path=path!("admin/groups") view=GroupsPage/>
-                    <Route path=path!("admin/checklists") view=ChecklistsPage/>
-                    <Route path=path!("ai-access") view=AiAccessPage/>
+                    // Engagement pages share one engagement load and role bar (ADR-0001).
+                    <ParentRoute path=path!("engagements/:id") view=EngagementLayout>
+                        <Route path=path!("") view=OverviewPage/>
+                        <Route path=path!("findings") view=FindingsPage/>
+                        <Route path=path!("findings/:fid") view=FindingPage/>
+                        <Route path=path!("checklist") view=ChecklistPage/>
+                        <Route path=path!("members") view=MembersPage/>
+                        <Route path=path!("oplog") view=OplogPage/>
+                        <Route path=path!("activity") view=ActivityPage/>
+                    </ParentRoute>
+                    // Admin pages render for administrators only (ADR-0001).
+                    <ParentRoute path=path!("admin") view=AdminLayout>
+                        <Route path=path!("users") view=UsersPage/>
+                        <Route path=path!("groups") view=GroupsPage/>
+                        <Route path=path!("checklists") view=ChecklistsPage/>
+                        <Route path=path!("library") view=LibraryPage/>
+                        <Route path=path!("api") view=ApiPage/>
+                    </ParentRoute>
+                    <Route path=path!("ai-access") view=|| view! { <Redirect path="/admin/api"/> }/>
+                    <Route path=path!("account") view=AccountPage/>
                 </ParentRoute>
             </Routes>
         </Router>
@@ -106,7 +126,7 @@ fn Workspace() -> impl IntoView {
                         view! {
                             <div class="app">
                                 <Sidebar user=user/>
-                                <main id="main" class="content">
+                                <main id="main" class="content" tabindex="-1">
                                     <Outlet/>
                                 </main>
                             </div>
@@ -122,7 +142,6 @@ fn Workspace() -> impl IntoView {
 
 #[component]
 fn Sidebar(user: CurrentUser) -> impl IntoView {
-    let session = expect_context::<Session>();
     let location = use_location();
     // Engagement links appear while viewing an engagement.
     let engagement = Memo::new(move |_| {
@@ -133,10 +152,42 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
         })
     });
 
+    // Phones: the nav folds behind a Menu button and closes after navigating.
+    let menu_open = RwSignal::new(false);
+    let toggle_btn = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        location.pathname.track();
+        menu_open.set(false);
+    });
+
     view! {
-        <aside class="sidebar">
-            <a class="wordmark" href="/">"RFWT"</a>
-            <nav aria-label="Workspace">
+        <aside
+            class="sidebar"
+            class:menu-open=move || menu_open.get()
+            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                if ev.key() == "Escape" && menu_open.get() {
+                    menu_open.set(false);
+                    if let Some(btn) = toggle_btn.get() {
+                        let _ = btn.focus();
+                    }
+                }
+            }
+        >
+            <div class="sidebar-top">
+                <a class="wordmark" href="/" on:click=move |_| menu_open.set(false)>"RFWT"</a>
+                <button
+                    type="button"
+                    class="btn nav-toggle"
+                    node_ref=toggle_btn
+                    aria-controls="workspace-nav"
+                    aria-expanded=move || menu_open.get().to_string()
+                    on:click=move |_| menu_open.update(|o| *o = !*o)
+                >
+                    <span class="nav-toggle-icon" aria-hidden="true"></span>
+                    "Menu"
+                </button>
+            </div>
+            <nav id="workspace-nav" aria-label="Workspace" on:click=move |_| menu_open.set(false)>
                 <A href="/" exact=true>"Engagements"</A>
                 {move || {
                     engagement
@@ -148,31 +199,29 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                     <A href=format!("/engagements/{id}") exact=true>"Overview"</A>
                                     <A href=format!("/engagements/{id}/findings")>"Findings"</A>
                                     <A href=format!("/engagements/{id}/checklist")>"Checklist"</A>
+                                    <A href=format!("/engagements/{id}/oplog")>"Operation log"</A>
                                     <A href=format!("/engagements/{id}/members")>"Team"</A>
+                                    <A href=format!("/engagements/{id}/activity")>"Activity"</A>
                                 </div>
                             }
                         })
                 }}
-                <A href="/ai-access">"AI access"</A>
                 {user
                     .is_admin
                     .then(|| {
                         view! {
-                            <A href="/admin/users">"Users"</A>
-                            <A href="/admin/groups">"Groups"</A>
-                            <A href="/admin/checklists">"Checklists"</A>
+                            <div class="nav-group">
+                                <p class="nav-group-label">"Administration"</p>
+                                <A href="/admin/users">"Users"</A>
+                                <A href="/admin/groups">"Groups"</A>
+                                <A href="/admin/checklists">"Checklists"</A>
+                                <A href="/admin/library">"Finding library"</A>
+                                <A href="/admin/api">"API"</A>
+                            </div>
                         }
                     })}
             </nav>
-            <div class="sidebar-user">
-                <p>{user.display_name}</p>
-                <p class="muted mono">{user.username}</p>
-                <ActionForm action=session.logout>
-                    <button type="submit" class="btn small">
-                        "Sign out"
-                    </button>
-                </ActionForm>
-            </div>
+            <SidebarUser user=user/>
         </aside>
     }
 }

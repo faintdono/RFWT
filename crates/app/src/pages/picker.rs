@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use leptos::{ev::KeyboardEvent, prelude::*};
 
+use super::Avatar;
+
 use crate::{
     api::{search_for_engagement, search_users_for_group},
     model::{SearchHit, people_count},
@@ -33,6 +35,7 @@ pub fn PeoplePicker(
     label: &'static str,
 ) -> impl IntoView {
     let list_id = format!("{input_id}-list");
+    let status_id = format!("{input_id}-status");
     let option_id = {
         let input_id = input_id.clone();
         move |i: usize| format!("{input_id}-opt-{i}")
@@ -122,90 +125,115 @@ pub fn PeoplePicker(
         SearchScope::Group(_) => "Already in this group",
     };
 
+    // Search progress and result counts, outside the listbox so screen readers
+    // announce them (a listbox may only contain options).
+    let status = move || {
+        if !expanded() {
+            return String::new();
+        }
+        if let Some(e) = error() {
+            return super::err_text(&e);
+        }
+        let n = hits().len();
+        if n == 0 {
+            if searching() {
+                "Searching\u{2026}".to_owned()
+            } else {
+                format!("Nothing matches \u{201c}{}\u{201d}", text.get().trim())
+            }
+        } else if n == 1 {
+            "1 result".to_owned()
+        } else {
+            format!("{n} results")
+        }
+    };
+
     view! {
         <div class="picker">
             <label for=input_id.clone()>{label}</label>
-            <input
-                id=input_id
-                type="text"
-                role="combobox"
-                autocomplete="off"
-                spellcheck="false"
-                aria-autocomplete="list"
-                aria-controls=list_id.clone()
-                aria-expanded=move || expanded().to_string()
-                aria-activedescendant={
-                    let option_id = option_id.clone();
-                    move || (expanded() && !hits().is_empty()).then(|| option_id(active.get()))
-                }
-                placeholder=match scope {
-                    SearchScope::Engagement(_) => "Name, username or group",
-                    SearchScope::Group(_) => "Name or username",
-                }
-                prop:value=move || text.get()
-                on:input=on_input
-                on:keydown=on_keydown
-                on:focus=move |_| open.set(true)
-                on:blur=move |_| open.set(false)
-            />
-            <ul id=list_id class="picker-list" role="listbox" hidden=move || !expanded()>
-                {move || {
-                    let list = hits();
-                    if let Some(e) = error() {
-                        return view! { <li class="picker-note form-error">{super::err_text(&e)}</li> }
-                            .into_any();
+            <div class="picker-field">
+                <input
+                    id=input_id
+                    type="text"
+                    role="combobox"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-autocomplete="list"
+                    aria-controls=list_id.clone()
+                    aria-describedby=status_id.clone()
+                    aria-expanded=move || expanded().to_string()
+                    aria-activedescendant={
+                        let option_id = option_id.clone();
+                        move || (expanded() && !hits().is_empty()).then(|| option_id(active.get()))
                     }
-                    if list.is_empty() {
-                        let note = if searching() {
-                            "Searching".to_owned()
-                        } else {
-                            format!("Nothing matches \u{201c}{}\u{201d}", text.get().trim())
-                        };
-                        return view! { <li class="picker-note muted">{note}</li> }.into_any();
+                    placeholder=match scope {
+                        SearchScope::Engagement(_) => "Name, username or group\u{2026}",
+                        SearchScope::Group(_) => "Name or username\u{2026}",
                     }
-                    list.into_iter()
-                        .enumerate()
-                        .map(|(i, hit)| {
-                            let already = hit.already();
-                            let (title, detail) = match &hit {
-                                SearchHit::User { display_name, username, .. } => {
-                                    (display_name.clone(), username.clone())
-                                }
-                                SearchHit::Group { name, member_count, .. } => {
-                                    (name.clone(), format!("Group, {}", people_count(*member_count)))
-                                }
-                            };
-                            let is_group = matches!(hit, SearchHit::Group { .. });
-                            let initial = title.chars().next().unwrap_or('?').to_uppercase().to_string();
-                            view! {
-                                <li
-                                    id=option_id(i)
-                                    role="option"
-                                    class="picker-option"
-                                    aria-selected=move || (active.get() == i).to_string()
-                                    aria-disabled=already.to_string()
-                                    on:mouseenter=move |_| active.set(i)
-                                    // mousedown, not click: picking before the input loses focus.
-                                    on:mousedown=move |ev| {
-                                        ev.prevent_default();
-                                        pick(hit.clone());
+                    prop:value=move || text.get()
+                    on:input=on_input
+                    on:keydown=on_keydown
+                    on:focus=move |_| open.set(true)
+                    on:blur=move |_| open.set(false)
+                />
+                <ul
+                    id=list_id
+                    class="picker-list"
+                    role="listbox"
+                    aria-label=label
+                    hidden=move || !expanded() || error().is_some() || hits().is_empty()
+                >
+                    {move || {
+                        hits()
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, hit)| {
+                                let already = hit.already();
+                                let (title, detail) = match &hit {
+                                    SearchHit::User { display_name, username, .. } => {
+                                        (display_name.clone(), username.clone())
                                     }
-                                >
-                                    <span class="picker-mark" data-group=is_group.to_string() aria-hidden="true">
-                                        {initial}
-                                    </span>
-                                    <span class="picker-text">
-                                        <span class="picker-title">{title}</span>
-                                        <span class=if is_group { "muted" } else { "muted mono" }>{detail}</span>
-                                    </span>
-                                    {already.then(|| view! { <span class="picker-already muted">{already_text}</span> })}
-                                </li>
-                            }
-                        })
-                        .collect_view()
-                        .into_any()
-                }}
-            </ul>
+                                    SearchHit::Group { name, member_count, .. } => {
+                                        (name.clone(), format!("Group, {}", people_count(*member_count)))
+                                    }
+                                };
+                                let is_group = matches!(hit, SearchHit::Group { .. });
+                                let avatar_name = title.clone();
+                                view! {
+                                    <li
+                                        id=option_id(i)
+                                        role="option"
+                                        class="picker-option"
+                                        aria-selected=move || (active.get() == i).to_string()
+                                        aria-disabled=already.to_string()
+                                        on:mouseenter=move |_| active.set(i)
+                                        // mousedown, not click: picking before the input loses focus.
+                                        on:mousedown=move |ev| {
+                                            ev.prevent_default();
+                                            pick(hit.clone());
+                                        }
+                                    >
+                                        <Avatar name=avatar_name group=is_group/>
+                                        <span class="picker-text">
+                                            <span class="picker-title">{title}</span>
+                                            <span class=if is_group { "muted" } else { "muted mono" }>{detail}</span>
+                                        </span>
+                                        {already.then(|| view! { <span class="picker-already muted">{already_text}</span> })}
+                                    </li>
+                                }
+                            })
+                            .collect_view()
+                    }}
+                </ul>
+            </div>
+            <p
+                id=status_id
+                class="picker-status muted"
+                class:form-error=move || error().is_some()
+                aria-live="polite"
+            >
+                {status}
+            </p>
         </div>
     }
 }

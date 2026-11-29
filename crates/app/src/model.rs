@@ -89,6 +89,59 @@ keyed_enum! {
     }
 }
 
+keyed_enum! {
+    /// Permission level of an API / MCP bearer token.
+    TokenScope {
+        Read => "read", "Read only";
+        ReadWrite => "read-write", "Read & write";
+    }
+}
+
+impl TokenScope {
+    pub fn can_write(self) -> bool {
+        self == TokenScope::ReadWrite
+    }
+}
+
+/// Summary of an API token shown on the administrator API page.
+/// The raw secret is never stored or returned here.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ApiTokenSummary {
+    pub id: i64,
+    pub name: String,
+    pub prefix: String,
+    pub scope: TokenScope,
+    pub engagement_id: Option<i64>,
+    pub engagement_name: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    /// UTC ISO 8601 expiry date/time, or `None` when the token does not expire.
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub is_expired: bool,
+}
+
+/// Returned once when an administrator creates a new API token.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CreatedApiToken {
+    pub id: i64,
+    pub name: String,
+    pub token: String,
+    pub prefix: String,
+    pub scope: TokenScope,
+    pub engagement_name: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+/// Lightweight engagement choice for administrator dropdowns (e.g. API token scope).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct EngagementOption {
+    pub id: i64,
+    pub name: String,
+    pub client: String,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CurrentUser {
     pub id: i64,
@@ -103,6 +156,7 @@ pub struct UserSummary {
     pub username: String,
     pub display_name: String,
     pub is_admin: bool,
+    pub disabled: bool,
     pub created_at: String,
 }
 
@@ -226,6 +280,8 @@ pub struct FindingSummary {
     pub checklist_ref: Option<String>,
     pub evidence_count: i64,
     pub updated_at: String,
+    /// CVSS 3.x base vector, empty when not scored.
+    pub cvss_vector: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -235,6 +291,12 @@ pub struct Finding {
     pub severity: Severity,
     pub target: String,
     pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    /// One reference per line (URLs, CWE, CVE).
+    pub refs: String,
+    /// CVSS 3.x base vector, empty when not scored.
+    pub cvss_vector: String,
     pub checklist_ref: Option<String>,
     /// Title of the linked checklist item on this engagement.
     pub checklist_title: Option<String>,
@@ -242,6 +304,19 @@ pub struct Finding {
     pub created_at: String,
     pub updated_at: String,
     pub evidence: Vec<Evidence>,
+}
+
+/// A reusable finding write-up from the library.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FindingTemplate {
+    pub id: i64,
+    pub title: String,
+    pub severity: Severity,
+    pub cvss_vector: String,
+    pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    pub refs: String,
 }
 
 /// What a piece of evidence proves: a finding, or a checklist item directly.
@@ -289,6 +364,37 @@ pub struct Evidence {
     pub sha256: String,
     pub created_by: String,
     pub created_at: String,
+}
+
+/// One action in an engagement's operation log.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct OplogEntry {
+    pub id: i64,
+    /// When the action happened, UTC ISO 8601.
+    pub at: String,
+    pub operator_id: Option<i64>,
+    pub operator: String,
+    pub source: String,
+    pub destination: String,
+    pub user_context: String,
+    pub tool: String,
+    pub command: String,
+    pub output: String,
+    pub note: String,
+    /// (finding id, title) when linked.
+    pub finding: Option<(i64, String)>,
+}
+
+/// One line of an engagement's activity log.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ActivityEntry {
+    pub id: i64,
+    /// UTC, ISO 8601 (e.g. 2026-11-28T09:14:03Z).
+    pub at: String,
+    pub actor: String,
+    /// Machine-readable, e.g. `evidence.added`.
+    pub action: String,
+    pub summary: String,
 }
 
 /// One item on an engagement's checklist, with its testing state.

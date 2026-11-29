@@ -2,9 +2,9 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::{
-    ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
+    Avatar, ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
     picker::{PeoplePicker, SearchScope},
-    use_id, with_id,
+    use_engagement, use_id, with_id,
 };
 use crate::{
     api::*,
@@ -19,7 +19,7 @@ pub fn MembersPage() -> impl IntoView {
     let set_role = ServerAction::<SetMemberRole>::new();
     let remove = ServerAction::<RemoveMember>::new();
     let add_group = ServerAction::<AddGroupToEngagement>::new();
-    let engagement = Resource::new(move || id.get(), |id| with_id(id, get_engagement));
+    let engagement = use_engagement();
     let members = Resource::new(
         move || {
             (
@@ -44,11 +44,17 @@ pub fn MembersPage() -> impl IntoView {
                     };
                     let eid = e.id;
                     let manage = e.role.can_manage();
+                    let member_total = members.len();
                     view! {
-                        <Title text=format!("Members | {} | RFWT", e.name)/>
+                        <Title text=format!("Team | {} | RFWT", e.name)/>
                         <header class="page-header">
-                            <h1>"Team and roles"</h1>
-                            <p class="muted">{e.name.clone()}</p>
+                            <div class="page-title">
+                                <h1>"Team and roles"</h1>
+                                <p class="page-meta">
+                                    <span class="num">{member_total}</span>
+                                    {if member_total == 1 { " member" } else { " members" }}
+                                </p>
+                            </div>
                         </header>
                         <dl class="role-legend">
                             <div>
@@ -66,8 +72,8 @@ pub fn MembersPage() -> impl IntoView {
                         </dl>
                         {form_status(set_role.value(), None)}
                         {form_status(remove.value(), None)}
-                        <div class="table-wrap">
-                            <table class="data-table">
+                        <div class="table-wrap" tabindex="0" role="region" aria-label="Team members">
+                            <table class="data-table team-table">
                                 <thead>
                                     <tr>
                                         <th scope="col">"Name"</th>
@@ -82,14 +88,20 @@ pub fn MembersPage() -> impl IntoView {
                                         .map(|m| {
                                             let you = m.user_id == me.id;
                                             let select_id = format!("role-{}", m.user_id);
+                                            let remove_label = format!("Remove {} from the engagement", m.display_name);
                                             view! {
                                                 <tr>
-                                                    <th scope="row">
-                                                        {m.display_name.clone()}
-                                                        {you.then(|| view! { <span class="muted">" (you)"</span> })}
+                                                    <th scope="row" class="cell-member">
+                                                        <span class="member-name">
+                                                            <Avatar name=m.display_name.clone()/>
+                                                            <span>
+                                                                {m.display_name.clone()}
+                                                                {you.then(|| view! { <span class="muted">" (you)"</span> })}
+                                                            </span>
+                                                        </span>
                                                     </th>
-                                                    <td class="mono muted">{m.username.clone()}</td>
-                                                    <td>
+                                                    <td class="mono muted cell-username" data-label="Username">{m.username.clone()}</td>
+                                                    <td class="cell-role" data-label="Role">
                                                         {if manage {
                                                             view! {
                                                                 <label class="visually-hidden" for=select_id.clone()>
@@ -127,8 +139,8 @@ pub fn MembersPage() -> impl IntoView {
                                                     {manage
                                                         .then(|| {
                                                             view! {
-                                                                <td class="num">
-                                                                    <ConfirmDelete label="Remove">
+                                                                <td class="num row-actions team-actions">
+                                                                    <ConfirmDelete label="Remove" aria_label=remove_label>
                                                                         <ActionForm action=remove>
                                                                             <input type="hidden" name="id" value=eid/>
                                                                             <input type="hidden" name="user_id" value=m.user_id/>
@@ -240,8 +252,10 @@ fn AddMembers(
                                 format!("Group, {}. Adds who is in it now.", people_count(*member_count))
                             }
                         };
+                        let is_group = matches!(hit, SearchHit::Group { .. });
                         view! {
                             <div class="picked">
+                                <Avatar name=hit.name().to_owned() group=is_group/>
                                 <div class="picked-who">
                                     <strong>{hit.name().to_owned()}</strong>
                                     <span class="muted">{detail}</span>

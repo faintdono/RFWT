@@ -48,6 +48,13 @@ async fn checklist_ref(
         .ok_or_else(|| AppError::invalid("That checklist item is not on this engagement."))
 }
 
+/// A finding score vector (CVSS 3.x, Risk Matrix, OWASP Risk, or DREAD):
+/// empty, or valid and normalised to its canonical form.
+#[cfg(feature = "ssr")]
+fn cvss(value: &str) -> Result<String, AppError> {
+    crate::cvss::normalize(value).map_err(|e| AppError::invalid(format!("Score vector: {e}")))
+}
+
 // Session ----------------------------------------------------------------
 
 #[server]
@@ -59,15 +66,30 @@ pub async fn get_current_user() -> Result<Option<CurrentUser>, ServerFnError> {
 pub async fn login(username: String, password: String) -> Result<(), ServerFnError> {
     run(async move {
         let state = backend::state()?;
-        let row: Option<(i64, String)> =
-            sqlx::query_as("SELECT id, password_hash FROM users WHERE username = ?")
-                .bind(username.trim())
+        let username = username.trim();
+        if let Some(minutes) = backend::security::locked_for(&state.pool, username).await? {
+            return Err(AppError::invalid(format!(
+                "Too many failed sign-ins for this account. Try again in {minutes} min."
+            )));
+        }
+        let row: Option<(i64, String, bool)> =
+            sqlx::query_as("SELECT id, password_hash, disabled FROM users WHERE username = ?")
+                .bind(username)
                 .fetch_optional(&state.pool)
                 .await?;
-        let (id, hash) = row.map_or((None, None), |(id, h)| (Some(id), Some(h)));
+        let (id, hash, disabled) =
+            row.map_or((None, None, false), |(id, h, d)| (Some(id), Some(h), d));
         if !auth::verify_password(password, hash).await {
+            backend::security::record_failure(&state.pool, username).await?;
             return Err(AppError::invalid("Wrong username or password."));
         }
+        // Checked after the password, so only the account holder learns this.
+        if disabled {
+            return Err(AppError::invalid(
+                "This account is disabled. Ask an administrator to enable it.",
+            ));
+        }
+        backend::security::clear_failures(&state.pool, username).await?;
         let cookie = auth::create_session(&state.pool, id.ok_or(AppError::Internal)?).await?;
         set_cookie(&cookie)?;
         leptos_axum::redirect("/");
@@ -103,19 +125,20 @@ fn set_cookie(value: &str) -> Result<(), AppError> {
 pub async fn list_users() -> Result<Vec<UserSummary>, ServerFnError> {
     run(async {
         let (state, _) = auth::require_admin().await?;
-        let rows: Vec<(i64, String, String, bool, String)> = sqlx::query_as(
-            "SELECT id, username, display_name, is_admin, created_at FROM users ORDER BY username",
+        let rows: Vec<(i64, String, String, bool, bool, String)> = sqlx::query_as(
+            "SELECT id, username, display_name, is_admin, disabled, created_at FROM users ORDER BY username",
         )
         .fetch_all(&state.pool)
         .await?;
         Ok(rows
             .into_iter()
             .map(
-                |(id, username, display_name, is_admin, created_at)| UserSummary {
+                |(id, username, display_name, is_admin, disabled, created_at)| UserSummary {
                     id,
                     username,
                     display_name,
                     is_admin,
+                    disabled,
                     created_at,
                 },
             )
@@ -153,6 +176,88 @@ pub async fn create_user(
                 e.into()
             }
         })?;
+        Ok(())
+    })
+    .await
+}
+
+/// Sets a new password for someone who lost theirs, and signs them out
+/// everywhere. Administrators only.
+#[server]
+pub async fn reset_password(user_id: i64, password: String) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        auth::validate_password(&password)?;
+        let hash = auth::hash_password(password).await?;
+        let username: Option<(String,)> =
+            sqlx::query_as("UPDATE users SET password_hash = ? WHERE id = ? RETURNING username")
+                .bind(hash)
+                .bind(user_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        let (username,) = username.ok_or(AppError::NotFound)?;
+        auth::revoke_sessions(&state.pool, user_id, None).await?;
+        backend::security::clear_failures(&state.pool, &username).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Disables or re-enables an account. Disabling signs the user out everywhere.
+/// Administrators cannot disable themselves, so one administrator always remains.
+#[server]
+pub async fn set_user_disabled(user_id: i64, disabled: bool) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, me) = auth::require_admin().await?;
+        if disabled && user_id == me.id {
+            return Err(AppError::invalid("You cannot disable your own account."));
+        }
+        let done = sqlx::query("UPDATE users SET disabled = ? WHERE id = ?")
+            .bind(disabled)
+            .bind(user_id)
+            .execute(&state.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::NotFound);
+        }
+        if disabled {
+            auth::revoke_sessions(&state.pool, user_id, None).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+// Your account --------------------------------------------------------------
+
+/// Changes your own password. Other sessions are signed out; this one stays.
+#[server]
+pub async fn change_password(
+    current: String,
+    password: String,
+    confirm: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, me) = auth::require_user().await?;
+        let (hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
+            .bind(me.id)
+            .fetch_one(&state.pool)
+            .await?;
+        if !auth::verify_password(current, Some(hash)).await {
+            return Err(AppError::invalid("Your current password is not right."));
+        }
+        if password != confirm {
+            return Err(AppError::invalid("The new passwords do not match."));
+        }
+        auth::validate_password(&password)?;
+        let hash = auth::hash_password(password).await?;
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(hash)
+            .bind(me.id)
+            .execute(&state.pool)
+            .await?;
+        let headers = auth::request_headers().await?;
+        auth::revoke_sessions(&state.pool, me.id, Some(&headers)).await?;
         Ok(())
     })
     .await
@@ -292,9 +397,21 @@ type EngagementRow = (
     String,
     i64,
 );
-/// id, title, severity, target, checklist_ref, evidence count, updated_at
+/// id, title, severity, target, checklist_ref, evidence count, updated_at, cvss_vector
 #[cfg(feature = "ssr")]
-type FindingRow = (i64, String, String, String, Option<String>, i64, String);
+type FindingRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    String,
+    String,
+);
+/// id, title, severity, cvss_vector, description, impact, remediation, refs
+#[cfg(feature = "ssr")]
+type TemplateRow = (i64, String, String, String, String, String, String, String);
 /// id, kind, title, body, body2, original_name, sha256, author, created_at
 #[cfg(feature = "ssr")]
 type EvidenceRow = (
@@ -422,6 +539,14 @@ pub async fn create_engagement(
             backend::checklists::copy_template(&mut tx, id, template_id).await?;
         }
         tx.commit().await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "engagement.created",
+            format!("Created the engagement {}", name.trim()),
+        )
+        .await?;
         leptos_axum::redirect(&format!("/engagements/{id}"));
         Ok(())
     })
@@ -490,6 +615,14 @@ pub async fn update_engagement(
         .bind(id)
         .execute(&state.pool)
         .await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "engagement.updated",
+            "Updated the engagement details",
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -545,6 +678,18 @@ pub async fn add_member(id: i64, username: String, role: String) -> Result<(), S
                     e.into()
                 }
             })?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "member.added",
+            format!(
+                "Added {} as {}",
+                backend::activity::user_name(&state.pool, target).await?,
+                role.label()
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -592,6 +737,18 @@ pub async fn set_member_role(id: i64, user_id: i64, role: String) -> Result<(), 
             return Err(AppError::NotFound);
         }
         tx.commit().await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "member.role",
+            format!(
+                "Changed {}'s role to {}",
+                backend::activity::user_name(&state.pool, user_id).await?,
+                role.label()
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -610,6 +767,17 @@ pub async fn remove_member(id: i64, user_id: i64) -> Result<(), ServerFnError> {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "member.removed",
+            format!(
+                "Removed {} from the engagement",
+                backend::activity::user_name(&state.pool, user_id).await?
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -652,6 +820,19 @@ pub async fn add_group_to_engagement(
         .await?
         .rows_affected() as i64;
         tx.commit().await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "member.group_added",
+            format!(
+                "Added group {} as {} ({} people added)",
+                backend::activity::group_name(&state.pool, group_id).await?,
+                role.label(),
+                added
+            ),
+        )
+        .await?;
         Ok(GroupAdded {
             added,
             already_members: size - added,
@@ -792,7 +973,7 @@ pub async fn list_findings(id: i64) -> Result<Vec<FindingSummary>, ServerFnError
         auth::authorize(&state.pool, &user, id, Need::Read).await?;
         let rows: Vec<FindingRow> = sqlx::query_as(
             "SELECT f.id, f.title, f.severity, f.target, f.checklist_ref,
-                    (SELECT COUNT(*) FROM evidence v WHERE v.finding_id = f.id), f.updated_at
+                    (SELECT COUNT(*) FROM evidence v WHERE v.finding_id = f.id), f.updated_at, f.cvss_vector
              FROM findings f WHERE f.engagement_id = ?
              ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
                       WHEN 'low' THEN 3 ELSE 4 END, f.updated_at DESC",
@@ -802,7 +983,7 @@ pub async fn list_findings(id: i64) -> Result<Vec<FindingSummary>, ServerFnError
         .await?;
         rows.into_iter()
             .map(
-                |(id, title, severity, target, checklist_ref, evidence_count, updated_at)| {
+                |(id, title, severity, target, checklist_ref, evidence_count, updated_at, cvss_vector)| {
                     Ok(FindingSummary {
                         id,
                         title,
@@ -811,6 +992,7 @@ pub async fn list_findings(id: i64) -> Result<Vec<FindingSummary>, ServerFnError
                         checklist_ref,
                         evidence_count,
                         updated_at,
+                        cvss_vector,
                     })
                 },
             )
@@ -856,6 +1038,11 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
         .bind(id)
         .fetch_one(&state.pool)
         .await?;
+        let (impact, remediation, refs, cvss_vector): (String, String, String, String) =
+            sqlx::query_as("SELECT impact, remediation, refs, cvss_vector FROM findings WHERE id = ?")
+                .bind(finding_id)
+                .fetch_one(&state.pool)
+                .await?;
         let rows: Vec<EvidenceRow> = sqlx::query_as(
             "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256,
                         u.display_name, v.created_at
@@ -875,6 +1062,10 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             severity: parse("severity", &severity, Severity::from_key)?,
             target,
             description,
+            impact,
+            remediation,
+            refs,
+            cvss_vector,
             checklist_ref,
             checklist_title,
             created_by,
@@ -893,25 +1084,35 @@ pub async fn create_finding(
     severity: String,
     target: String,
     description: String,
+    impact: String,
+    remediation: String,
+    refs: String,
+    cvss_vector: String,
     checklist_ref: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         let (finding_id,): (i64,) = sqlx::query_as(
-            "INSERT INTO findings (engagement_id, title, severity, target, description, checklist_ref, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO findings (engagement_id, title, severity, target, description, impact, remediation,
+                                   refs, cvss_vector, checklist_ref, created_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(id)
         .bind(required("Title", &title, 300)?)
         .bind(parse("severity", &severity, Severity::from_key)?.key())
         .bind(limit("Target", target.trim(), 2_000)?)
         .bind(limit("Description", &description, 100_000)?)
+        .bind(limit("Impact", &impact, 50_000)?)
+        .bind(limit("Remediation", &remediation, 50_000)?)
+        .bind(limit("References", refs.trim(), 10_000)?)
+        .bind(cvss(&cvss_vector)?)
         .bind(self::checklist_ref(&state.pool, id, &checklist_ref).await?)
         .bind(user.id)
         .fetch_one(&state.pool)
         .await?;
         leptos_axum::redirect(&format!("/engagements/{id}/findings/{finding_id}"));
+        backend::activity::record(&state.pool, id, &user, "finding.created", format!("Created finding \"{}\"", title.trim())).await?;
         Ok(())
     })
     .await
@@ -925,13 +1126,18 @@ pub async fn update_finding(
     severity: String,
     target: String,
     description: String,
+    impact: String,
+    remediation: String,
+    refs: String,
+    cvss_vector: String,
     checklist_ref: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         let done = sqlx::query(
-            "UPDATE findings SET title = ?, severity = ?, target = ?, description = ?, checklist_ref = ?,
+            "UPDATE findings SET title = ?, severity = ?, target = ?, description = ?, impact = ?,
+                    remediation = ?, refs = ?, cvss_vector = ?, checklist_ref = ?,
                     updated_at = strftime('%Y-%m-%d %H:%M', 'now')
              WHERE id = ? AND engagement_id = ?",
         )
@@ -939,6 +1145,10 @@ pub async fn update_finding(
         .bind(parse("severity", &severity, Severity::from_key)?.key())
         .bind(limit("Target", target.trim(), 2_000)?)
         .bind(limit("Description", &description, 100_000)?)
+        .bind(limit("Impact", &impact, 50_000)?)
+        .bind(limit("Remediation", &remediation, 50_000)?)
+        .bind(limit("References", refs.trim(), 10_000)?)
+        .bind(cvss(&cvss_vector)?)
         .bind(self::checklist_ref(&state.pool, id, &checklist_ref).await?)
         .bind(finding_id)
         .bind(id)
@@ -947,6 +1157,14 @@ pub async fn update_finding(
         if done.rows_affected() == 0 {
             return Err(AppError::NotFound);
         }
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "finding.updated",
+            format!("Updated finding \"{}\"", title.trim()),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -957,6 +1175,7 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let label = backend::activity::finding_title(&state.pool, finding_id).await?;
         let mut tx = state.pool.begin().await?;
         let files: Vec<(String,)> = sqlx::query_as(
             "SELECT v.file_name FROM evidence v JOIN findings f ON f.id = v.finding_id
@@ -977,6 +1196,14 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
         tx.commit().await?;
         backend::files::remove(&state.files_dir, files.into_iter().map(|(f,)| f)).await;
         leptos_axum::redirect(&format!("/engagements/{id}/findings"));
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "finding.deleted",
+            format!("Deleted finding {label} and its evidence"),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -1023,6 +1250,7 @@ pub async fn add_text_evidence(
             return Err(AppError::invalid("Content is required."));
         }
         let digest = backend::files::sha256_hex(format!("{body}\n{body2}").as_bytes());
+        let summary = backend::activity::describe_evidence(kind.key(), title.trim(), &backend::activity::owner_label(&state.pool, owner).await?, &digest);
         let (finding_id, checklist_item_id) = backend::files::owner_columns(owner);
         sqlx::query(
             "INSERT INTO evidence (finding_id, checklist_item_id, kind, title, body, body2, sha256, created_by)
@@ -1038,6 +1266,7 @@ pub async fn add_text_evidence(
         .bind(user.id)
         .execute(&state.pool)
         .await?;
+        backend::activity::record(&state.pool, id, &user, "evidence.added", format!("Added {summary}")).await?;
         Ok(())
     })
     .await
@@ -1048,6 +1277,7 @@ pub async fn delete_evidence(id: i64, evidence_id: i64) -> Result<(), ServerFnEr
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let label = backend::activity::evidence_label(&state.pool, evidence_id).await?;
         let file: Option<(Option<String>,)> = sqlx::query_as(
             "DELETE FROM evidence WHERE id = ?1 AND (
                finding_id IN (SELECT id FROM findings WHERE engagement_id = ?2)
@@ -1060,6 +1290,14 @@ pub async fn delete_evidence(id: i64, evidence_id: i64) -> Result<(), ServerFnEr
         .await?;
         let (file,) = file.ok_or(AppError::NotFound)?;
         backend::files::remove(&state.files_dir, file).await;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "evidence.deleted",
+            format!("Deleted {label}"),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -1119,6 +1357,18 @@ pub async fn set_checklist_status(
         if done.rows_affected() == 0 {
             return Err(AppError::NotFound);
         }
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "checklist.status",
+            format!(
+                "Set {} to {}",
+                backend::activity::item_ref(&state.pool, item_id).await?,
+                status.label()
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -1144,6 +1394,17 @@ pub async fn set_checklist_note(id: i64, item_id: i64, note: String) -> Result<(
         if done.rows_affected() == 0 {
             return Err(AppError::NotFound);
         }
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "checklist.note",
+            format!(
+                "Updated the testing note on {}",
+                backend::activity::item_ref(&state.pool, item_id).await?
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -1198,6 +1459,17 @@ pub async fn add_checklist_comment(
             .bind(required("Comment", &body, 5_000)?)
             .execute(&state.pool)
             .await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "checklist.comment",
+            format!(
+                "Commented on {}",
+                backend::activity::item_ref(&state.pool, item_id).await?
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -1209,6 +1481,12 @@ pub async fn delete_checklist_comment(id: i64, comment_id: i64) -> Result<(), Se
     run(async move {
         let (state, user) = auth::require_user().await?;
         let role = auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let item: Option<(String,)> = sqlx::query_as(
+            "SELECT i.ref FROM checklist_comments c JOIN checklist_items i ON i.id = c.item_id WHERE c.id = ?",
+        )
+        .bind(comment_id)
+        .fetch_optional(&state.pool)
+        .await?;
         let (author,): (i64,) = sqlx::query_as(
             "SELECT c.user_id FROM checklist_comments c
              JOIN checklist_items i ON i.id = c.item_id
@@ -1225,6 +1503,7 @@ pub async fn delete_checklist_comment(id: i64, comment_id: i64) -> Result<(), Se
             .bind(comment_id)
             .execute(&state.pool)
             .await?;
+        backend::activity::record(&state.pool, id, &user, "checklist.comment_deleted", format!("Deleted a comment on {}", item.map(|(r,)| r).unwrap_or_default())).await?;
         Ok(())
     })
     .await
@@ -1300,7 +1579,339 @@ pub async fn add_checklist_to_engagement(id: i64, template_id: i64) -> Result<i6
         let mut tx = state.pool.begin().await?;
         let added = backend::checklists::copy_template(&mut tx, id, template_id).await?;
         tx.commit().await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "checklist.added",
+            format!(
+                "Added the checklist {} ({added} items)",
+                backend::activity::template_name(&state.pool, template_id).await?
+            ),
+        )
+        .await?;
         Ok(added)
+    })
+    .await
+}
+
+/// Removes one checklist (all items copied from `source`) from the engagement,
+/// with their notes, comments and evidence. Findings linked to those items stay
+/// but are unlinked. PMs only. Returns how many items were removed.
+#[server]
+pub async fn remove_checklist_from_engagement(
+    id: i64,
+    source: String,
+) -> Result<i64, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let mut tx = state.pool.begin().await?;
+        // Stored screenshots on these items, removed from disk after the commit.
+        let files: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT v.file_name FROM evidence v
+             JOIN checklist_items i ON i.id = v.checklist_item_id
+             WHERE i.engagement_id = ? AND i.source = ?",
+        )
+        .bind(id)
+        .bind(&source)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE findings SET checklist_ref = NULL
+             WHERE engagement_id = ?1 AND checklist_ref IN
+               (SELECT ref FROM checklist_items WHERE engagement_id = ?1 AND source = ?2)",
+        )
+        .bind(id)
+        .bind(&source)
+        .execute(&mut *tx)
+        .await?;
+        // Comments and item evidence go with the items (ON DELETE CASCADE).
+        let removed =
+            sqlx::query("DELETE FROM checklist_items WHERE engagement_id = ? AND source = ?")
+                .bind(id)
+                .bind(&source)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if removed == 0 {
+            return Err(AppError::NotFound);
+        }
+        tx.commit().await?;
+        backend::files::remove(&state.files_dir, files.into_iter().filter_map(|(f,)| f)).await;
+        backend::activity::record(&state.pool, id, &user, "checklist.removed", format!("Removed the checklist {source} ({removed} items, with their notes, comments and evidence)")).await?;
+        Ok(removed as i64)
+    })
+    .await
+}
+
+// Operation log ---------------------------------------------------------------
+
+#[server]
+pub async fn list_oplog(id: i64) -> Result<Vec<OplogEntry>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        backend::oplog::list(&state.pool, id).await
+    })
+    .await
+}
+
+/// Logs one action. `at` is UTC (blank = now); `finding_id` is empty or a
+/// finding on this engagement.
+#[server]
+pub async fn add_oplog_entry(
+    id: i64,
+    at: String,
+    source: String,
+    destination: String,
+    user_context: String,
+    tool: String,
+    command: String,
+    output: String,
+    note: String,
+    finding_id: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let at = backend::oplog::utc_time(&at)?;
+        let finding = match finding_id.trim() {
+            "" => None,
+            v => {
+                let fid: i64 = v.parse().map_err(|_| AppError::invalid("Unknown finding."))?;
+                let found: Option<(i64,)> =
+                    sqlx::query_as("SELECT id FROM findings WHERE id = ? AND engagement_id = ?")
+                        .bind(fid)
+                        .bind(id)
+                        .fetch_optional(&state.pool)
+                        .await?;
+                Some(found.ok_or_else(|| AppError::invalid("That finding is not on this engagement."))?.0)
+            }
+        };
+        let destination = limit("Destination", destination.trim(), 500)?;
+        sqlx::query(
+            "INSERT INTO oplog_entries (engagement_id, at, operator_id, operator, source, destination,
+                                        user_context, tool, command, output, note, finding_id)
+             VALUES (?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(at)
+        .bind(user.id)
+        .bind(&user.display_name)
+        .bind(limit("Source", source.trim(), 500)?)
+        .bind(&destination)
+        .bind(limit("User context", user_context.trim(), 200)?)
+        .bind(limit("Tool", tool.trim(), 100)?)
+        .bind(required("Command", &command, 20_000)?)
+        .bind(limit("Output", &output, 500_000)?)
+        .bind(limit("Note", note.trim(), 5_000)?)
+        .bind(finding)
+        .execute(&state.pool)
+        .await?;
+        let target = if destination.is_empty() { String::new() } else { format!(" against {destination}") };
+        backend::activity::record(&state.pool, id, &user, "oplog.added", format!("Logged an action{target}")).await?;
+        Ok(())
+    })
+    .await
+}
+
+/// The operator who logged an entry, or a PM, may delete it.
+#[server]
+pub async fn delete_oplog_entry(id: i64, entry_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        let role = auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let (operator_id, at, command): (Option<i64>, String, String) = sqlx::query_as(
+            "SELECT operator_id, at, command FROM oplog_entries WHERE id = ? AND engagement_id = ?",
+        )
+        .bind(entry_id)
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+        if operator_id != Some(user.id) && !role.can_manage() {
+            return Err(AppError::Forbidden);
+        }
+        sqlx::query("DELETE FROM oplog_entries WHERE id = ?")
+            .bind(entry_id)
+            .execute(&state.pool)
+            .await?;
+        let short: String = command
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect();
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            "oplog.deleted",
+            format!("Deleted the operation log entry from {at}: {short}"),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+// Finding library ------------------------------------------------------------
+
+/// Library entries, for starting a finding; any signed-in user may list them.
+#[server]
+pub async fn list_finding_templates() -> Result<Vec<FindingTemplate>, ServerFnError> {
+    run(async {
+        let (state, _) = auth::require_user().await?;
+        let rows: Vec<TemplateRow> = sqlx::query_as(
+            "SELECT id, title, severity, cvss_vector, description, impact, remediation, refs
+             FROM finding_templates ORDER BY title",
+        )
+        .fetch_all(&state.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(id, title, severity, cvss_vector, description, impact, remediation, refs)| {
+                    Ok(FindingTemplate {
+                        id,
+                        title,
+                        severity: parse("severity", &severity, Severity::from_key)?,
+                        cvss_vector,
+                        description,
+                        impact,
+                        remediation,
+                        refs,
+                    })
+                },
+            )
+            .collect()
+    })
+    .await
+}
+
+/// Creates a library entry, or replaces one when `template_id` is given. Admins only.
+#[server]
+pub async fn save_finding_template(
+    template_id: Option<i64>,
+    title: String,
+    severity: String,
+    cvss_vector: String,
+    description: String,
+    impact: String,
+    remediation: String,
+    refs: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        let title = required("Title", &title, 300)?;
+        let severity = parse("severity", &severity, Severity::from_key)?;
+        let vector = cvss(&cvss_vector)?;
+        let (description, impact, remediation, refs) = (
+            limit("Description", &description, 100_000)?,
+            limit("Impact", &impact, 50_000)?,
+            limit("Remediation", &remediation, 50_000)?,
+            limit("References", refs.trim(), 10_000)?,
+        );
+        let result = match template_id {
+            Some(tid) => sqlx::query(
+                "UPDATE finding_templates SET title = ?, severity = ?, cvss_vector = ?, description = ?,
+                        impact = ?, remediation = ?, refs = ?, updated_at = strftime('%Y-%m-%d %H:%M', 'now')
+                 WHERE id = ?",
+            )
+            .bind(&title)
+            .bind(severity.key())
+            .bind(&vector)
+            .bind(&description)
+            .bind(&impact)
+            .bind(&remediation)
+            .bind(&refs)
+            .bind(tid)
+            .execute(&state.pool)
+            .await
+            .map(|d| d.rows_affected()),
+            None => sqlx::query(
+                "INSERT INTO finding_templates (title, severity, cvss_vector, description, impact, remediation, refs)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&title)
+            .bind(severity.key())
+            .bind(&vector)
+            .bind(&description)
+            .bind(&impact)
+            .bind(&remediation)
+            .bind(&refs)
+            .execute(&state.pool)
+            .await
+            .map(|d| d.rows_affected()),
+        };
+        match result {
+            Ok(0) => Err(AppError::NotFound),
+            Ok(_) => Ok(()),
+            Err(e) if backend::is_unique_violation(&e) => {
+                Err(AppError::invalid("The library already has an entry with that title."))
+            }
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await
+}
+
+#[server]
+pub async fn delete_finding_template(template_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        let done = sqlx::query("DELETE FROM finding_templates WHERE id = ?")
+            .bind(template_id)
+            .execute(&state.pool)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::NotFound);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Copies a finding's write-up (not its evidence or target) into the library.
+/// Admins only, and only for engagements they can read.
+#[server]
+pub async fn add_finding_to_library(id: i64, finding_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_admin().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO finding_templates (title, severity, cvss_vector, description, impact, remediation, refs)
+             SELECT title, severity, cvss_vector, description, impact, remediation, refs
+             FROM findings WHERE id = ? AND engagement_id = ?",
+        )
+        .bind(finding_id)
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+        match inserted {
+            Ok(d) if d.rows_affected() == 0 => Err(AppError::NotFound),
+            Ok(_) => Ok(()),
+            Err(e) if backend::is_unique_violation(&e) => {
+                Err(AppError::invalid("The library already has an entry with that title."))
+            }
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await
+}
+
+// Activity ------------------------------------------------------------------
+
+/// The engagement's activity log, newest first; `before` pages to older entries.
+#[server]
+pub async fn list_activity(
+    id: i64,
+    before: Option<i64>,
+) -> Result<Vec<ActivityEntry>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        backend::activity::list(&state.pool, id, before, 100).await
     })
     .await
 }
@@ -1424,6 +2035,88 @@ pub async fn delete_checklist_template(template_id: i64) -> Result<(), ServerFnE
             return Err(AppError::NotFound);
         }
         Ok(())
+    })
+    .await
+}
+
+// API tokens (administrators) ------------------------------------------------
+
+#[server]
+pub async fn list_api_tokens() -> Result<Vec<ApiTokenSummary>, ServerFnError> {
+    run(async {
+        let (state, _) = auth::require_admin().await?;
+        backend::tokens::list(&state.pool).await
+    })
+    .await
+}
+
+#[server]
+pub async fn list_engagement_options() -> Result<Vec<EngagementOption>, ServerFnError> {
+    run(async {
+        let (state, _) = auth::require_admin().await?;
+        let rows: Vec<(i64, String, String)> =
+            sqlx::query_as("SELECT id, name, client FROM engagements ORDER BY id DESC")
+                .fetch_all(&state.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, client)| EngagementOption { id, name, client })
+            .collect())
+    })
+    .await
+}
+
+#[server]
+pub async fn create_api_token(
+    name: String,
+    scope: String,
+    engagement_id: String,
+    expires_in_days: String,
+) -> Result<CreatedApiToken, ServerFnError> {
+    run(async move {
+        let (state, admin) = auth::require_admin().await?;
+        let scope = parse("scope", &scope, TokenScope::from_key)?;
+        let engagement_id = match engagement_id.trim() {
+            "" => None,
+            v => Some(
+                v.parse::<i64>()
+                    .map_err(|_| AppError::invalid("Unknown engagement."))?,
+            ),
+        };
+        let expires_in_days = match expires_in_days.trim() {
+            "" | "0" => None,
+            v => Some(
+                v.parse::<i64>()
+                    .map_err(|_| AppError::invalid("Invalid expiration period."))?,
+            ),
+        };
+        backend::tokens::create(
+            &state.pool,
+            admin.id,
+            &name,
+            scope,
+            engagement_id,
+            expires_in_days,
+        )
+        .await
+    })
+    .await
+}
+
+#[server]
+pub async fn revoke_api_token(token_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        backend::tokens::revoke(&state.pool, token_id).await
+    })
+    .await
+}
+
+#[server]
+pub async fn delete_api_token(token_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        backend::tokens::delete(&state.pool, token_id).await
     })
     .await
 }

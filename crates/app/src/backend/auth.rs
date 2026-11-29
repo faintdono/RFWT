@@ -149,6 +149,25 @@ pub async fn delete_session(pool: &SqlitePool, headers: &HeaderMap) -> Result<()
     Ok(())
 }
 
+/// Ends a user's sessions, except the one making this request when `keep`
+/// holds its headers (changing your own password keeps you signed in here).
+pub async fn revoke_sessions(
+    pool: &SqlitePool,
+    user_id: i64,
+    keep: Option<&HeaderMap>,
+) -> Result<(), AppError> {
+    let keep = keep
+        .and_then(session_token)
+        .map(token_hash)
+        .unwrap_or_default();
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+        .bind(user_id)
+        .bind(keep)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn user_from_headers(
     pool: &SqlitePool,
     headers: &HeaderMap,
@@ -159,7 +178,7 @@ pub async fn user_from_headers(
     let row: Option<(i64, String, String, bool)> = sqlx::query_as(
         "SELECT u.id, u.username, u.display_name, u.is_admin
          FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.expires_at > ?",
+         WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
     )
     .bind(token_hash(token))
     .bind(now())
@@ -307,5 +326,134 @@ mod tests {
         assert!(verify_password("correct horse battery".into(), Some(hash.clone())).await);
         assert!(!verify_password("wrong".into(), Some(hash)).await);
         assert!(!verify_password("rfwt-dummy-password".into(), None).await);
+    }
+}
+
+/// Role rules and session revocation against a real (in-memory) database.
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    async fn pool() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    async fn user(pool: &SqlitePool, name: &str) -> CurrentUser {
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, 'x') RETURNING id",
+        )
+        .bind(name)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        CurrentUser {
+            id,
+            username: name.to_owned(),
+            display_name: name.to_owned(),
+            is_admin: false,
+        }
+    }
+
+    async fn engagement(pool: &SqlitePool) -> i64 {
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+             VALUES ('E', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn join(pool: &SqlitePool, engagement: i64, user: &CurrentUser, role: Role) {
+        sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, ?)")
+            .bind(engagement)
+            .bind(user.id)
+            .bind(role.key())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn cookie_headers(set_cookie: &str) -> HeaderMap {
+        let pair = set_cookie.split(';').next().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::COOKIE, pair.parse().unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn each_role_gets_exactly_its_rights() {
+        let pool = pool().await;
+        let e = engagement(&pool).await;
+        let other = engagement(&pool).await;
+        let pm = user(&pool, "pm").await;
+        let tester = user(&pool, "tester").await;
+        let viewer = user(&pool, "viewer").await;
+        let outsider = user(&pool, "outsider").await;
+        join(&pool, e, &pm, Role::Pm).await;
+        join(&pool, e, &tester, Role::Pentester).await;
+        join(&pool, e, &viewer, Role::Viewer).await;
+        join(&pool, other, &outsider, Role::Pm).await;
+
+        use AppError::{Forbidden, NotFound};
+        let expected: [(&CurrentUser, [Result<(), AppError>; 3]); 4] = [
+            (&pm, [Ok(()), Ok(()), Ok(())]),
+            (&tester, [Ok(()), Ok(()), Err(Forbidden)]),
+            (&viewer, [Ok(()), Err(Forbidden), Err(Forbidden)]),
+            // Not a member: hidden, even with the PM role somewhere else.
+            (&outsider, [Err(NotFound), Err(NotFound), Err(NotFound)]),
+        ];
+        for (who, results) in expected {
+            for (need, want) in [Need::Read, Need::Contribute, Need::Manage]
+                .into_iter()
+                .zip(results)
+            {
+                let got = authorize(&pool, who, e, need).await.map(|_| ());
+                assert_eq!(got, want, "{} needing {need:?}", who.username);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admins_are_not_members_by_default() {
+        let pool = pool().await;
+        let e = engagement(&pool).await;
+        let mut admin = user(&pool, "admin").await;
+        admin.is_admin = true;
+        assert_eq!(
+            authorize(&pool, &admin, e, Need::Read).await,
+            Err(AppError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_and_revoking_end_sessions() {
+        let pool = pool().await;
+        let alice = user(&pool, "alice").await;
+        let here = cookie_headers(&create_session(&pool, alice.id).await.unwrap());
+        let elsewhere = cookie_headers(&create_session(&pool, alice.id).await.unwrap());
+        assert!(user_from_headers(&pool, &here).await.unwrap().is_some());
+
+        // Changing your password keeps this session and ends the others.
+        revoke_sessions(&pool, alice.id, Some(&here)).await.unwrap();
+        assert!(user_from_headers(&pool, &here).await.unwrap().is_some());
+        assert!(
+            user_from_headers(&pool, &elsewhere)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A disabled account's remaining session stops working at once.
+        sqlx::query("UPDATE users SET disabled = 1 WHERE id = ?")
+            .bind(alice.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(user_from_headers(&pool, &here).await.unwrap().is_none());
     }
 }

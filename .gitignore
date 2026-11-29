@@ -5,3 +5,8 @@
 *.key
 /uploads/
 /evidence/
+
+# Local SQLite databases hold client evidence; never commit them.
+*.db
+*.db-shm
+*.db-wal

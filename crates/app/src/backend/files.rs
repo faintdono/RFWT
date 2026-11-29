@@ -53,6 +53,7 @@ fn random_name() -> Result<String, AppError> {
 
 /// Validates and stores an uploaded screenshot as evidence on a finding.
 /// The caller must already have authorized the user for the finding's engagement.
+/// Returns the file's SHA-256.
 pub async fn store_screenshot(
     pool: &SqlitePool,
     files_dir: &Path,
@@ -61,7 +62,7 @@ pub async fn store_screenshot(
     title: &str,
     original_name: &str,
     bytes: &[u8],
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     if bytes.is_empty() {
         return Err(AppError::invalid("Choose a file to upload."));
     }
@@ -72,6 +73,7 @@ pub async fn store_screenshot(
         .ok_or_else(|| AppError::invalid("Only PNG, JPEG, GIF and WebP images are accepted."))?;
     let title = super::required("Title", title, 300)?;
 
+    let digest = sha256_hex(bytes);
     let file_name = random_name()?;
     tokio::fs::create_dir_all(files_dir).await?;
     let path = files_dir.join(&file_name);
@@ -87,7 +89,7 @@ pub async fn store_screenshot(
     .bind(&file_name)
     .bind(display_name(original_name))
     .bind(mime)
-    .bind(sha256_hex(bytes))
+    .bind(&digest)
     .bind(user_id)
     .execute(pool)
     .await;
@@ -95,7 +97,7 @@ pub async fn store_screenshot(
         let _ = tokio::fs::remove_file(&path).await;
         return Err(e.into());
     }
-    Ok(())
+    Ok(digest)
 }
 
 /// (finding_id, checklist_item_id) column values for an owner.

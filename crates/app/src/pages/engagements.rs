@@ -1,10 +1,18 @@
+use std::f64::consts::{FRAC_PI_2, TAU};
+
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use super::{Loading, RoleTag, SeverityTag, StatusTag, error_view, form_status, use_id, with_id};
+use super::{
+    Avatar, EngagementContext, Loading, ProgressMeter, RoleTag, SeverityStrip, StatusTag,
+    error_view, form_status, use_id, with_id,
+};
 use crate::{
     api::*,
-    model::{CurrentUser, Engagement, EngagementStatus, ItemStatus, Severity, item_count},
+    model::{
+        ActivityEntry, ChecklistEntry, CurrentUser, Engagement, EngagementStatus, FindingSummary,
+        ItemStatus, Member, Role, Severity, item_count, people_count,
+    },
 };
 
 #[component]
@@ -17,7 +25,34 @@ pub fn EngagementsPage() -> impl IntoView {
     view! {
         <Title text="Engagements | RFWT"/>
         <header class="page-header">
-            <h1>"Engagements"</h1>
+            <div class="page-title">
+                <h1>"Engagements"</h1>
+                // Counts arrive with the list; the title shows at once.
+                <Suspense fallback=|| ()>
+                    {move || Suspend::new(async move {
+                        list.await
+                            .ok()
+                            .filter(|items| !items.is_empty())
+                            .map(|items| {
+                                let total = items.len();
+                                let active = items
+                                    .iter()
+                                    .filter(|e| e.status == EngagementStatus::Active)
+                                    .count();
+                                view! {
+                                    <p class="page-meta">
+                                        <span class="num">{total}</span>
+                                        {if total == 1 { " engagement" } else { " engagements" }}
+                                        " · "
+                                        <span class="num">{active}</span>
+                                        " active"
+                                    </p>
+                                }
+                                    .into_any()
+                            })
+                    })}
+                </Suspense>
+            </div>
         </header>
         <Suspense fallback=Loading>
             {move || Suspend::new(async move {
@@ -40,8 +75,8 @@ pub fn EngagementsPage() -> impl IntoView {
                     }
                     Ok(items) => {
                         view! {
-                            <div class="table-wrap">
-                                <table class="data-table">
+                            <div class="table-wrap" tabindex="0" role="region" aria-label="Engagements">
+                                <table class="data-table engagements-table">
                                     <thead>
                                         <tr>
                                             <th scope="col">"Engagement"</th>
@@ -58,19 +93,23 @@ pub fn EngagementsPage() -> impl IntoView {
                                             .map(|e| {
                                                 view! {
                                                     <tr>
-                                                        <th scope="row">
+                                                        <th scope="row" class="engagement-title-cell">
                                                             <a href=format!("/engagements/{}", e.id)>{e.name}</a>
                                                             <span class="row-sub muted">{e.kind}</span>
                                                         </th>
-                                                        <td>{e.client}</td>
-                                                        <td class="mono muted">{e.starts_on} " to " {e.ends_on}</td>
-                                                        <td>
+                                                        <td data-label="Client">{e.client}</td>
+                                                        <td class="muted dates" data-label="Window">
+                                                            <span class="mono">{e.starts_on}</span>
+                                                            " to "
+                                                            <span class="mono">{e.ends_on}</span>
+                                                        </td>
+                                                        <td data-label="Status">
                                                             <StatusTag status=e.status/>
                                                         </td>
-                                                        <td>
+                                                        <td data-label="Your role">
                                                             <RoleTag role=e.role/>
                                                         </td>
-                                                        <td class="mono num">{e.finding_count}</td>
+                                                        <td class="mono num" data-label="Findings">{e.finding_count}</td>
                                                     </tr>
                                                 }
                                             })
@@ -103,17 +142,17 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
     };
 
     view! {
-        <details class="panel">
+        <details class="panel new-engagement">
             <summary class="btn primary">"New engagement"</summary>
             <ActionForm action=action>
                 <div class="form-grid">
                     <div class="field">
                         <label for="ne-name">"Name"</label>
-                        <input id="ne-name" name="name" required maxlength="200"/>
+                        <input id="ne-name" name="name" required maxlength="200" autocomplete="off"/>
                     </div>
                     <div class="field">
                         <label for="ne-client">"Client"</label>
-                        <input id="ne-client" name="client" required maxlength="200"/>
+                        <input id="ne-client" name="client" required maxlength="200" autocomplete="off"/>
                     </div>
                     <div class="field">
                         <label for="ne-kind">"Type"</label>
@@ -123,7 +162,8 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
                             required
                             maxlength="100"
                             list="ne-kinds"
-                            placeholder="Web application"
+                            autocomplete="off"
+                            placeholder="e.g. Web application…"
                             aria-describedby="ne-kind-help"
                             on:change=move |ev| {
                                 let kind = event_target_value(&ev);
@@ -175,6 +215,7 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
                             };
                             let types = {
                                 let mut t: Vec<String> = list.iter().map(|t| t.engagement_type.clone()).collect();
+                                t.sort_unstable();
                                 t.dedup();
                                 t
                             };
@@ -221,150 +262,892 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
                     </Suspense>
                 </fieldset>
                 {form_status(action.value(), None)}
-                <button class="btn primary" type="submit" disabled=move || action.pending().get()>
-                    "Create engagement"
+                <button
+                    class="btn primary"
+                    type="submit"
+                    disabled=move || action.pending().get()
+                    aria-busy=move || action.pending().get().to_string()
+                >
+                    {move || if action.pending().get() { "Creating…" } else { "Create engagement" }}
                 </button>
             </ActionForm>
         </details>
     }
 }
 
+/// Percent-encodes a checklist name for `?list=` deep links.
+fn encode_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// One axis on the Overview spider (radar) chart.
+#[derive(Clone)]
+struct RadarAxis {
+    label: String,
+    short: String,
+    pct: f64,
+    detail: String,
+    findings: i64,
+}
+
+fn short_axis_label(label: &str) -> String {
+    if label.chars().count() <= 16 {
+        label.to_owned()
+    } else {
+        let mut s: String = label.chars().take(15).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Builds category coverage axes (up to 8 categories; overflow grouped into "Other").
+fn build_category_axes(checklist: &[ChecklistEntry]) -> Vec<RadarAxis> {
+    let mut groups: Vec<(String, usize, usize, i64)> = Vec::new();
+    for item in checklist {
+        let tested = usize::from(item.status != ItemStatus::NotStarted);
+        if let Some(g) = groups.iter_mut().find(|(c, ..)| *c == item.category) {
+            g.1 += tested;
+            g.2 += 1;
+            g.3 += item.finding_count;
+        } else {
+            groups.push((item.category.clone(), tested, 1, item.finding_count));
+        }
+    }
+    if groups.len() > 8 {
+        let rest = groups.split_off(7);
+        let (t, all, f) = rest
+            .into_iter()
+            .fold((0, 0, 0), |(t, a, f), (_, ti, ai, fi)| (t + ti, a + ai, f + fi));
+        groups.push(("Other".to_owned(), t, all, f));
+    }
+    groups
+        .into_iter()
+        .map(|(cat, tested, total, findings)| {
+            let pct = if total == 0 {
+                0.0
+            } else {
+                tested as f64 * 100.0 / total as f64
+            };
+            RadarAxis {
+                short: short_axis_label(&cat),
+                label: cat,
+                pct,
+                detail: format!("{tested}/{total}"),
+                findings,
+            }
+        })
+        .collect()
+}
+
+/// Builds the 5-axis operational posture pentagon (`0..=100%` per axis).
+fn build_posture_axes(
+    findings: &[FindingSummary],
+    checklist: &[ChecklistEntry],
+    scope_count: usize,
+) -> Vec<RadarAxis> {
+    let cl_total = checklist.len();
+    let cl_tested = checklist
+        .iter()
+        .filter(|i| i.status != ItemStatus::NotStarted)
+        .count();
+    let cl_pct = if cl_total == 0 {
+        0.0
+    } else {
+        cl_tested as f64 * 100.0 / cl_total as f64
+    };
+
+    let f_total = findings.len();
+    let f_with_ev = findings.iter().filter(|f| f.evidence_count > 0).count();
+    let cl_need_ev = checklist
+        .iter()
+        .filter(|i| matches!(i.status, ItemStatus::NoIssue | ItemStatus::Finding))
+        .count();
+    let cl_have_ev = checklist
+        .iter()
+        .filter(|i| {
+            matches!(i.status, ItemStatus::NoIssue | ItemStatus::Finding) && i.evidence_count > 0
+        })
+        .count();
+    let ev_denom = f_total + cl_need_ev;
+    let ev_num = f_with_ev + cl_have_ev;
+    let ev_pct = if ev_denom == 0 {
+        0.0
+    } else {
+        ev_num as f64 * 100.0 / ev_denom as f64
+    };
+
+    let f_scored = findings
+        .iter()
+        .filter(|f| crate::cvss::parse(&f.cvss_vector).is_ok())
+        .count();
+    let score_pct = if f_total == 0 {
+        if cl_tested > 0 { 100.0 } else { 0.0 }
+    } else {
+        f_scored as f64 * 100.0 / f_total as f64
+    };
+
+    let f_linked = findings
+        .iter()
+        .filter(|f| f.checklist_ref.is_some())
+        .count();
+    let trace_pct = if f_total == 0 {
+        if cl_tested > 0 { 100.0 } else { 0.0 }
+    } else {
+        f_linked as f64 * 100.0 / f_total as f64
+    };
+
+    let f_targeted = findings
+        .iter()
+        .filter(|f| !f.target.trim().is_empty())
+        .count();
+    let scope_pct = if scope_count == 0 && f_total == 0 {
+        0.0
+    } else if f_total == 0 {
+        100.0
+    } else {
+        f_targeted as f64 * 100.0 / f_total as f64
+    };
+
+    let high_crit = findings
+        .iter()
+        .filter(|f| matches!(f.severity, Severity::Critical | Severity::High))
+        .count() as i64;
+
+    vec![
+        RadarAxis {
+            label: "Checklist tested".to_owned(),
+            short: "Checklist".to_owned(),
+            pct: cl_pct,
+            detail: format!("{cl_tested}/{cl_total}"),
+            findings: 0,
+        },
+        RadarAxis {
+            label: "Evidence attached".to_owned(),
+            short: "Evidence".to_owned(),
+            pct: ev_pct,
+            detail: format!("{ev_num}/{ev_denom}"),
+            findings: 0,
+        },
+        RadarAxis {
+            label: "Findings scored".to_owned(),
+            short: "Scored".to_owned(),
+            pct: score_pct,
+            detail: if f_total == 0 {
+                "No findings".to_owned()
+            } else {
+                format!("{f_scored}/{f_total}")
+            },
+            findings: high_crit,
+        },
+        RadarAxis {
+            label: "Checklist linked".to_owned(),
+            short: "Linked".to_owned(),
+            pct: trace_pct,
+            detail: if f_total == 0 {
+                "No findings".to_owned()
+            } else {
+                format!("{f_linked}/{f_total}")
+            },
+            findings: 0,
+        },
+        RadarAxis {
+            label: "Targets recorded".to_owned(),
+            short: "Targets".to_owned(),
+            pct: scope_pct,
+            detail: if f_total == 0 {
+                format!("{scope_count} in scope")
+            } else {
+                format!("{f_targeted}/{f_total}")
+            },
+            findings: 0,
+        },
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RadarMode {
+    Categories,
+    Posture,
+}
+
+#[component]
+fn EngagementRadar(
+    categories: Vec<RadarAxis>,
+    posture: Vec<RadarAxis>,
+) -> impl IntoView {
+    let has_category_polygon = categories.len() >= 3;
+    let mode = RwSignal::new(if has_category_polygon {
+        RadarMode::Categories
+    } else {
+        RadarMode::Posture
+    });
+    let categories = StoredValue::new(categories);
+    let posture = StoredValue::new(posture);
+
+    let active_axes = move || match mode.get() {
+        RadarMode::Categories if has_category_polygon => categories.get_value(),
+        _ => posture.get_value(),
+    };
+
+    view! {
+        <section class="panel-static radar-panel" aria-labelledby="radar-h">
+            <div class="radar-head">
+                <div>
+                    <h2 id="radar-h">"Engagement radar"</h2>
+                    <p class="muted radar-sub">
+                        {move || match mode.get() {
+                            RadarMode::Categories if has_category_polygon => {
+                                "Testing completion (%) across checklist categories; coral rings mark categories with findings."
+                            }
+                            _ => {
+                                "Readiness across checklist coverage, proof, risk scoring, traceability and target attribution."
+                            }
+                        }}
+                    </p>
+                </div>
+                {has_category_polygon
+                    .then(|| {
+                        view! {
+                            <fieldset class="segmented radar-switch">
+                                <legend class="visually-hidden">"Radar metric mode"</legend>
+                                <label>
+                                    <input
+                                        type="radio"
+                                        name="radar-mode"
+                                        value="categories"
+                                        checked=move || mode.get() == RadarMode::Categories
+                                        on:change=move |_| mode.set(RadarMode::Categories)
+                                    />
+                                    "Categories"
+                                </label>
+                                <label>
+                                    <input
+                                        type="radio"
+                                        name="radar-mode"
+                                        value="posture"
+                                        checked=move || mode.get() == RadarMode::Posture
+                                        on:change=move |_| mode.set(RadarMode::Posture)
+                                    />
+                                    "Posture"
+                                </label>
+                            </fieldset>
+                        }
+                    })}
+            </div>
+            {move || {
+                let axes = active_axes();
+                let n = axes.len();
+                let (cx, cy, radius) = (190.0_f64, 150.0_f64, 92.0_f64);
+                let angle = |i: usize| -> f64 { (i as f64 * TAU / n as f64) - FRAC_PI_2 };
+                let pt = |i: usize, r: f64| -> (f64, f64) {
+                    let a = angle(i);
+                    (cx + r * a.cos(), cy + r * a.sin())
+                };
+                let ring_points = |frac: f64| -> String {
+                    (0..n)
+                        .map(|i| {
+                            let (x, y) = pt(i, radius * frac);
+                            format!("{x:.1},{y:.1}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let value_points: String = axes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ax)| {
+                        let r = radius * (ax.pct.clamp(0.0, 100.0) / 100.0);
+                        let (x, y) = pt(i, r);
+                        format!("{x:.1},{y:.1}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let aria_summary = axes
+                    .iter()
+                    .map(|ax| format!("{} {:.0}% ({})", ax.label, ax.pct, ax.detail))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                view! {
+                    <div class="radar-body">
+                        <div class="radar-canvas">
+                            <svg
+                                class="radar-svg"
+                                viewBox="0 0 380 300"
+                                role="img"
+                                aria-label=format!("Spider chart: {aria_summary}")
+                            >
+                                {[0.25_f64, 0.5, 0.75, 1.0]
+                                    .into_iter()
+                                    .map(|frac| {
+                                        view! {
+                                            <polygon
+                                                class=if (frac - 1.0_f64).abs() < f64::EPSILON {
+                                                    "radar-ring outer"
+                                                } else {
+                                                    "radar-ring"
+                                                }
+                                                points=ring_points(frac)
+                                            />
+                                        }
+                                    })
+                                    .collect_view()}
+                                {(0..n)
+                                    .map(|i| {
+                                        let (x2, y2) = pt(i, radius);
+                                        view! {
+                                            <line
+                                                class="radar-spoke"
+                                                x1=format!("{cx:.1}")
+                                                y1=format!("{cy:.1}")
+                                                x2=format!("{x2:.1}")
+                                                y2=format!("{y2:.1}")
+                                            />
+                                        }
+                                    })
+                                    .collect_view()}
+                                <polygon class="radar-area" points=value_points/>
+                                {axes
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, ax)| {
+                                        let r = radius * (ax.pct.clamp(0.0, 100.0) / 100.0);
+                                        let (vx, vy) = pt(i, r);
+                                        let (lx, ly) = pt(i, radius + 22.0);
+                                        let a = angle(i);
+                                        let cos = a.cos();
+                                        let anchor = if cos > 0.28 {
+                                            "start"
+                                        } else if cos < -0.28 {
+                                            "end"
+                                        } else {
+                                            "middle"
+                                        };
+                                        let has_findings = ax.findings > 0;
+                                        let pct_text = format!("{:.0}%", ax.pct);
+                                        let short = ax.short.clone();
+                                        view! {
+                                            <g>
+                                                {has_findings
+                                                    .then(|| {
+                                                        view! {
+                                                            <circle
+                                                                class="radar-finding-ring"
+                                                                cx=format!("{vx:.1}")
+                                                                cy=format!("{vy:.1}")
+                                                                r="7"
+                                                            />
+                                                        }
+                                                    })}
+                                                <circle
+                                                    class="radar-dot"
+                                                    cx=format!("{vx:.1}")
+                                                    cy=format!("{vy:.1}")
+                                                    r="3.5"
+                                                />
+                                                <text
+                                                    class="radar-label"
+                                                    x=format!("{lx:.1}")
+                                                    y=format!("{:.1}", ly - 3.0)
+                                                    text-anchor=anchor
+                                                >
+                                                    {short}
+                                                </text>
+                                                <text
+                                                    class="radar-pct"
+                                                    x=format!("{lx:.1}")
+                                                    y=format!("{:.1}", ly + 11.0)
+                                                    text-anchor=anchor
+                                                >
+                                                    {pct_text}
+                                                </text>
+                                            </g>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </svg>
+                        </div>
+                        <ul class="plain radar-legend">
+                            {axes
+                                .into_iter()
+                                .map(|ax| {
+                                    let pct_round = ax.pct.round() as i64;
+                                    let width = format!("width: {:.1}%", ax.pct.clamp(0.0, 100.0));
+                                    view! {
+                                        <li class="radar-legend-row">
+                                            <div class="radar-legend-top">
+                                                <span class="radar-legend-name">{ax.label}</span>
+                                                {(ax.findings > 0)
+                                                    .then(|| {
+                                                        view! {
+                                                            <span class="chip danger">
+                                                                <span class="num">{ax.findings}</span>
+                                                                {if ax.findings == 1 { " finding" } else { " findings" }}
+                                                            </span>
+                                                        }
+                                                    })}
+                                                <span class="mono muted radar-legend-detail">{ax.detail}</span>
+                                                <span class="mono num radar-legend-pct">{format!("{pct_round}%")}</span>
+                                            </div>
+                                            <div class="radar-bar" aria-hidden="true">
+                                                <span class="radar-bar-fill" style=width></span>
+                                            </div>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    </div>
+                }
+                    .into_any()
+            }}
+        </section>
+    }
+        .into_any()
+}
+
 #[component]
 pub fn OverviewPage() -> impl IntoView {
+    let me = expect_context::<CurrentUser>();
     let id = use_id("id");
     let update = ServerAction::<UpdateEngagement>::new();
-    let engagement = Resource::new(
-        move || (id.get(), update.version().get()),
-        |(id, _)| with_id(id, get_engagement),
-    );
+    let ctx = expect_context::<EngagementContext>();
+    let engagement = ctx.engagement;
+    // A saved edit reloads the engagement in the layout and every page.
+    Effect::new(move |prev: Option<usize>| {
+        let v = update.version().get();
+        if prev.is_some_and(|p| p != v) {
+            ctx.version.update(|n| *n += 1);
+        }
+        v
+    });
     let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
+    let members = Resource::new(move || id.get(), |id| with_id(id, list_members));
+    // Newest first; the overview shows the last few and links to the full log.
+    let activity = Resource::new(move || id.get(), |id| with_id(id, |id| list_activity(id, None)));
 
     view! {
         <Suspense fallback=Loading>
-            {move || Suspend::new(async move {
-                let (e, findings, checklist) = match (engagement.await, findings.await, checklist.await) {
-                    (Ok(e), Ok(f), Ok(c)) => (e, f, c),
-                    (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => return error_view(err),
-                };
-                let by_severity = |s: Severity| findings.iter().filter(|f| f.severity == s).count();
-                let tested = checklist.iter().filter(|i| i.status != ItemStatus::NotStarted).count();
-                let total = checklist.len();
-                let can_manage = e.role.can_manage();
-                let id = e.id;
-                view! {
-                    <Title text=format!("{} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <h1>{e.name.clone()}</h1>
-                        <p class="muted">{e.client.clone()} " · " {e.kind.clone()}</p>
-                    </header>
-                    <div class="overview">
-                        <div class="overview-main">
-                            <section aria-labelledby="scope-h">
-                                <h2 id="scope-h">"Scope"</h2>
-                                {if e.scope.trim().is_empty() {
-                                    view! { <p class="muted">"No scope recorded yet."</p> }.into_any()
-                                } else {
-                                    view! {
-                                        <ul class="plain mono">
-                                            {e
-                                                .scope
-                                                .lines()
-                                                .filter(|l| !l.trim().is_empty())
-                                                .map(|l| view! { <li>{l.trim().to_owned()}</li> })
-                                                .collect_view()}
-                                        </ul>
-                                    }
-                                        .into_any()
-                                }}
-                            </section>
-                            <section aria-labelledby="findings-h">
-                                <h2 id="findings-h">"Findings"</h2>
-                                <dl class="counts">
-                                    {Severity::ALL
-                                        .iter()
-                                        .map(|s| {
-                                            view! {
-                                                <div>
-                                                    <dt>
-                                                        <SeverityTag severity=*s/>
-                                                    </dt>
-                                                    <dd class="mono">{by_severity(*s)}</dd>
-                                                </div>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </dl>
-                                <a href=format!("/engagements/{id}/findings")>"Open findings"</a>
-                            </section>
-                            <section aria-labelledby="checklist-h">
-                                <h2 id="checklist-h">"Checklist"</h2>
-                                {if total == 0 {
-                                    view! { <p class="muted">"No checklist yet."</p> }.into_any()
-                                } else {
-                                    view! {
-                                        <p>
-                                            <span class="stat mono">{tested}</span>
-                                            " of "
-                                            {total}
-                                            " items tested"
-                                        </p>
-                                    }
-                                        .into_any()
-                                }}
-                                <a href=format!("/engagements/{id}/checklist")>"Open checklist"</a>
-                            </section>
-                        </div>
-                        <aside class="overview-side" aria-label="Engagement details">
-                            <dl class="facts">
-                                <div>
-                                    <dt>"Status"</dt>
-                                    <dd>
+            {move || {
+                let me_id = me.id;
+                Suspend::new(async move {
+                    let (e, findings, checklist, members) =
+                        match (engagement.await, findings.await, checklist.await, members.await) {
+                            (Ok(e), Ok(f), Ok(c), Ok(m)) => (e, f, c, m),
+                            (Err(err), _, _, _)
+                            | (_, Err(err), _, _)
+                            | (_, _, Err(err), _)
+                            | (_, _, _, Err(err)) => return error_view(err),
+                        };
+                    // Recent changes are a convenience: a failed load hides the list, not the page.
+                    let recent: Vec<ActivityEntry> = activity
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(6)
+                        .collect();
+                    let no_evidence = findings.iter().filter(|f| f.evidence_count == 0).count();
+                    let unscored = findings
+                        .iter()
+                        .filter(|f| crate::cvss::parse(&f.cvss_vector).is_err())
+                        .count();
+                    let counts: Vec<(Severity, i64)> = Severity::ALL
+                        .iter()
+                        .map(|s| (*s, findings.iter().filter(|f| f.severity == *s).count() as i64))
+                        .collect();
+                    let finding_total = findings.len();
+                    let total = checklist.len();
+                    let tested = checklist
+                        .iter()
+                        .filter(|i| i.status != ItemStatus::NotStarted)
+                        .count();
+                    let member_total = members.len();
+                    let scope_lines: Vec<String> = e
+                        .scope
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let category_axes = build_category_axes(&checklist);
+                    let posture_axes = build_posture_axes(&findings, &checklist, scope_lines.len());
+
+                    // Per-checklist breakdown when one or more checklists are attached.
+                    let mut by_source: Vec<(String, usize, usize, i64)> = Vec::new();
+                    for item in &checklist {
+                        let t = usize::from(item.status != ItemStatus::NotStarted);
+                        if let Some(s) = by_source.iter_mut().find(|(name, ..)| *name == item.source)
+                        {
+                            s.1 += t;
+                            s.2 += 1;
+                            s.3 += item.finding_count;
+                        } else {
+                            by_source.push((item.source.clone(), t, 1, item.finding_count));
+                        }
+                    }
+
+                    let can_manage = e.role.can_manage();
+                    let id = e.id;
+                    view! {
+                        <Title text=format!("{} | RFWT", e.name)/>
+                        <header class="page-header">
+                            <div class="page-title">
+                                <h1>"Overview"</h1>
+                                <p class="page-meta">
+                                    <span class="num">{finding_total}</span>
+                                    {if finding_total == 1 { " finding" } else { " findings" }}
+                                    " · "
+                                    <span class="num">{tested}</span>
+                                    "/"
+                                    <span class="num">{total}</span>
+                                    " checklist items tested · "
+                                    <span class="num">{member_total}</span>
+                                    {if member_total == 1 { " team member" } else { " team members" }}
+                                </p>
+                            </div>
+                            <div class="page-actions">
+                                <a class="btn" href=format!("/engagements/{id}/checklist")>
+                                    "Checklist"
+                                </a>
+                                <a class="btn primary" href=format!("/engagements/{id}/findings")>
+                                    "Findings"
+                                </a>
+                            </div>
+                        </header>
+
+                        <SeverityStrip counts=counts show_total=true/>
+
+                        {(no_evidence > 0 || (finding_total > 0 && unscored > 0))
+                            .then(|| {
+                                view! {
+                                    <div class="overview-alerts">
+                                        {(no_evidence > 0)
+                                            .then(|| {
+                                                view! {
+                                                    <a class="overview-gap" href=format!("/engagements/{id}/findings")>
+                                                        <span class="chip warn">
+                                                            <span class="num">{no_evidence}</span>
+                                                            {if no_evidence == 1 {
+                                                                " finding has no evidence yet"
+                                                            } else {
+                                                                " findings have no evidence yet"
+                                                            }}
+                                                        </span>
+                                                    </a>
+                                                }
+                                            })}
+                                        {(finding_total > 0 && unscored > 0)
+                                            .then(|| {
+                                                view! {
+                                                    <a class="overview-gap" href=format!("/engagements/{id}/findings")>
+                                                        <span class="chip neutral">
+                                                            <span class="num">{unscored}</span>
+                                                            {if unscored == 1 {
+                                                                " finding has no risk score yet"
+                                                            } else {
+                                                                " findings have no risk score yet"
+                                                            }}
+                                                        </span>
+                                                    </a>
+                                                }
+                                            })}
+                                    </div>
+                                }
+                            })}
+
+                        <div class="overview-grid">
+                            <div class="overview-main">
+                                <EngagementRadar categories=category_axes posture=posture_axes/>
+
+                                <section class="panel-static overview-card" aria-labelledby="checklist-h">
+                                    <div class="overview-card-head">
+                                        <h2 id="checklist-h">"Checklist progress"</h2>
+                                        <a class="btn small" href=format!("/engagements/{id}/checklist")>
+                                            "Open checklist"
+                                        </a>
+                                    </div>
+                                    {if total == 0 {
+                                        view! {
+                                            <p class="muted">
+                                                {if can_manage {
+                                                    "No checklist attached yet. Open the Checklist tab to add a template."
+                                                } else {
+                                                    "No checklist attached yet."
+                                                }}
+                                            </p>
+                                        }
+                                            .into_any()
+                                    } else {
+                                        view! {
+                                            <ProgressMeter statuses=checklist.iter().map(|i| i.status).collect()/>
+                                            <ul class="plain checklist-source-list">
+                                                {by_source
+                                                    .into_iter()
+                                                    .map(|(source, src_tested, src_total, src_findings)| {
+                                                        let pct = if src_total == 0 {
+                                                            0.0
+                                                        } else {
+                                                            src_tested as f64 * 100.0 / src_total as f64
+                                                        };
+                                                        let pct_round = pct.round() as i64;
+                                                        let href = format!(
+                                                            "/engagements/{id}/checklist?list={}",
+                                                            encode_query(&source)
+                                                        );
+                                                        view! {
+                                                            <li class="checklist-source-row">
+                                                                <div class="checklist-source-top">
+                                                                    <a class="checklist-source-link" href=href>
+                                                                        {source}
+                                                                    </a>
+                                                                    {(src_findings > 0)
+                                                                        .then(|| {
+                                                                            view! {
+                                                                                <span class="chip danger">
+                                                                                    <span class="num">{src_findings}</span>
+                                                                                    {if src_findings == 1 { " finding" } else { " findings" }}
+                                                                                </span>
+                                                                            }
+                                                                        })}
+                                                                    <span class="mono muted checklist-source-count">
+                                                                        {format!("{src_tested}/{src_total} ({pct_round}%)")}
+                                                                    </span>
+                                                                </div>
+                                                                <div class="radar-bar" aria-hidden="true">
+                                                                    <span
+                                                                        class="radar-bar-fill ok"
+                                                                        style=format!("width: {pct:.1}%")
+                                                                    ></span>
+                                                                </div>
+                                                            </li>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </ul>
+                                        }
+                                            .into_any()
+                                    }}
+                                </section>
+
+                                <section class="panel-static overview-card" aria-labelledby="recent-h">
+                                    <div class="overview-card-head">
+                                        <h2 id="recent-h">"Recent changes"</h2>
+                                        <a class="btn small" href=format!("/engagements/{id}/activity")>
+                                            "Open activity"
+                                        </a>
+                                    </div>
+                                    {if recent.is_empty() {
+                                        view! { <p class="muted">"Nothing recorded yet."</p> }.into_any()
+                                    } else {
+                                        view! {
+                                            <ul class="plain recent-list">
+                                                {recent
+                                                    .into_iter()
+                                                    .map(|a| {
+                                                        let when = a.at.get(..16).unwrap_or_default().replace('T', " ");
+                                                        view! {
+                                                            <li class="recent-row">
+                                                                <time class="mono muted recent-time" datetime=a.at.clone()>{when}</time>
+                                                                <span class="recent-text">
+                                                                    <span class="recent-actor">{a.actor}</span>
+                                                                    " "
+                                                                    {a.summary}
+                                                                </span>
+                                                            </li>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </ul>
+                                        }
+                                            .into_any()
+                                    }}
+                                </section>
+                            </div>
+
+                            <aside class="overview-side" aria-label="Team, scope and reporting">
+                                <OverviewTeam
+                                    engagement_id=id
+                                    members=members
+                                    me_id=me_id
+                                    can_manage=can_manage
+                                />
+
+                                <section class="panel-static overview-card" aria-labelledby="scope-h">
+                                    <div class="overview-card-head">
+                                        <h2 id="scope-h">"Details and scope"</h2>
                                         <StatusTag status=e.status/>
-                                    </dd>
-                                </div>
-                                <div>
-                                    <dt>"Window"</dt>
-                                    <dd class="mono">{e.starts_on.clone()} " to " {e.ends_on.clone()}</dd>
-                                </div>
-                                <div>
-                                    <dt>"Your role"</dt>
-                                    <dd>
-                                        <RoleTag role=e.role/>
-                                    </dd>
-                                </div>
-                            </dl>
-                            <a href=format!("/engagements/{id}/members")>"Team and roles"</a>
-                        </aside>
-                    </div>
-                    {can_manage.then(|| view! { <EditEngagement engagement=e.clone() action=update/> })}
-                }
-                    .into_any()
-            })}
+                                    </div>
+                                    <dl class="meta-list overview-meta-list">
+                                        <div>
+                                            <dt>"Client and type"</dt>
+                                            <dd>{format!("{} · {}", e.client, e.kind)}</dd>
+                                        </div>
+                                        <div>
+                                            <dt>"Window"</dt>
+                                            <dd class="dates">
+                                                <span class="mono">{e.starts_on.clone()}</span>
+                                                " to "
+                                                <span class="mono">{e.ends_on.clone()}</span>
+                                            </dd>
+                                        </div>
+                                        <div>
+                                            <dt>"In-scope targets"</dt>
+                                            <dd>
+                                                {if scope_lines.is_empty() {
+                                                    view! { <span class="muted">"No scope recorded yet."</span> }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <ul class="plain mono overview-scope-list">
+                                                            {scope_lines
+                                                                .into_iter()
+                                                                .map(|l| view! { <li>{l}</li> })
+                                                                .collect_view()}
+                                                        </ul>
+                                                    }
+                                                        .into_any()
+                                                }}
+                                            </dd>
+                                        </div>
+                                    </dl>
+                                    {can_manage.then(|| view! { <EditEngagement engagement=e.clone() action=update/> })}
+                                </section>
+
+                                <section class="panel-static overview-card" aria-labelledby="report-h">
+                                    <div class="overview-card-head">
+                                        <h2 id="report-h">"Reporting"</h2>
+                                    </div>
+                                    <p class="muted measure">
+                                        {match unscored {
+                                            _ if findings.is_empty() => {
+                                                "Exports include findings, evidence, checklist results and the operation log.".to_owned()
+                                            }
+                                            0 => "Every finding has a risk or CVSS score. Exports include evidence, checklist results and the operation log.".to_owned(),
+                                            1 => "1 finding has no risk or CVSS score yet.".to_owned(),
+                                            n => format!("{n} findings have no risk or CVSS score yet."),
+                                        }}
+                                    </p>
+                                    <div class="export-actions">
+                                        <a class="btn" href=format!("/engagements/{id}/report.md") download="">
+                                            "Report draft (Markdown)"
+                                        </a>
+                                        <a class="btn" href=format!("/engagements/{id}/export.json") download="">
+                                            "Full export (JSON)"
+                                        </a>
+                                    </div>
+                                    <p class="help">"Downloads are recorded in the activity log."</p>
+                                </section>
+                            </aside>
+                        </div>
+                    }
+                        .into_any()
+                })
+            }}
         </Suspense>
     }
+}
+
+#[component]
+fn OverviewTeam(
+    engagement_id: i64,
+    members: Vec<Member>,
+    me_id: i64,
+    can_manage: bool,
+) -> impl IntoView {
+    let pms = members.iter().filter(|m| m.role == Role::Pm).count();
+    let testers = members.iter().filter(|m| m.role == Role::Pentester).count();
+    let viewers = members.iter().filter(|m| m.role == Role::Viewer).count();
+    let total = members.len() as i64;
+    let mut role_parts = Vec::new();
+    if pms > 0 {
+        role_parts.push(format!("{pms} PM"));
+    }
+    if testers > 0 {
+        role_parts.push(if testers == 1 {
+            "1 pentester".to_owned()
+        } else {
+            format!("{testers} pentesters")
+        });
+    }
+    if viewers > 0 {
+        role_parts.push(if viewers == 1 {
+            "1 viewer".to_owned()
+        } else {
+            format!("{viewers} viewers")
+        });
+    }
+    let summary = if role_parts.is_empty() {
+        people_count(total)
+    } else {
+        format!("{} · {}", people_count(total), role_parts.join(" · "))
+    };
+
+    view! {
+        <section class="panel-static overview-card" aria-labelledby="overview-team-h">
+            <div class="overview-card-head">
+                <div>
+                    <h2 id="overview-team-h">"Team and roles"</h2>
+                    <p class="muted overview-team-sub">{summary}</p>
+                </div>
+                <a class="btn small" href=format!("/engagements/{engagement_id}/members")>
+                    {if can_manage { "Manage team" } else { "Team details" }}
+                </a>
+            </div>
+            <ul class="plain overview-team-list">
+                {members
+                    .into_iter()
+                    .map(|m| {
+                        let is_you = m.user_id == me_id;
+                        view! {
+                            <li class="overview-team-row">
+                                <Avatar name=m.display_name.clone()/>
+                                <div class="overview-team-who">
+                                    <span class="overview-team-name">
+                                        {m.display_name}
+                                        {is_you.then(|| view! { <span class="muted">" (you)"</span> })}
+                                    </span>
+                                    <span class="mono muted overview-team-handle">{m.username}</span>
+                                </div>
+                                <RoleTag role=m.role/>
+                            </li>
+                        }
+                })
+                .collect_view()}
+            </ul>
+        </section>
+    }
+        .into_any()
 }
 
 #[component]
 fn EditEngagement(engagement: Engagement, action: ServerAction<UpdateEngagement>) -> impl IntoView {
     let e = engagement;
     view! {
-        <details class="panel">
-            <summary class="btn">"Edit details"</summary>
+        <details class="panel overview-edit">
+            <summary class="btn small">"Edit details"</summary>
             <ActionForm action=action>
                 <input type="hidden" name="id" value=e.id/>
                 <div class="form-grid">
                     <div class="field">
                         <label for="ee-name">"Name"</label>
-                        <input id="ee-name" name="name" required maxlength="200" value=e.name/>
+                        <input id="ee-name" name="name" required maxlength="200" autocomplete="off" value=e.name/>
                     </div>
                     <div class="field">
                         <label for="ee-client">"Client"</label>
-                        <input id="ee-client" name="client" required maxlength="200" value=e.client/>
+                        <input id="ee-client" name="client" required maxlength="200" autocomplete="off" value=e.client/>
                     </div>
                     <div class="field">
                         <label for="ee-kind">"Type"</label>
-                        <input id="ee-kind" name="kind" required maxlength="100" value=e.kind/>
+                        <input id="ee-kind" name="kind" required maxlength="100" autocomplete="off" value=e.kind/>
                     </div>
                     <div class="field">
                         <label for="ee-status">"Status"</label>
@@ -397,8 +1180,13 @@ fn EditEngagement(engagement: Engagement, action: ServerAction<UpdateEngagement>
                     </div>
                 </div>
                 {form_status(action.value(), Some("Saved."))}
-                <button class="btn primary" type="submit" disabled=move || action.pending().get()>
-                    "Save changes"
+                <button
+                    class="btn primary"
+                    type="submit"
+                    disabled=move || action.pending().get()
+                    aria-busy=move || action.pending().get().to_string()
+                >
+                    {move || if action.pending().get() { "Saving…" } else { "Save changes" }}
                 </button>
             </ActionForm>
         </details>

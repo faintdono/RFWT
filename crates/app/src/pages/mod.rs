@@ -1,16 +1,28 @@
+mod account;
+mod activity;
 mod admin;
+mod api_access;
 mod checklist;
 mod engagements;
 mod findings;
+mod layouts;
+mod library;
 mod members;
+mod oplog;
 mod picker;
 mod templates;
 
+pub use account::AccountPage;
+pub use activity::ActivityPage;
 pub use admin::{GroupsPage, UsersPage};
+pub use api_access::ApiPage;
 pub use checklist::ChecklistPage;
 pub use engagements::{EngagementsPage, OverviewPage};
 pub use findings::{FindingPage, FindingsPage};
+pub use layouts::{AdminLayout, EngagementContext, EngagementLayout, SidebarUser, use_engagement};
+pub use library::LibraryPage;
 pub use members::MembersPage;
+pub use oplog::OplogPage;
 pub use templates::ChecklistsPage;
 
 use leptos::prelude::*;
@@ -19,7 +31,7 @@ use leptos_router::{components::Redirect, hooks::use_params_map};
 
 use crate::{
     Session,
-    model::{EngagementStatus, MSG_NOT_FOUND, MSG_UNAUTHORIZED, Role, Severity},
+    model::{EngagementStatus, ItemStatus, MSG_NOT_FOUND, MSG_UNAUTHORIZED, Role, Severity},
 };
 
 /// The user-facing message inside a server function error.
@@ -84,17 +96,86 @@ where
 #[component]
 pub fn Loading() -> impl IntoView {
     view! {
-        <div class="skeleton" aria-busy="true" aria-label="Loading">
-            <span></span>
-            <span></span>
-            <span></span>
+        <div class="skeleton" role="status" aria-busy="true">
+            <span aria-hidden="true"></span>
+            <span aria-hidden="true"></span>
+            <span aria-hidden="true"></span>
+            // A <p>, last, so the `.skeleton span` bar rules and their
+            // nth-child widths never reach it.
+            <p class="visually-hidden">"Loading…"</p>
         </div>
     }
 }
 
+/// Severity pill: the word, a dot and its hue (critical is filled).
 #[component]
 pub fn SeverityTag(severity: Severity) -> impl IntoView {
-    view! { <span class="tag" data-severity=severity.key()>{severity.label()}</span> }
+    view! {
+        <span class="sev-pill" data-severity=severity.key()>
+            <span class="dot" aria-hidden="true"></span>
+            {severity.label()}
+        </span>
+    }
+}
+
+/// One bordered strip of severity counts, in `Severity::ALL` order, plus an
+/// optional Total cell. Zero counts recede (`is-zero`).
+#[component]
+pub fn SeverityStrip(
+    counts: Vec<(Severity, i64)>,
+    #[prop(optional)] show_total: bool,
+) -> impl IntoView {
+    let total: i64 = counts.iter().map(|(_, n)| *n).sum();
+    view! {
+        <ul class="plain summary-strip">
+            {counts
+                .into_iter()
+                .map(|(s, n)| {
+                    view! {
+                        <li class="summary-cell" data-severity=s.key() class:is-zero=n == 0>
+                            <span class="summary-label">
+                                <span class="dot" aria-hidden="true"></span>
+                                {s.label()}
+                            </span>
+                            <span class="summary-value num">{n}</span>
+                        </li>
+                    }
+                })
+                .collect_view()}
+            {show_total
+                .then(|| {
+                    view! {
+                        <li class="summary-cell" data-severity="total" class:is-zero=total == 0>
+                            <span class="summary-label">"Total"</span>
+                            <span class="summary-value num">{total}</span>
+                        </li>
+                    }
+                })}
+        </ul>
+    }
+}
+
+/// Initials of `name`: the first letter of the first two words, or the first
+/// two letters of a one-word name, uppercased.
+fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let letters: String = match words.as_slice() {
+        [] => String::new(),
+        [one] => one.chars().take(2).collect(),
+        [first, second, ..] => first.chars().take(1).chain(second.chars().take(1)).collect(),
+    };
+    letters.to_uppercase()
+}
+
+/// Initials badge: a circle for people, a square for groups. Decorative, so
+/// the name must be shown next to it.
+#[component]
+pub fn Avatar(name: String, #[prop(optional)] group: bool) -> impl IntoView {
+    view! {
+        <span class="avatar" class:group=group aria-hidden="true">
+            {initials(&name)}
+        </span>
+    }
 }
 
 #[component]
@@ -108,11 +189,18 @@ pub fn RoleTag(role: Role) -> impl IntoView {
 }
 
 /// Two-step destructive action: the submit button only appears once opened.
+/// `aria_label` names the target ("Delete Invoice IDOR") when the visible label
+/// alone is ambiguous; the confirm button is the caller's child, so it goes on
+/// the summary only.
 #[component]
-pub fn ConfirmDelete(label: &'static str, children: Children) -> impl IntoView {
+pub fn ConfirmDelete(
+    label: &'static str,
+    #[prop(optional, into)] aria_label: Option<String>,
+    children: Children,
+) -> impl IntoView {
     view! {
         <details class="confirm">
-            <summary class="btn danger-quiet">{label}</summary>
+            <summary class="btn danger-quiet" aria-label=aria_label>{label}</summary>
             <div class="confirm-body">{children()}</div>
         </details>
     }
@@ -147,52 +235,147 @@ pub fn LoginPage() -> impl IntoView {
                 matches!(session.user.await, Ok(Some(_))).then(|| view! { <Redirect path="/"/> })
             })}
         </Suspense>
-        <main id="main" class="login">
+        <main id="main" class="login" tabindex="-1">
             <p class="wordmark">"RFWT"</p>
-            <h1>"Sign in"</h1>
-            <ActionForm action=login>
-                <div class="field">
-                    <label for="username">"Username"</label>
-                    <input id="username" name="username" autocomplete="username" required/>
-                </div>
-                <div class="field">
-                    <label for="password">"Password"</label>
-                    <input
-                        id="password"
-                        name="password"
-                        type="password"
-                        autocomplete="current-password"
-                        required
-                    />
-                </div>
-                {form_status(login.value(), None)}
-                <button class="btn primary" type="submit" disabled=move || login.pending().get()>
-                    "Sign in"
-                </button>
-            </ActionForm>
+            <div class="login-panel">
+                <header class="page-header">
+                    <div class="page-title">
+                        <h1>"Sign in"</h1>
+                    </div>
+                </header>
+                <ActionForm action=login>
+                    <div class="field">
+                        <label for="username">"Username"</label>
+                        <input
+                            id="username"
+                            name="username"
+                            autocomplete="username"
+                            spellcheck="false"
+                            autocapitalize="none"
+                            required
+                        />
+                    </div>
+                    <div class="field">
+                        <label for="password">"Password"</label>
+                        <input
+                            id="password"
+                            name="password"
+                            type="password"
+                            autocomplete="current-password"
+                            required
+                        />
+                    </div>
+                    {form_status(login.value(), None)}
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || login.pending().get()
+                        aria-busy=move || login.pending().get().to_string()
+                    >
+                        {move || if login.pending().get() { "Signing in…" } else { "Sign in" }}
+                    </button>
+                </ActionForm>
+            </div>
         </main>
     }
 }
 
+/// Checklist progress as a completion percentage, stacked bar, and a 4-part
+/// breakdown with counts and percentages so coverage never depends on color alone.
 #[component]
-pub fn AiAccessPage() -> impl IntoView {
+pub fn ProgressMeter(statuses: Vec<ItemStatus>) -> impl IntoView {
+    let total = statuses.len();
+    let count = |s: ItemStatus| statuses.iter().filter(|x| **x == s).count();
+    let remaining = count(ItemStatus::NotStarted);
+    let parts = [
+        ItemStatus::NoIssue,
+        ItemStatus::Finding,
+        ItemStatus::NotApplicable,
+        ItemStatus::NotStarted,
+    ]
+    .map(|s| (s, count(s)));
+    let tested = total - remaining;
+    let pct_round = if total == 0 {
+        0
+    } else {
+        (tested * 100 + total / 2) / total
+    };
+    let summary = format!(
+        "{pct_round}% complete ({tested} of {total} tested): {}",
+        parts
+            .iter()
+            .map(|(s, n)| format!("{n} {}", s.label().to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let percent = |n: usize| {
+        if total == 0 {
+            0.0
+        } else {
+            n as f64 * 100.0 / total as f64
+        }
+    };
+
     view! {
-        <Title text="AI access | RFWT"/>
-        <header class="page-header">
-            <h1>"AI access"</h1>
-        </header>
-        <div class="prose">
-            <p>
-                "Local AI tools such as Ollama or LM Studio will read engagement findings and evidence through a read-only API. Each token will be scoped to one engagement, expire, and be revocable. Evidence never leaves your infrastructure."
-            </p>
-            <h2>"Planned endpoint"</h2>
-            <pre class="code">
-                "GET /api/v1/engagements/{id}/findings?q=idor\nAuthorization: Bearer <token>"
-            </pre>
-        </div>
-        <div class="empty">
-            <h2>"No API tokens"</h2>
-            <p class="muted">"Token management arrives with the API. Tokens you create will be listed here."</p>
+        <div class="meter-block">
+            <div class="meter-top">
+                <p class="meter-headline">
+                    <span class="stat mono meter-pct">{format!("{pct_round}%")}</span>
+                    <span class="muted">
+                        " complete · "
+                        <span class="mono num">{tested}</span>
+                        " of "
+                        <span class="mono num">{total}</span>
+                        " tested"
+                    </span>
+                </p>
+                {if total > 0 && remaining == 0 {
+                    view! { <span class="chip ok">"All items tested"</span> }.into_any()
+                } else {
+                    view! {
+                        <span class="muted meter-remaining">
+                            <span class="mono num">{remaining}</span>
+                            " remaining"
+                        </span>
+                    }
+                        .into_any()
+                }}
+            </div>
+            <div class="meter" role="img" aria-label=summary>
+                {parts
+                    .iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(s, n)| {
+                        view! {
+                            <span
+                                class="meter-seg"
+                                data-status=s.key()
+                                style=format!("width: {:.3}%", percent(*n))
+                            ></span>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+            <ul class="plain meter-legend" aria-hidden="true">
+                {parts
+                    .iter()
+                    .map(|(s, n)| {
+                        let p = if total == 0 { 0 } else { (*n * 100 + total / 2) / total };
+                        view! {
+                            <li class:is-zero=*n == 0>
+                                <span class="meter-legend-label">
+                                    <span class="meter-key" data-status=s.key()></span>
+                                    <span>{s.label()}</span>
+                                </span>
+                                <span class="meter-legend-val">
+                                    <span class="mono num">{*n}</span>
+                                    <span class="muted mono">{format!("{p}%")}</span>
+                                </span>
+                            </li>
+                        }
+                    })
+                    .collect_view()}
+            </ul>
         </div>
     }
 }
