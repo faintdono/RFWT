@@ -565,28 +565,6 @@ pub async fn create_engagement(
     .await
 }
 
-/// Administrators can load the built-in OSCP-A sample engagement to demonstrate
-/// RFWT to pentesters. Idempotent: redirects to the existing one if present.
-#[server]
-pub async fn load_example_engagement() -> Result<(), ServerFnError> {
-    run(async move {
-        let (state, user) = auth::require_admin().await?;
-        let id = match backend::example::seed_example_engagement(&state.pool, user.id).await? {
-            Some(id) => id,
-            None => {
-                let (id,): (i64,) = sqlx::query_as("SELECT id FROM engagements WHERE name = ?")
-                    .bind(backend::example::EXAMPLE_ENGAGEMENT_NAME)
-                    .fetch_one(&state.pool)
-                    .await?;
-                id
-            }
-        };
-        leptos_axum::redirect(&format!("/engagements/{id}"));
-        Ok(())
-    })
-    .await
-}
-
 #[server]
 pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
     run(async move {

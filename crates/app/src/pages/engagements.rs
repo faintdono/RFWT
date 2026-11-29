@@ -19,11 +19,7 @@ use crate::{
 pub fn EngagementsPage() -> impl IntoView {
     let user = expect_context::<CurrentUser>();
     let create = ServerAction::<CreateEngagement>::new();
-    let load_example = ServerAction::<LoadExampleEngagement>::new();
-    let list = Resource::new(
-        move || (create.version().get(), load_example.version().get()),
-        |_| list_engagements(),
-    );
+    let list = Resource::new(move || create.version().get(), |_| list_engagements());
     let is_admin = user.is_admin;
 
     view! {
@@ -57,28 +53,6 @@ pub fn EngagementsPage() -> impl IntoView {
                     })}
                 </Suspense>
             </div>
-            {is_admin.then(|| {
-                view! {
-                    <div class="page-actions">
-                        <ActionForm action=load_example>
-                            <button
-                                class="btn"
-                                type="submit"
-                                disabled=move || load_example.pending().get()
-                                aria-busy=move || load_example.pending().get().to_string()
-                            >
-                                {move || {
-                                    if load_example.pending().get() {
-                                        "Loading example…"
-                                    } else {
-                                        "Load OSCP-A example"
-                                    }
-                                }}
-                            </button>
-                        </ActionForm>
-                    </div>
-                }
-            })}
         </header>
         <Suspense fallback=Loading>
             {move || Suspend::new(async move {

@@ -84,9 +84,8 @@ The first administrator is created from `RFWT_ADMIN_USERNAME` and `RFWT_ADMIN_PA
 
 ### Sample engagement (OSCP-A)
 
-To populate an example engagement (`OSCP-A (Example)`) with targets, checklists, findings, shared evidence and an operation log for demonstrating RFWT to pentesters:
+To populate an example engagement (`OSCP-A (Example)`) with targets, checklists, findings, shared evidence and an operation log on first run or when initializing the project:
 
-- **In the UI:** sign in as an administrator and click **Load OSCP-A example** on the **Engagements** page.
 - **On startup:** set `RFWT_SEED_EXAMPLE=1` (idempotent; skips if already present).
 - **One-off CLI:** run `rfwt-server --seed-example` (or `cargo run -p rfwt-server --no-default-features -- --seed-example`).
 
