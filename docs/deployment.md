@@ -151,6 +151,55 @@ the same protection.
 - After 5 wrong passwords in 15 minutes an account is locked for 15 minutes.
   An administrator's password reset clears the lock.
 
+## Local workspace (no server)
+
+Some engagements forbid hosting client data on any server. The same binary
+can then run on one person's machine, for example a Kali laptop:
+
+```sh
+rfwt-server init ~/rfwt/acme-2026 --port 3000   # once; creates the folder (mode 700)
+rfwt-server open ~/rfwt/acme-2026                # every day; opens the browser
+```
+
+- Everything lives in that folder: `workspace.toml`, `rfwt.db` and `files/`.
+  The folder can be started from anywhere; paths never depend on the current
+  directory.
+- It listens on `127.0.0.1` only. A non-loopback `LEPTOS_SITE_ADDR` is
+  refused, so the workspace is never reachable from the client network.
+- On first start it asks for your account on the terminal (password hidden);
+  no `RFWT_ADMIN_*` variables are needed.
+- Keep the folder on an encrypted disk (LUKS on Kali). Back it up with the
+  `.backup` command above while it runs, or copy the folder while it is stopped.
+- Two workspaces on the same machine share the browser's cookies for
+  `127.0.0.1` (cookies ignore the port): signing in to one signs you out of
+  the other. Run one at a time, or use separate browser profiles.
+- Chromium accepts the `Secure` session cookie over `http://127.0.0.1`. Check
+  that Kali's Firefox ESR does too before relying on it on an engagement.
+
+Moving an engagement between a PM and pentesters (issue and return packages)
+is planned; see `docs/offline-field-mode-design.md`.
+
+### Single-file Linux binary
+
+A local workspace needs the site files; a binary can carry them itself:
+
+```sh
+cargo leptos build --release
+LEPTOS_OUTPUT_NAME=rfwt RFWT_EMBED_SITE=target/site \
+  cargo build -p rfwt-server --release --target x86_64-unknown-linux-musl
+```
+
+CI builds these for `x86_64` and `aarch64` (`local-binaries` job, with SHA-256
+files) on every push to `main`. If `LEPTOS_SITE_ROOT` points at a site folder
+on disk, that folder is served instead, so server deployments are unaffected.
+
+## Closed engagements
+
+Setting an engagement to **closed** makes its findings, evidence, checklists
+and operation log read-only for everyone, in the UI and through the REST API
+and MCP. A PM can still edit the engagement's settings and team, and reopen
+it by changing the status back.
+
 ## Audit trail
 
 Every engagement keeps an append-only activity log (database triggers reject

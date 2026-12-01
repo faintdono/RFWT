@@ -728,7 +728,7 @@ pub async fn update_engagement(
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let mut tx = state.pool.begin().await?;
         sqlx::query(
             "UPDATE engagements SET name = ?, client = ?, kind = ?, starts_on = ?, ends_on = ?,
@@ -768,7 +768,7 @@ pub async fn update_engagement(
 pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let (name,): (String,) =
             sqlx::query_as("SELECT name FROM engagements WHERE id = ? AND deleted_at IS NULL")
                 .bind(id)
@@ -859,7 +859,7 @@ pub async fn list_members(id: i64) -> Result<Vec<Member>, ServerFnError> {
 pub async fn add_member(id: i64, username: String, role: String) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let role = parse("role", &role, Role::from_key)?;
         let (target,) = user_by_username(&state.pool, &username).await?;
         sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, ?)")
@@ -917,7 +917,7 @@ async fn ensure_another_pm(
 pub async fn set_member_role(id: i64, user_id: i64, role: String) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let role = parse("role", &role, Role::from_key)?;
         let mut tx = state.pool.begin().await?;
         if role != Role::Pm {
@@ -955,7 +955,7 @@ pub async fn set_member_role(id: i64, user_id: i64, role: String) -> Result<(), 
 pub async fn remove_member(id: i64, user_id: i64) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let mut tx = state.pool.begin().await?;
         ensure_another_pm(&mut tx, id, user_id).await?;
         sqlx::query("DELETE FROM members WHERE engagement_id = ? AND user_id = ?")
@@ -991,7 +991,7 @@ pub async fn add_group_to_engagement(
 ) -> Result<GroupAdded, ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let role = parse("role", &role, Role::from_key)?;
         let mut tx = state.pool.begin().await?;
         let size: Option<(i64,)> = sqlx::query_as(
@@ -1109,7 +1109,7 @@ async fn search_people(
 pub async fn search_for_engagement(id: i64, q: String) -> Result<Vec<SearchHit>, ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
-        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::authorize(&state.pool, &user, id, Need::ManageEngagement).await?;
         let Some(q) = search_text(&q) else {
             return Ok(Vec::new());
         };

@@ -30,7 +30,21 @@ pub struct AppState {
 
 /// Opens (creating if needed) the SQLite database and applies migrations.
 pub async fn connect(database_url: &str) -> Result<SqlitePool, Box<dyn std::error::Error>> {
-    let options = SqliteConnectOptions::from_str(database_url)?
+    connect_with(SqliteConnectOptions::from_str(database_url)?).await
+}
+
+/// [`connect`] for a database file path (local workspaces), so the path is
+/// never parsed as a URL.
+pub async fn connect_file(
+    path: &std::path::Path,
+) -> Result<SqlitePool, Box<dyn std::error::Error>> {
+    connect_with(SqliteConnectOptions::new().filename(path)).await
+}
+
+async fn connect_with(
+    options: SqliteConnectOptions,
+) -> Result<SqlitePool, Box<dyn std::error::Error>> {
+    let options = options
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal);

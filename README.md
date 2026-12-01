@@ -89,6 +89,8 @@ To populate an example engagement (`OSCP-A (Example)`) with targets, checklists,
 - **On startup:** set `RFWT_SEED_EXAMPLE=1` (idempotent; skips if already present).
 - **One-off CLI:** run `rfwt-server --seed-example` (or `cargo run -p rfwt-server --no-default-features -- --seed-example`).
 
+To run on one machine with no server (for example a Kali laptop), use a local workspace: `rfwt-server init <dir>` once, then `rfwt-server open <dir>`. See [docs/deployment.md](docs/deployment.md#local-workspace-no-server).
+
 Checks that CI runs on every pull request:
 
 ```sh
@@ -104,7 +106,8 @@ cargo deny --locked check
 
 ## Documentation
 
-- [docs/deployment.md](docs/deployment.md): building, settings, TLS and backups.
+- [docs/deployment.md](docs/deployment.md): building, settings, TLS, backups, and running as a local workspace with no server.
+- [docs/offline-field-mode-design.md](docs/offline-field-mode-design.md): design for engagements that forbid servers (PM and pentesters on local machines).
 - [docs/adr/](docs/adr/): architecture decision records.
 - [docs/redesign-system-design.md](docs/redesign-system-design.md): UI page anatomy and component contract.
 - [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md): product context and the visual design system.

@@ -1,0 +1,481 @@
+//! Server-mode compatibility gate.
+//!
+//! RFWT must keep working as a shared server (cloud or on-premises) exactly
+//! as `docs/deployment.md` describes, whatever local/offline modes are added.
+//! These tests drive the production router in-process against a file-backed
+//! database, the way `rfwt-server` runs with only today's settings, and fail
+//! if a change breaks sign-in, pages, uploads, file serving, exports, the
+//! REST API, MCP, or the security headers a TLS deployment relies on.
+
+#![recursion_limit = "256"]
+
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, Response, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use leptos::{config::LeptosOptions, server_fn::ServerFn};
+use rfwt_app::{
+    api::Login,
+    backend::{AppState, auth::bootstrap_admin, connect, example, tokens},
+    model::TokenScope,
+};
+use sqlx::{SqlitePool, migrate::Migrator};
+use tower::ServiceExt;
+
+const ADMIN: &str = "admin";
+const PASSWORD: &str = "correct-horse-battery-staple";
+
+/// Schema version of the last release. Bump it when a release ships so the
+/// upgrade test always starts from what deployed servers actually have.
+const RELEASED_SCHEMA_VERSION: i64 = 13;
+
+/// Leptos keeps server-function state process-wide, and a real server runs
+/// one router per process. Building several routers concurrently in one test
+/// binary can race, so these tests run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A fresh, unique directory under the system temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rfwt-test-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn db_url(dir: &Path) -> String {
+    format!("sqlite://{}", dir.join("rfwt.db").display())
+}
+
+fn options() -> LeptosOptions {
+    LeptosOptions::builder().output_name("rfwt").build()
+}
+
+async fn body_bytes(response: Response<Body>) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
+}
+
+async fn body_string(response: Response<Body>) -> String {
+    String::from_utf8(body_bytes(response).await).unwrap()
+}
+
+async fn send(router: &Router, request: Request<Body>) -> Response<Body> {
+    router.clone().oneshot(request).await.unwrap()
+}
+
+fn get(uri: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::get(uri);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn bearer_get(uri: &str, token: &str) -> Request<Body> {
+    Request::get(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// A tiny valid-looking PNG: the server sniffs the signature only.
+fn png() -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    v.extend_from_slice(b"\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0server-mode-test");
+    v
+}
+
+fn multipart(fields: &[(&str, &str)], file: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "rfwt-test-boundary";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// Starts the app the way `rfwt-server` does with today's environment:
+/// a file database (migrations run on connect), the bootstrap administrator
+/// and the example engagement.
+async fn start(dir: &Path) -> (Router, SqlitePool, i64) {
+    let pool = connect(&db_url(dir)).await.unwrap();
+    assert!(
+        bootstrap_admin(&pool, ADMIN, PASSWORD.to_owned())
+            .await
+            .unwrap()
+    );
+    let engagement = example::seed_example_for_first_admin(&pool)
+        .await
+        .unwrap()
+        .expect("example engagement is created");
+    let app = AppState {
+        pool: pool.clone(),
+        files_dir: dir.join("files"),
+    };
+    (rfwt_server::router(options(), app), pool, engagement)
+}
+
+async fn sign_in(router: &Router) -> String {
+    let response = send(
+        router,
+        Request::post(Login::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("username={ADMIN}&password={PASSWORD}")))
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        response.status().is_success() || response.status().is_redirection(),
+        "sign-in failed: {}",
+        response.status()
+    );
+    let set_cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .find(|c| c.contains("Max-Age=") && !c.contains("Max-Age=0"))
+        .expect("session cookie is set");
+    // A server deployment runs behind TLS: the session cookie must stay locked down.
+    for attr in ["HttpOnly", "Secure", "SameSite=Strict"] {
+        assert!(
+            set_cookie.contains(attr),
+            "cookie lacks {attr}: {set_cookie}"
+        );
+    }
+    set_cookie.split(';').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn server_mode_end_to_end() {
+    let _serial = serial();
+    let dir = TempDir::new("server");
+    let (router, pool, engagement) = start(dir.path()).await;
+
+    // Unauthenticated: pages render, data does not leak.
+    let login_page = send(&router, get("/login", None)).await;
+    assert_eq!(login_page.status(), StatusCode::OK);
+    let export_anon = send(
+        &router,
+        get(&format!("/engagements/{engagement}/export.json"), None),
+    )
+    .await;
+    assert_eq!(export_anon.status(), StatusCode::UNAUTHORIZED);
+
+    let cookie = sign_in(&router).await;
+
+    // A signed-in page carries the full set of security headers.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let h = page.headers();
+    assert_eq!(h[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
+    assert_eq!(h[header::X_FRAME_OPTIONS], "DENY");
+    assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let csp = h[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.contains("script-src 'self' 'nonce-"), "{csp}");
+    assert!(body_string(page).await.contains("OSCP-A"));
+
+    // Screenshot upload on a finding, then serve it back.
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (content_type, body) = multipart(
+        &[
+            ("finding_id", &finding.to_string()),
+            ("title", "Server mode smoke test"),
+        ],
+        &png(),
+    );
+    let upload = send(
+        &router,
+        Request::post("/upload")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert!(upload.status().is_redirection(), "{}", upload.status());
+    let location = upload.headers()[header::LOCATION].to_str().unwrap();
+    assert!(location.ends_with("upload=ok"), "{location}");
+
+    let (evidence,): (i64,) = sqlx::query_as(
+        "SELECT id FROM evidence WHERE engagement_id = ? AND title = 'Server mode smoke test'",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let file = send(&router, get(&format!("/files/{evidence}"), Some(&cookie))).await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(file.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(body_bytes(file).await, png());
+
+    // Exports.
+    let json = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/export.json"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(json.status(), StatusCode::OK);
+    let export: serde_json::Value = serde_json::from_str(&body_string(json).await).unwrap();
+    assert_eq!(export["engagement"]["id"], engagement);
+    let markdown = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/report.md"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(markdown.status(), StatusCode::OK);
+    for csv in ["activity/csv", "oplog/csv", "checklist/csv"] {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{csv}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "{csv}");
+    }
+
+    // REST API and MCP with an administrator-issued token.
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = ?")
+        .bind(ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let token = tokens::create(&pool, admin_id, "ci", TokenScope::ReadWrite, None, None)
+        .await
+        .unwrap()
+        .token;
+    let health = send(&router, bearer_get("/api/v1/health", &token)).await;
+    assert_eq!(health.status(), StatusCode::OK);
+    let list = send(&router, bearer_get("/api/v1/engagements", &token)).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    assert!(body_string(list).await.contains("OSCP-A"));
+    let no_token = send(&router, get("/api/v1/engagements", None)).await;
+    assert_eq!(no_token.status(), StatusCode::UNAUTHORIZED);
+    let mcp = send(
+        &router,
+        Request::post("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(mcp.status(), StatusCode::OK);
+    assert!(body_string(mcp).await.contains("\"result\""));
+}
+
+/// A database created by the last release upgrades in place: the automatic
+/// pre-migration backup is written, every pending migration applies, and the
+/// existing data still serves.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn released_database_upgrades_in_place() {
+    let _serial = serial();
+    let dir = TempDir::new("upgrade");
+    let all = sqlx::migrate!("../app/migrations");
+    let latest = all.iter().map(|m| m.version).max().unwrap();
+    assert!(
+        RELEASED_SCHEMA_VERSION <= latest,
+        "RELEASED_SCHEMA_VERSION is ahead of the migrations"
+    );
+
+    // Build the database as the released binary would have left it.
+    {
+        let released = Migrator {
+            migrations: Cow::Owned(
+                all.iter()
+                    .filter(|m| m.version <= RELEASED_SCHEMA_VERSION)
+                    .cloned()
+                    .collect(),
+            ),
+            ..Migrator::DEFAULT
+        };
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("rfwt.db"))
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        released.run(&pool).await.unwrap();
+        bootstrap_admin(&pool, ADMIN, PASSWORD.to_owned())
+            .await
+            .unwrap();
+        example::seed_example_for_first_admin(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        pool.close().await;
+    }
+
+    // Start the current binary on it.
+    let pool = connect(&db_url(dir.path())).await.unwrap();
+    let (applied,): (i64,) =
+        sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(applied, latest);
+    if latest > RELEASED_SCHEMA_VERSION {
+        let backup = dir.path().join(format!(
+            "rfwt.db.before-{:04}.bak",
+            RELEASED_SCHEMA_VERSION + 1
+        ));
+        assert!(backup.exists(), "missing {}", backup.display());
+    }
+
+    let (engagement,): (i64,) = sqlx::query_as("SELECT id FROM engagements LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let app = AppState {
+        pool,
+        files_dir: dir.path().join("files"),
+    };
+    let router = rfwt_server::router(options(), app);
+    let cookie = sign_in(&router).await;
+    let json = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/export.json"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(json.status(), StatusCode::OK);
+}
+
+/// Closing an engagement freezes its content over every write path, and a PM
+/// can still read it and reopen it.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn closed_engagement_is_read_only_over_http() {
+    let _serial = serial();
+    let dir = TempDir::new("closed");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    sqlx::query("UPDATE engagements SET status = 'closed' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (content_type, body) = multipart(
+        &[("finding_id", &finding.to_string()), ("title", "Too late")],
+        &png(),
+    );
+    let upload = send(
+        &router,
+        Request::post("/upload")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    let location = upload.headers()[header::LOCATION].to_str().unwrap();
+    assert!(location.ends_with("upload=closed"), "{location}");
+
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = ?")
+        .bind(ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let token = tokens::create(&pool, admin_id, "ci", TokenScope::ReadWrite, None, None)
+        .await
+        .unwrap()
+        .token;
+    let create = send(
+        &router,
+        Request::post(format!("/api/v1/engagements/{engagement}/findings"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"title":"Too late","severity":"low"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(create).await.contains("closed"));
+
+    // Reads still work.
+    let json = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/export.json"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(json.status(), StatusCode::OK);
+}

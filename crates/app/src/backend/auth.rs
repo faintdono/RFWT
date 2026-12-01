@@ -227,9 +227,19 @@ pub async fn require_admin() -> Result<(AppState, CurrentUser), AppError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Read,
+    /// Add or change findings, evidence, checklist results and the oplog.
+    /// Refused while the engagement is closed.
     Contribute,
+    /// Delete or restructure engagement content (PM only).
+    /// Refused while the engagement is closed.
     Manage,
+    /// Engagement settings and team (PM only). Allowed while closed, so a PM
+    /// can reopen the engagement or change who can read it.
+    ManageEngagement,
 }
+
+/// Shown when a write is attempted on a closed engagement.
+pub const MSG_CLOSED: &str = "This engagement is closed. A PM can reopen it to make changes.";
 
 /// The user's role on the engagement, if it permits `need`.
 /// Non-members get [`AppError::NotFound`] so engagement IDs cannot be probed.
@@ -239,24 +249,42 @@ pub async fn authorize(
     engagement_id: i64,
     need: Need,
 ) -> Result<Role, AppError> {
-    let role: Option<(String,)> =
-        sqlx::query_as("SELECT role FROM members WHERE engagement_id = ? AND user_id = ?")
-            .bind(engagement_id)
-            .bind(user.id)
-            .fetch_optional(pool)
-            .await?;
-    let role = role
-        .and_then(|(r,)| Role::from_key(&r))
-        .ok_or(AppError::NotFound)?;
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT m.role, e.status FROM members m JOIN engagements e ON e.id = m.engagement_id
+         WHERE m.engagement_id = ? AND m.user_id = ?",
+    )
+    .bind(engagement_id)
+    .bind(user.id)
+    .fetch_optional(pool)
+    .await?;
+    let (role, status) = row.ok_or(AppError::NotFound)?;
+    let role = Role::from_key(&role).ok_or(AppError::NotFound)?;
     let allowed = match need {
         Need::Read => true,
         Need::Contribute => role.can_contribute(),
-        Need::Manage => role.can_manage(),
+        Need::Manage | Need::ManageEngagement => role.can_manage(),
     };
-    if allowed {
-        Ok(role)
-    } else {
-        Err(AppError::Forbidden)
+    if !allowed {
+        return Err(AppError::Forbidden);
+    }
+    if matches!(need, Need::Contribute | Need::Manage) && status == "closed" {
+        return Err(AppError::invalid(MSG_CLOSED));
+    }
+    Ok(role)
+}
+
+/// For writes that are not tied to a member's role (API tokens): refuses
+/// them while the engagement is closed.
+pub async fn ensure_open(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {
+    let status: Option<(String,)> =
+        sqlx::query_as("SELECT status FROM engagements WHERE id = ? AND deleted_at IS NULL")
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?;
+    match status {
+        None => Err(AppError::NotFound),
+        Some((s,)) if s == "closed" => Err(AppError::invalid(MSG_CLOSED)),
+        Some(_) => Ok(()),
     }
 }
 
@@ -400,21 +428,93 @@ mod access_tests {
         join(&pool, other, &outsider, Role::Pm).await;
 
         use AppError::{Forbidden, NotFound};
-        let expected: [(&CurrentUser, [Result<(), AppError>; 3]); 4] = [
-            (&pm, [Ok(()), Ok(()), Ok(())]),
-            (&tester, [Ok(()), Ok(()), Err(Forbidden)]),
-            (&viewer, [Ok(()), Err(Forbidden), Err(Forbidden)]),
+        let expected: [(&CurrentUser, [Result<(), AppError>; 4]); 4] = [
+            (&pm, [Ok(()), Ok(()), Ok(()), Ok(())]),
+            (&tester, [Ok(()), Ok(()), Err(Forbidden), Err(Forbidden)]),
+            (
+                &viewer,
+                [Ok(()), Err(Forbidden), Err(Forbidden), Err(Forbidden)],
+            ),
             // Not a member: hidden, even with the PM role somewhere else.
-            (&outsider, [Err(NotFound), Err(NotFound), Err(NotFound)]),
+            (
+                &outsider,
+                [Err(NotFound), Err(NotFound), Err(NotFound), Err(NotFound)],
+            ),
         ];
         for (who, results) in expected {
-            for (need, want) in [Need::Read, Need::Contribute, Need::Manage]
-                .into_iter()
-                .zip(results)
+            for (need, want) in [
+                Need::Read,
+                Need::Contribute,
+                Need::Manage,
+                Need::ManageEngagement,
+            ]
+            .into_iter()
+            .zip(results)
             {
                 let got = authorize(&pool, who, e, need).await.map(|_| ());
                 assert_eq!(got, want, "{} needing {need:?}", who.username);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_engagements_are_read_only_but_can_be_reopened() {
+        let pool = pool().await;
+        let e = engagement(&pool).await;
+        let pm = user(&pool, "pm").await;
+        let tester = user(&pool, "tester").await;
+        join(&pool, e, &pm, Role::Pm).await;
+        join(&pool, e, &tester, Role::Pentester).await;
+        sqlx::query("UPDATE engagements SET status = 'closed' WHERE id = ?")
+            .bind(e)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let closed = Err(AppError::invalid(MSG_CLOSED));
+        for who in [&pm, &tester] {
+            assert_eq!(
+                authorize(&pool, who, e, Need::Read).await.map(|_| ()),
+                Ok(())
+            );
+            assert_eq!(
+                authorize(&pool, who, e, Need::Contribute).await.map(|_| ()),
+                closed
+            );
+        }
+        assert_eq!(
+            authorize(&pool, &pm, e, Need::Manage).await.map(|_| ()),
+            closed
+        );
+        // Role checks still come first: a tester learns nothing new.
+        assert_eq!(
+            authorize(&pool, &tester, e, Need::Manage).await,
+            Err(AppError::Forbidden)
+        );
+        // The PM can still change settings, e.g. reopen it.
+        assert_eq!(
+            authorize(&pool, &pm, e, Need::ManageEngagement)
+                .await
+                .map(|_| ()),
+            Ok(())
+        );
+        assert_eq!(ensure_open(&pool, e).await, closed);
+
+        for status in ["active", "reporting"] {
+            sqlx::query("UPDATE engagements SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(e)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                authorize(&pool, &tester, e, Need::Contribute)
+                    .await
+                    .map(|_| ()),
+                Ok(()),
+                "{status}"
+            );
+            assert_eq!(ensure_open(&pool, e).await, Ok(()), "{status}");
         }
     }
 

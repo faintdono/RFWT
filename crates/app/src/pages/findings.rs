@@ -2395,6 +2395,10 @@ const UPLOAD_MESSAGES: &[(&str, &str)] = &[
         "denied",
         "Your role on this engagement does not allow uploads.",
     ),
+    (
+        "closed",
+        "This engagement is closed. A PM can reopen it to make changes.",
+    ),
     ("error", "Upload failed. The server log has details."),
 ];
 
