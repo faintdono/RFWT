@@ -26,7 +26,7 @@ sha2 = "0.10.9"
 getrandom = "0.4.3"
 wasm-bindgen = "0.2.130"
 # Browser-only: reading a picked CSV file (both already in the tree through leptos).
-web-sys = { version = "0.3.107", features = ["Blob", "File", "FileList"] }
+web-sys = { version = "0.3.107", features = ["Blob", "File", "FileList", "Navigator", "Clipboard"] }
 wasm-bindgen-futures = "0.4.80"
 console_error_panic_hook = "0.1.7"
 

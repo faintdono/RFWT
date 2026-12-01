@@ -3,7 +3,7 @@
 use leptos::{html, prelude::*};
 use leptos_meta::Title;
 
-use super::{ConfirmDelete, Loading, err_text, error_view, form_status};
+use super::{ConfirmDelete, Loading, err_text, error_view, form_status, ok_version};
 use crate::{
     api::*,
     model::{
@@ -152,12 +152,17 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                             <a class="btn small" href=format!("/checklists/{tid}/csv") download="">
                                                                 "Export CSV"
                                                             </a>
-                                                            <ConfirmDelete label="Delete" aria_label=delete_label>
+                                                            <ConfirmDelete label="Delete" aria_label=delete_label close_on=ok_version(delete)>
                                                                 <ActionForm action=delete>
                                                                     <input type="hidden" name="template_id" value=tid/>
                                                                     <p class="help">"Engagements using it keep their items."</p>
-                                                                    <button class="btn danger small" type="submit">
-                                                                        "Delete checklist"
+                                                                    <button
+                                                                        class="btn danger small"
+                                                                        type="submit"
+                                                                        disabled=move || delete.pending().get()
+                                                                        aria-busy=move || delete.pending().get().to_string()
+                                                                    >
+                                                                        {move || if delete.pending().get() { "Deleting…" } else { "Delete checklist" }}
                                                                     </button>
                                                                 </ActionForm>
                                                             </ConfirmDelete>

@@ -288,7 +288,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "impact": { "type": "string" },
                         "remediation": { "type": "string" },
                         "refs": { "type": "string", "description": "One URL, CWE, or CVE per line" },
-                        "cvss_vector": { "type": "string", "description": "Optional CVSS 3.1 base vector" },
+                        "cvss_vector": { "type": "string", "description": "Optional score vector (CVSS:3.1/..., RISK:1.0/..., OWASP:5L/SL:..., OWASP:3L/SL:..., bare SL:..., or DREAD:1.0/...)" },
                         "checklist_ref": { "type": "string", "description": "Optional checklist item ref on this engagement" }
                     },
                     "required": ["engagement_id", "title", "severity"],

@@ -332,7 +332,7 @@ pub fn markdown(export: &Export) -> String {
         line("|---|---|---|---|");
         for (n, f) in export.findings.iter().enumerate() {
             let score_cell = match (f.cvss_score, crate::cvss::parse(&f.cvss_vector).ok()) {
-                (Some(s), Some(p)) => format!("{s:.1} ({})", p.kind.short_label()),
+                (Some(s), Some(p)) => format!("{s:.1} ({})", p.short_label()),
                 (Some(s), None) => format!("{s:.1}"),
                 (None, _) => "–".to_owned(),
             };
@@ -352,10 +352,27 @@ pub fn markdown(export: &Export) -> String {
         line("");
         line(&format!("- **Severity:** {}", f.severity.label()));
         if let Some(score) = f.cvss_score {
-            let scheme = crate::cvss::parse(&f.cvss_vector)
-                .map(|p| p.kind.label())
-                .unwrap_or("Score");
-            line(&format!("- **{scheme}:** {score:.1} (`{}`)", f.cvss_vector));
+            match crate::cvss::parse(&f.cvss_vector) {
+                Ok(p) if p.owasp.is_some() => {
+                    let o = p.owasp.unwrap();
+                    line(&format!(
+                        "- **{}:** {} — Likelihood {:.3} ({}), Impact {:.3} ({}) (`{}`)",
+                        p.label(),
+                        o.overall.label(),
+                        o.likelihood,
+                        o.likelihood_band.label(),
+                        o.impact,
+                        o.impact_band.label(),
+                        f.cvss_vector
+                    ));
+                }
+                Ok(p) => line(&format!(
+                    "- **{}:** {score:.1} (`{}`)",
+                    p.label(),
+                    f.cvss_vector
+                )),
+                Err(_) => line(&format!("- **Score:** {score:.1} (`{}`)", f.cvss_vector)),
+            }
         }
         if !f.target.is_empty() {
             line(&format!("- **Affected:** `{}`", f.target.replace('`', "'")));

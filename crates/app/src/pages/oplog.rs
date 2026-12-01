@@ -4,7 +4,8 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::{
-    Avatar, ConfirmDelete, Loading, error_view, form_status, use_engagement, use_id, with_id,
+    Avatar, ConfirmDelete, Loading, error_view, form_status, ok_version, use_engagement, use_id,
+    with_id,
 };
 use crate::{
     api::*,
@@ -256,12 +257,19 @@ fn OplogRow(
                     .then(|| {
                         view! {
                             <div class="oplog-delete">
-                                <ConfirmDelete label="Delete" aria_label=delete_label.clone()>
+                                <ConfirmDelete label="Delete" aria_label=delete_label.clone() close_on=ok_version(remove)>
                                     <ActionForm action=remove>
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="entry_id" value=e.id/>
                                         <p class="help">"The deletion is recorded in the activity log."</p>
-                                        <button class="btn danger small" type="submit">"Delete entry"</button>
+                                        <button
+                                            class="btn danger small"
+                                            type="submit"
+                                            disabled=move || remove.pending().get()
+                                            aria-busy=move || remove.pending().get().to_string()
+                                        >
+                                            {move || if remove.pending().get() { "Deleting…" } else { "Delete entry" }}
+                                        </button>
                                     </ActionForm>
                                 </ConfirmDelete>
                             </div>

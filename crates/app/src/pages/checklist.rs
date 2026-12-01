@@ -6,7 +6,7 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use super::{
     ConfirmDelete, Loading, ProgressMeter, SeverityTag, err_text, error_view,
     findings::{AddEvidence, EvidenceBlock},
-    form_status, use_engagement, use_id, with_id,
+    form_status, ok_version, use_engagement, use_id, with_id,
 };
 use crate::{
     api::*,
@@ -467,10 +467,11 @@ fn RemoveChecklist(
                     item_count(item_total as i64),
                 )}
             </p>
-            <ConfirmDelete label="Remove checklist">
+            <ConfirmDelete label="Remove checklist" close_on=ok_version(action)>
                 <ActionForm action=action>
                     <input type="hidden" name="id" value=engagement/>
                     <input type="hidden" name="source" value=source.clone()/>
+                    {form_status(action.value(), None)}
                     <button
                         class="btn danger"
                         type="submit"
@@ -856,12 +857,17 @@ fn CheckDetail(
                                                                     .then(|| {
                                                                         view! {
                                                                             <div class="comment-delete">
-                                                                                <ConfirmDelete label="Delete" aria_label=delete_label>
+                                                                                <ConfirmDelete label="Delete" aria_label=delete_label close_on=ok_version(delete_comment)>
                                                                                     <ActionForm action=delete_comment>
                                                                                         <input type="hidden" name="id" value=eid/>
                                                                                         <input type="hidden" name="comment_id" value=c.id/>
-                                                                                        <button class="btn danger small" type="submit">
-                                                                                            "Delete comment"
+                                                                                        <button
+                                                                                            class="btn danger small"
+                                                                                            type="submit"
+                                                                                            disabled=move || delete_comment.pending().get()
+                                                                                            aria-busy=move || delete_comment.pending().get().to_string()
+                                                                                        >
+                                                                                            {move || if delete_comment.pending().get() { "Deleting…" } else { "Delete comment" }}
                                                                                         </button>
                                                                                     </ActionForm>
                                                                                 </ConfirmDelete>
@@ -1013,24 +1019,31 @@ fn AddChecklist(
                 <input type="hidden" name="id" value=engagement/>
                 <div class="field">
                     <label for="add-template">"Checklist"</label>
-                    <select id="add-template" name="template_id" node_ref=picker aria-describedby="add-template-help">
-                        <Suspense>
-                            {move || Suspend::new(async move {
-                                templates
-                                    .await
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|t| {
-                                        view! {
-                                            <option value=t.id>
-                                                {format!("{} ({}, {})", t.name, t.engagement_type, item_count(t.item_count))}
-                                            </option>
-                                        }
-                                    })
-                                    .collect_view()
-                            })}
-                        </Suspense>
-                    </select>
+                    <Suspense fallback=|| {
+                        view! {
+                            <select id="add-template" name="template_id" disabled aria-describedby="add-template-help">
+                                <option value="">"Loading…"</option>
+                            </select>
+                        }
+                    }>
+                        {move || Suspend::new(async move {
+                            let list = templates.await.unwrap_or_default();
+                            view! {
+                                <select id="add-template" name="template_id" node_ref=picker aria-describedby="add-template-help">
+                                    {list
+                                        .into_iter()
+                                        .map(|t| {
+                                            view! {
+                                                <option value=t.id>
+                                                    {format!("{} ({}, {})", t.name, t.engagement_type, item_count(t.item_count))}
+                                                </option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                            }
+                        })}
+                    </Suspense>
                     <p id="add-template-help" class="help">"Items already on this engagement are skipped."</p>
                 </div>
                 {result}

@@ -5,8 +5,8 @@ use leptos_meta::Title;
 use leptos_router::hooks::use_query_map;
 
 use super::{
-    ConfirmDelete, Loading, SeverityStrip, SeverityTag, error_view, form_status, use_engagement,
-    use_id, with_id,
+    ConfirmDelete, Loading, SeverityStrip, SeverityTag, error_view, form_status, ok_version,
+    use_engagement, use_id, with_id,
 };
 use crate::{
     api::*,
@@ -74,7 +74,7 @@ pub(super) fn score_cell(vector: &str) -> AnyView {
         Ok(c) if !vector.trim().is_empty() => view! {
             <span class="score-cell">
                 <span class="mono num score-num">{format!("{:.1}", c.score)}</span>
-                <span class="score-kind">{c.kind.short_label()}</span>
+                <span class="score-kind">{c.short_label()}</span>
             </span>
         }
         .into_any(),
@@ -576,10 +576,13 @@ impl CalcMode {
 }
 
 /// Interactive multi-scheme score calculator (CVSS 3.1, 5x5 Risk Matrix,
-/// OWASP Risk Rating, and DREAD) bound to a hidden `cvss_vector` input.
+/// OWASP Risk Assessment in 3 Levels & 5 Levels, and DREAD) bound to a hidden
+/// `cvss_vector` input.
 #[component]
 fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl IntoView {
-    use crate::cvss::{CalcKind, CvssMetrics, DreadMetrics, OwaspMetrics, RiskMatrixMetrics};
+    use crate::cvss::{
+        CalcKind, CvssMetrics, DreadMetrics, OwaspMetrics, OwaspScale, RiskMatrixMetrics,
+    };
 
     let trimmed = initial_vector.trim().to_owned();
     let initial_mode = if trimmed.is_empty() {
@@ -593,24 +596,49 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         }
     };
 
+    let initial_owasp = OwaspMetrics::from_vector(&trimmed).unwrap_or_default();
     let mode = RwSignal::new(initial_mode);
     let cvss_m = RwSignal::new(CvssMetrics::from_vector(&trimmed).unwrap_or_default());
     let risk_m = RwSignal::new(RiskMatrixMetrics::from_vector(&trimmed).unwrap_or_default());
-    let owasp_m = RwSignal::new(OwaspMetrics::from_vector(&trimmed).unwrap_or_default());
+    let owasp_m = RwSignal::new(initial_owasp);
+    let owasp_vec_text = RwSignal::new(initial_owasp.to_bare_vector());
+    let owasp_copied = RwSignal::new(false);
     let dread_m = RwSignal::new(DreadMetrics::from_vector(&trimmed).unwrap_or_default());
-    let vector = RwSignal::new(trimmed.clone());
+    let vector = RwSignal::new(if initial_mode == CalcMode::Owasp {
+        initial_owasp.to_vector()
+    } else {
+        trimmed.clone()
+    });
 
     let switch_mode = move |next: CalcMode| {
         mode.set(next);
+        owasp_copied.set(false);
         let next_vec = match next {
             CalcMode::None => String::new(),
             CalcMode::Cvss31 => cvss_m.get_untracked().to_vector(),
             CalcMode::RiskMatrix => risk_m.get_untracked().to_vector(),
-            CalcMode::Owasp => owasp_m.get_untracked().to_vector(),
+            CalcMode::Owasp => {
+                let cur = owasp_m.get_untracked();
+                owasp_vec_text.set(cur.to_bare_vector());
+                cur.to_vector()
+            }
             CalcMode::Dread => dread_m.get_untracked().to_vector(),
         };
         vector.set(next_vec);
     };
+
+    let sync_owasp = move |next: OwaspMetrics| {
+        owasp_m.set(next);
+        owasp_vec_text.set(next.to_bare_vector());
+        vector.set(next.to_vector());
+        owasp_copied.set(false);
+    };
+
+    let pick_owasp_factor = Callback::new(move |(idx, val): (usize, u8)| {
+        let mut next = owasp_m.get_untracked();
+        next.set(idx, val);
+        sync_owasp(next);
+    });
 
     let scored = Memo::new(move |_| {
         let v = vector.get();
@@ -626,8 +654,11 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         Some(Ok(c)) => c.rating.map(Severity::key),
         _ => None,
     };
-    let score_status = move || {
-        match scored.get() {
+    let score_owasp_risk = move || match scored.get() {
+        Some(Ok(c)) => c.owasp.map(|o| o.overall.key()),
+        _ => None,
+    };
+    let score_status = move || match scored.get() {
         None => view! {
             <p id="f-cvss-help" class="help">
                 "Optional. Pick a calculator above to compute a CVSS or risk score."
@@ -635,22 +666,62 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         }
         .into_any(),
         Some(Err(e)) => view! { <p id="f-cvss-help" class="help is-error">{e}</p> }.into_any(),
-        Some(Ok(c)) => match c.rating {
-            None => view! {
-                <p id="f-cvss-help" class="help">
-                    {format!("{} scores 0.0 (informational).", c.kind.label())}
-                </p>
+        Some(Ok(c)) => match (c.owasp, c.rating) {
+            (Some(o), Some(r)) if r == severity.get() => {
+                let msg = if o.overall.label() == r.label() {
+                    format!(
+                        "{} rates {}, matching the finding severity.",
+                        c.label(),
+                        o.overall.label()
+                    )
+                } else {
+                    format!(
+                        "{} rates {} (maps to {} severity, matching the finding).",
+                        c.label(),
+                        o.overall.label(),
+                        r.label()
+                    )
+                };
+                view! { <p id="f-cvss-help" class="help">{msg}</p> }.into_any()
             }
-            .into_any(),
-            Some(r) if r == severity.get() => view! {
-                <p id="f-cvss-help" class="help">
-                    {format!("{} rates {}, matching the finding severity.", c.kind.label(), r.label())}
-                </p>
-            }
-            .into_any(),
-            Some(r) => view! {
+            (Some(o), Some(r)) => view! {
                 <p id="f-cvss-help" class="help calc-sync-line">
-                    <span>{format!("{} rates {}. ", c.kind.label(), r.label())}</span>
+                    <span>
+                        {format!(
+                            "{} rates {} (L {:.3} {}, I {:.3} {}). ",
+                            c.label(),
+                            o.overall.label(),
+                            o.likelihood,
+                            o.likelihood_band.label(),
+                            o.impact,
+                            o.impact_band.label()
+                        )}
+                    </span>
+                    <button
+                        type="button"
+                        class="btn small"
+                        on:click=move |_| severity.set(r)
+                    >
+                        {format!("Set severity to {}", r.label())}
+                    </button>
+                </p>
+            }
+            .into_any(),
+            (_, None) => view! {
+                <p id="f-cvss-help" class="help">
+                    {format!("{} scores 0.0 (informational).", c.label())}
+                </p>
+            }
+            .into_any(),
+            (_, Some(r)) if r == severity.get() => view! {
+                <p id="f-cvss-help" class="help">
+                    {format!("{} rates {}, matching the finding severity.", c.label(), r.label())}
+                </p>
+            }
+            .into_any(),
+            (_, Some(r)) => view! {
+                <p id="f-cvss-help" class="help calc-sync-line">
+                    <span>{format!("{} rates {}. ", c.label(), r.label())}</span>
                     <button
                         type="button"
                         class="btn small"
@@ -662,12 +733,27 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
             }
             .into_any(),
         },
-    }
     };
 
     let set_cvss = move |f: fn(&mut CvssMetrics, char), ch: char| {
         cvss_m.update(|m| f(m, ch));
         vector.set(cvss_m.get_untracked().to_vector());
+    };
+
+    let owasp_vec_input = NodeRef::<leptos::html::Input>::new();
+    let copy_owasp_vector = move |_| {
+        let bare = owasp_m.get_untracked().to_bare_vector();
+        owasp_vec_text.set(bare.clone());
+        if let Some(el) = owasp_vec_input.get() {
+            el.select();
+        }
+        #[cfg(feature = "hydrate")]
+        {
+            let _ = window().navigator().clipboard().write_text(&bare);
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = &bare;
+        owasp_copied.set(true);
     };
 
     const LIKELIHOOD_LABELS: [(u8, &str); 5] = [
@@ -713,12 +799,22 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                         </fieldset>
                     </div>
                     <div class="calc-readout">
-                        <output class="cvss-score mono" data-severity=score_severity aria-live="polite">
+                        <output
+                            class="cvss-score mono"
+                            data-severity=score_severity
+                            data-owasp-risk=score_owasp_risk
+                            aria-live="polite"
+                        >
                             <span class="calc-score-num">{score_display}</span>
                             {move || match scored.get() {
-                                Some(Ok(c)) => c
-                                    .rating
-                                    .map(|r| view! { <span class="calc-score-sev">{r.label()}</span> }),
+                                Some(Ok(c)) => match c.owasp {
+                                    Some(o) => Some(
+                                        view! { <span class="calc-score-sev">{o.overall.label()}</span> },
+                                    ),
+                                    None => c
+                                        .rating
+                                        .map(|r| view! { <span class="calc-score-sev">{r.label()}</span> }),
+                                },
                                 _ => None,
                             }}
                         </output>
@@ -909,67 +1005,204 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                     </div>
                 </div>
 
-                // 3. OWASP Risk Rating calculator
-                <div class="calc-body" hidden=move || mode.get() != CalcMode::Owasp>
-                    <div class="calc-columns">
-                        <div class="calc-group">
-                            <h4 class="calc-group-title">
-                                "Likelihood factors · "
-                                <span class="mono num">{move || format!("{:.1}/9", owasp_m.get().likelihood())}</span>
-                            </h4>
-                            <SliderRow
-                                id="owasp-ta"
-                                label="Threat agent factors"
-                                help="Skill level, motive, opportunity, population size"
-                                max=9
-                                value=Signal::derive(move || owasp_m.get().threat_agent)
-                                on_change=Callback::new(move |v| {
-                                    owasp_m.update(|m| m.threat_agent = v);
-                                    vector.set(owasp_m.get_untracked().to_vector());
-                                })
-                            />
-                            <SliderRow
-                                id="owasp-vf"
-                                label="Vulnerability factors"
-                                help="Ease of discovery, ease of exploit, awareness, intrusion detection"
-                                max=9
-                                value=Signal::derive(move || owasp_m.get().vulnerability)
-                                on_change=Callback::new(move |v| {
-                                    owasp_m.update(|m| m.vulnerability = v);
-                                    vector.set(owasp_m.get_untracked().to_vector());
-                                })
-                            />
+                // 3. OWASP Risk Assessment Calculator (3 Levels & 5 Levels, all 16 factors)
+                <div class="calc-body owasp-calc" hidden=move || mode.get() != CalcMode::Owasp>
+                    <div class="owasp-toolbar">
+                        <div class="owasp-level-switch">
+                            <span class="calc-metric-label">"Select risk levels"</span>
+                            <fieldset class="segmented">
+                                <legend class="visually-hidden">"OWASP risk level scale"</legend>
+                                {OwaspScale::ALL
+                                    .into_iter()
+                                    .map(|sc| {
+                                        view! {
+                                            <label>
+                                                <input
+                                                    type="radio"
+                                                    name="owasp-level-scale"
+                                                    value=sc.label()
+                                                    checked=move || owasp_m.get().scale == sc
+                                                    on:change=move |_| {
+                                                        let mut next = owasp_m.get_untracked();
+                                                        next.scale = sc;
+                                                        sync_owasp(next);
+                                                    }
+                                                />
+                                                {sc.label()}
+                                            </label>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </fieldset>
                         </div>
-                        <div class="calc-group">
-                            <h4 class="calc-group-title">
-                                "Impact factors · "
-                                <span class="mono num">{move || format!("{:.1}/9", owasp_m.get().impact())}</span>
-                            </h4>
-                            <SliderRow
-                                id="owasp-ti"
-                                label="Technical impact"
-                                help="Loss of confidentiality, integrity, availability, accountability"
-                                max=9
-                                value=Signal::derive(move || owasp_m.get().technical_impact)
-                                on_change=Callback::new(move |v| {
-                                    owasp_m.update(|m| m.technical_impact = v);
-                                    vector.set(owasp_m.get_untracked().to_vector());
-                                })
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=move |_| {
+                                let scale = owasp_m.get_untracked().scale;
+                                sync_owasp(OwaspMetrics {
+                                    scale,
+                                    ..OwaspMetrics::default()
+                                });
+                            }
+                        >
+                            "Reset factors"
+                        </button>
+                    </div>
+
+                    {move || {
+                        let s = owasp_m.get().summary();
+                        view! {
+                            <div class="owasp-score-strip" role="region" aria-label="OWASP calculated scores">
+                                <div class="owasp-score-card overall" data-owasp-risk=s.overall.key()>
+                                    <span class="owasp-score-label">"Overall risk score"</span>
+                                    <span class="owasp-overall-badge" data-owasp-risk=s.overall.key()>
+                                        <span class="owasp-risk-dot" aria-hidden="true"></span>
+                                        {s.overall.label()}
+                                    </span>
+                                </div>
+                                <div class="owasp-score-card" data-owasp-risk=s.likelihood_band.key()>
+                                    <span class="owasp-score-label">"Likelihood score"</span>
+                                    <div class="owasp-score-val-row">
+                                        <span class="mono num owasp-score-num">{format!("{:.3}", s.likelihood)}</span>
+                                        <span class="owasp-band-pill" data-owasp-risk=s.likelihood_band.key()>
+                                            <span class="owasp-risk-dot" aria-hidden="true"></span>
+                                            {s.likelihood_band.label()}
+                                        </span>
+                                    </div>
+                                </div>
+                                <div class="owasp-score-card" data-owasp-risk=s.impact_band.key()>
+                                    <span class="owasp-score-label">"Impact score"</span>
+                                    <div class="owasp-score-val-row">
+                                        <span class="mono num owasp-score-num">{format!("{:.3}", s.impact)}</span>
+                                        <span class="owasp-band-pill" data-owasp-risk=s.impact_band.key()>
+                                            <span class="owasp-risk-dot" aria-hidden="true"></span>
+                                            {s.impact_band.label()}
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    }}
+
+                    <div class="field owasp-vector-field">
+                        <label for="f-owasp-vec">
+                            "VECTOR (paste 16-factor vector or riskcalculator.pages.dev URL)"
+                        </label>
+                        <div class="owasp-vector-row">
+                            <input
+                                id="f-owasp-vec"
+                                node_ref=owasp_vec_input
+                                class="mono"
+                                maxlength="300"
+                                spellcheck="false"
+                                autocomplete="off"
+                                placeholder="SL:1/M:1/O:0/S:0/ED:1/EE:1/A:1/ID:1/LC:0/LI:0/LAV:0/LAC:1/FD:0/RD:0/NC:0/PV:0"
+                                aria-describedby="f-cvss-help"
+                                aria-invalid=move || matches!(scored.get(), Some(Err(_))).then_some("true")
+                                prop:value=move || owasp_vec_text.get()
+                                on:input=move |ev| {
+                                    let val = event_target_value(&ev);
+                                    owasp_copied.set(false);
+                                    let cur_scale = owasp_m.get_untracked().scale;
+                                    match OwaspMetrics::from_input(&val, cur_scale) {
+                                        Ok(parsed) => {
+                                            owasp_m.set(parsed);
+                                            owasp_vec_text.set(val);
+                                            vector.set(parsed.to_vector());
+                                        }
+                                        Err(_) => {
+                                            owasp_vec_text.set(val.clone());
+                                            let trimmed_val = val.trim();
+                                            let candidate = if trimmed_val.is_empty() {
+                                                String::new()
+                                            } else if trimmed_val.starts_with("OWASP:")
+                                                || trimmed_val.starts_with("SL:")
+                                                || trimmed_val.starts_with("(SL:")
+                                                || trimmed_val.contains("vector=SL:")
+                                            {
+                                                trimmed_val.to_owned()
+                                            } else {
+                                                format!("{}{trimmed_val}", cur_scale.prefix())
+                                            };
+                                            vector.set(candidate);
+                                        }
+                                    }
+                                }
+                                on:blur=move |_| {
+                                    if matches!(scored.get_untracked(), Some(Ok(_))) {
+                                        owasp_vec_text.set(owasp_m.get_untracked().to_bare_vector());
+                                    }
+                                }
                             />
-                            <SliderRow
-                                id="owasp-bi"
-                                label="Business impact"
-                                help="Financial damage, reputation, non-compliance, privacy violation"
-                                max=9
-                                value=Signal::derive(move || owasp_m.get().business_impact)
-                                on_change=Callback::new(move |v| {
-                                    owasp_m.update(|m| m.business_impact = v);
-                                    vector.set(owasp_m.get_untracked().to_vector());
-                                })
-                            />
+                            <button
+                                type="button"
+                                class="btn owasp-copy-btn"
+                                on:click=copy_owasp_vector
+                            >
+                                {move || if owasp_copied.get() { "Copied" } else { "Copy vector" }}
+                            </button>
                         </div>
                     </div>
-                    <p class="mono muted calc-vector-preview">{move || vector.get()}</p>
+
+                    <div class="owasp-visuals">
+                        <OwaspRadarChart metrics=Signal::derive(move || owasp_m.get())/>
+                        <OwaspMatrixPreview summary=Signal::derive(move || owasp_m.get().summary())/>
+                    </div>
+
+                    <div class="calc-columns owasp-factor-grid">
+                        <div class="calc-group owasp-factor-card">
+                            <h4
+                                class="calc-group-title owasp-group-head"
+                                title="The first set of factors are related to the threat agent involved. The goal here is to estimate the likelihood of a successful attack by this group of threat agents."
+                            >
+                                <span>"Threat agent factors"</span>
+                                <span class="mono num">{move || format!("{:.2}/9", owasp_m.get().threat_agent_avg())}</span>
+                            </h4>
+                            {(0..4_usize)
+                                .map(|idx| view! { <OwaspFactorSelect index=idx metrics=owasp_m on_pick=pick_owasp_factor/> })
+                                .collect_view()}
+                        </div>
+
+                        <div class="calc-group owasp-factor-card">
+                            <h4
+                                class="calc-group-title owasp-group-head"
+                                title="Technical impact can be broken down into factors aligned with traditional security areas of concern: confidentiality, integrity, availability, and accountability."
+                            >
+                                <span>"Technical impact factors"</span>
+                                <span class="mono num">{move || format!("{:.2}/9", owasp_m.get().technical_impact_avg())}</span>
+                            </h4>
+                            {(8..12_usize)
+                                .map(|idx| view! { <OwaspFactorSelect index=idx metrics=owasp_m on_pick=pick_owasp_factor/> })
+                                .collect_view()}
+                        </div>
+
+                        <div class="calc-group owasp-factor-card">
+                            <h4
+                                class="calc-group-title owasp-group-head"
+                                title="The next set of factors are related to the vulnerability involved. The goal here is to estimate the likelihood of the particular vulnerability involved being discovered and exploited."
+                            >
+                                <span>"Vulnerability factors"</span>
+                                <span class="mono num">{move || format!("{:.2}/9", owasp_m.get().vulnerability_avg())}</span>
+                            </h4>
+                            {(4..8_usize)
+                                .map(|idx| view! { <OwaspFactorSelect index=idx metrics=owasp_m on_pick=pick_owasp_factor/> })
+                                .collect_view()}
+                        </div>
+
+                        <div class="calc-group owasp-factor-card">
+                            <h4
+                                class="calc-group-title owasp-group-head"
+                                title="The business impact stems from the technical impact, but requires a deep understanding of what is important to the company running the application."
+                            >
+                                <span>"Business impact factors"</span>
+                                <span class="mono num">{move || format!("{:.2}/9", owasp_m.get().business_impact_avg())}</span>
+                            </h4>
+                            {(12..16_usize)
+                                .map(|idx| view! { <OwaspFactorSelect index=idx metrics=owasp_m on_pick=pick_owasp_factor/> })
+                                .collect_view()}
+                        </div>
+                    </div>
                 </div>
 
                 // 4. DREAD calculator
@@ -1043,6 +1276,274 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         </div>
     }
         .into_any()
+}
+
+#[component]
+fn OwaspFactorSelect(
+    index: usize,
+    metrics: RwSignal<crate::cvss::OwaspMetrics>,
+    on_pick: Callback<(usize, u8)>,
+) -> impl IntoView {
+    let spec = &crate::cvss::OWASP_FACTORS[index];
+    let select_id = format!("owasp-f-{}", spec.key.to_ascii_lowercase());
+    let initial_val = metrics.get_untracked().get(index);
+
+    view! {
+        <div class="owasp-factor-row">
+            <div class="owasp-factor-label-row">
+                <label for=select_id.clone() title=spec.description>
+                    {spec.label}
+                    " "
+                    <span class="mono muted owasp-factor-key">{format!("({})", spec.key)}</span>
+                </label>
+                <span class="mono num owasp-factor-val">
+                    {move || metrics.get().get(index)}
+                </span>
+            </div>
+            <select
+                id=select_id
+                title=spec.description
+                prop:value=move || metrics.get().get(index).to_string()
+                on:change=move |ev| {
+                    if let Ok(v) = event_target_value(&ev).parse::<u8>() {
+                        on_pick.run((index, v));
+                    }
+                }
+            >
+                {spec
+                    .options
+                    .iter()
+                    .copied()
+                    .map(|(num, text)| {
+                        view! {
+                            <option value=num.to_string() selected=num == initial_val>
+                                {text}
+                            </option>
+                        }
+                    })
+                    .collect_view()}
+            </select>
+        </div>
+    }
+}
+
+#[component]
+fn OwaspRadarChart(metrics: Signal<crate::cvss::OwaspMetrics>) -> impl IntoView {
+    use crate::cvss::OWASP_FACTORS;
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    view! {
+        <div class="owasp-radar-wrap">
+            <span class="calc-metric-label">"16-factor profile (0–10)"</span>
+            {move || {
+                let m = metrics.get();
+                let vals = m.values();
+                let risk_key = m.summary().overall.key();
+                let n = OWASP_FACTORS.len();
+                let (cx, cy, radius) = (170.0_f64, 146.0_f64, 96.0_f64);
+                let angle = |i: usize| -> f64 { (i as f64 * TAU / n as f64) - FRAC_PI_2 };
+                let pt = |i: usize, r: f64| -> (f64, f64) {
+                    let a = angle(i);
+                    (cx + r * a.cos(), cy + r * a.sin())
+                };
+                let ring_points = |frac: f64| -> String {
+                    (0..n)
+                        .map(|i| {
+                            let (x, y) = pt(i, radius * frac);
+                            format!("{x:.1},{y:.1}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let poly_points: String = vals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let r = radius * (f64::from(v) / 10.0);
+                        let (x, y) = pt(i, r);
+                        format!("{x:.1},{y:.1}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let aria_summary = OWASP_FACTORS
+                    .iter()
+                    .zip(vals.iter())
+                    .map(|(spec, v)| format!("{} {v}", spec.radar_label))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                view! {
+                    <svg
+                        class="owasp-radar-svg"
+                        data-owasp-risk=risk_key
+                        viewBox="0 0 340 292"
+                        role="img"
+                        aria-label=format!("OWASP 16-factor radar chart: {aria_summary}")
+                    >
+                        {[0.2_f64, 0.4, 0.6, 0.8, 1.0]
+                            .into_iter()
+                            .map(|frac| {
+                                view! {
+                                    <polygon
+                                        class=if (frac - 1.0_f64).abs() < f64::EPSILON {
+                                            "radar-ring outer"
+                                        } else {
+                                            "radar-ring"
+                                        }
+                                        points=ring_points(frac)
+                                    />
+                                }
+                            })
+                            .collect_view()}
+                        {(0..n)
+                            .map(|i| {
+                                let (x2, y2) = pt(i, radius);
+                                view! {
+                                    <line
+                                        class="radar-spoke"
+                                        x1=format!("{cx:.1}")
+                                        y1=format!("{cy:.1}")
+                                        x2=format!("{x2:.1}")
+                                        y2=format!("{y2:.1}")
+                                    />
+                                }
+                            })
+                            .collect_view()}
+                        <polygon class="owasp-radar-area" points=poly_points/>
+                        {OWASP_FACTORS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, spec)| {
+                                let v = vals[i];
+                                let (vx, vy) = pt(i, radius * (f64::from(v) / 10.0));
+                                let (lx, ly) = pt(i, radius + 18.0);
+                                let cos = angle(i).cos();
+                                let anchor = if cos > 0.25 {
+                                    "start"
+                                } else if cos < -0.25 {
+                                    "end"
+                                } else {
+                                    "middle"
+                                };
+                                view! {
+                                    <g>
+                                        <title>{format!("{}: {v}/9", spec.radar_label)}</title>
+                                        <circle
+                                            class="owasp-radar-dot"
+                                            cx=format!("{vx:.1}")
+                                            cy=format!("{vy:.1}")
+                                            r="3"
+                                        />
+                                        <text
+                                            class="owasp-radar-label"
+                                            x=format!("{lx:.1}")
+                                            y=format!("{:.1}", ly + 3.5)
+                                            text-anchor=anchor
+                                        >
+                                            {format!("{} {v}", spec.key)}
+                                        </text>
+                                    </g>
+                                }
+                            })
+                            .collect_view()}
+                    </svg>
+                }
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn OwaspMatrixPreview(summary: Signal<crate::cvss::OwaspSummary>) -> impl IntoView {
+    use crate::cvss::{OwaspRisk, OwaspScale};
+
+    view! {
+        <div class="owasp-matrix-wrap">
+            {move || {
+                let s = summary.get();
+                let bands = s.scale.bands();
+                let cols = bands.len();
+                let scale_note = match s.scale {
+                    OwaspScale::Three => "<3 Low · 3–5.999 Medium · ≥6 High",
+                    OwaspScale::Five => {
+                        "≤1.8 Low · ≤3.6 Rather Low · ≤5.4 Medium · ≤7.2 Rather High · >7.2 High"
+                    }
+                };
+                view! {
+                    <div class="owasp-matrix-head">
+                        <span class="calc-metric-label">
+                            {format!("{} criticality matrix", s.scale.label())}
+                        </span>
+                        <span class="muted owasp-matrix-note">{scale_note}</span>
+                    </div>
+                    <div
+                        class="owasp-matrix-grid"
+                        data-cols=cols.to_string()
+                        role="table"
+                        aria-label=format!("OWASP {} likelihood by impact matrix", s.scale.label())
+                    >
+                        <div class="owasp-matrix-corner muted" role="columnheader">"L \\ I"</div>
+                        {bands
+                            .iter()
+                            .copied()
+                            .map(|ib| {
+                                view! {
+                                    <div class="owasp-matrix-axis muted" role="columnheader" title=ib.label()>
+                                        {ib.short_label()}
+                                    </div>
+                                }
+                            })
+                            .collect_view()}
+                        {bands
+                            .iter()
+                            .copied()
+                            .rev()
+                            .map(|lb| {
+                                view! {
+                                    <div class="owasp-matrix-axis muted" role="rowheader" title=lb.label()>
+                                        {lb.short_label()}
+                                    </div>
+                                    {bands
+                                        .iter()
+                                        .copied()
+                                        .map(|ib| {
+                                            let cell_risk = OwaspRisk::from_bands(lb, ib, s.scale);
+                                            let active = lb == s.likelihood_band && ib == s.impact_band;
+                                            let text = if cols == 5 {
+                                                cell_risk.short_label()
+                                            } else {
+                                                cell_risk.label()
+                                            };
+                                            view! {
+                                                <div
+                                                    class="owasp-matrix-cell"
+                                                    role="cell"
+                                                    data-owasp-risk=cell_risk.key()
+                                                    data-active=active.then_some("true")
+                                                    title=format!(
+                                                        "Likelihood: {} × Impact: {} → {}",
+                                                        lb.label(),
+                                                        ib.label(),
+                                                        cell_risk.label()
+                                                    )
+                                                >
+                                                    {text}
+                                                </div>
+                                            }
+                                        })
+                                        .collect_view()}
+                                }
+                            })
+                            .collect_view()}
+                    </div>
+                    <div class="risk-axis-hint owasp-axis-hint muted">
+                        <span>"Impact →"</span>
+                        <span>"↑ Likelihood"</span>
+                    </div>
+                }
+            }}
+        </div>
+    }
 }
 
 #[component]
@@ -1646,8 +2147,22 @@ pub fn FindingPage() -> impl IntoView {
                                             Ok(c) if !f.cvss_vector.trim().is_empty() => view! {
                                                 <div class="finding-score-row">
                                                     <span class="mono num finding-cvss">{format!("{:.1}", c.score)}</span>
-                                                    <span class="chip neutral">{c.kind.label()}</span>
+                                                    <span class="chip neutral">{c.label()}</span>
                                                 </div>
+                                                {c.owasp.map(|o| {
+                                                    view! {
+                                                        <span class="mono muted owasp-aside-sub">
+                                                            {format!(
+                                                                "{} · L {:.3} ({}) · I {:.3} ({})",
+                                                                o.overall.label(),
+                                                                o.likelihood,
+                                                                o.likelihood_band.label(),
+                                                                o.impact,
+                                                                o.impact_band.label()
+                                                            )}
+                                                        </span>
+                                                    }
+                                                })}
                                                 <span class="mono muted cvss-vector">{f.cvss_vector.clone()}</span>
                                             }
                                                 .into_any(),
@@ -1689,13 +2204,18 @@ pub fn FindingPage() -> impl IntoView {
                                         <section class="danger-zone finding-delete" aria-labelledby="danger-h">
                                             <h2 id="danger-h">"Delete finding"</h2>
                                             <p class="muted">"Removes the finding and all of its evidence, including uploaded files."</p>
-                                            <ConfirmDelete label="Delete finding" aria_label=delete_label.clone()>
+                                            <ConfirmDelete label="Delete finding" aria_label=delete_label.clone() close_on=ok_version(remove)>
                                                 <ActionForm action=remove>
                                                     <input type="hidden" name="id" value=eid/>
                                                     <input type="hidden" name="finding_id" value=finding_id/>
                                                     {form_status(remove.value(), None)}
-                                                    <button class="btn danger" type="submit">
-                                                        "Delete permanently"
+                                                    <button
+                                                        class="btn danger"
+                                                        type="submit"
+                                                        disabled=move || remove.pending().get()
+                                                        aria-busy=move || remove.pending().get().to_string()
+                                                    >
+                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete permanently" }}
                                                     </button>
                                                 </ActionForm>
                                             </ConfirmDelete>
@@ -1810,8 +2330,14 @@ pub(super) fn EvidenceBlock(
                                     <input type="hidden" name="id" value=engagement/>
                                     <input type="hidden" name="evidence_id" value=ev.id/>
                                     <input type="hidden" name=o.field() value=o.id()/>
-                                    <button class="btn small" type="submit" aria-label=unlink_label.clone()>
-                                        "Unlink"
+                                    <button
+                                        class="btn small"
+                                        type="submit"
+                                        aria-label=unlink_label.clone()
+                                        disabled=move || action.pending().get()
+                                        aria-busy=move || action.pending().get().to_string()
+                                    >
+                                        {move || if action.pending().get() { "Unlinking…" } else { "Unlink" }}
                                     </button>
                                 </ActionForm>
                             }
@@ -1819,13 +2345,18 @@ pub(super) fn EvidenceBlock(
                     {removable
                         .then(|| {
                             view! {
-                                <ConfirmDelete label="Delete" aria_label=delete_label.clone()>
+                                <ConfirmDelete label="Delete" aria_label=delete_label.clone() close_on=ok_version(remove)>
                                     <ActionForm action=remove>
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="evidence_id" value=ev.id/>
                                         {delete_note.clone().map(|n| view! { <p class="muted">{n}</p> })}
-                                        <button class="btn danger small" type="submit">
-                                            "Delete evidence"
+                                        <button
+                                            class="btn danger small"
+                                            type="submit"
+                                            disabled=move || remove.pending().get()
+                                            aria-busy=move || remove.pending().get().to_string()
+                                        >
+                                            {move || if remove.pending().get() { "Deleting…" } else { "Delete evidence" }}
                                         </button>
                                     </ActionForm>
                                 </ConfirmDelete>

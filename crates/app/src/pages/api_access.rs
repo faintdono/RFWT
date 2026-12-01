@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use super::{ConfirmDelete, Loading, error_view, form_status, modal::Modal};
+use super::{ConfirmDelete, Loading, error_view, form_status, modal::Modal, ok_version};
 use crate::{
     api::*,
     model::{ApiTokenSummary, CreatedApiToken, EngagementOption, TokenScope},
@@ -234,14 +234,20 @@ fn tokens_table(
                                                 <ConfirmDelete
                                                     label="Revoke"
                                                     aria_label=format!("Revoke token {name}")
+                                                    close_on=ok_version(revoke)
                                                 >
                                                     <ActionForm action=revoke>
                                                         <input type="hidden" name="token_id" value=tid/>
                                                         <p class="muted">
                                                             "Stops all REST API and MCP requests using this token immediately."
                                                         </p>
-                                                        <button class="btn danger small" type="submit">
-                                                            "Revoke token"
+                                                        <button
+                                                            class="btn danger small"
+                                                            type="submit"
+                                                            disabled=move || revoke.pending().get()
+                                                            aria-busy=move || revoke.pending().get().to_string()
+                                                        >
+                                                            {move || if revoke.pending().get() { "Revoking…" } else { "Revoke token" }}
                                                         </button>
                                                     </ActionForm>
                                                 </ConfirmDelete>
@@ -255,8 +261,10 @@ fn tokens_table(
                                                         class="btn small"
                                                         type="submit"
                                                         aria-label=format!("Delete token {name}")
+                                                        disabled=move || delete.pending().get()
+                                                        aria-busy=move || delete.pending().get().to_string()
                                                     >
-                                                        "Delete"
+                                                        {move || if delete.pending().get() { "Deleting…" } else { "Delete" }}
                                                     </button>
                                                 </ActionForm>
                                             }

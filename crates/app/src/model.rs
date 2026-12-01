@@ -261,6 +261,52 @@ pub struct Engagement {
     pub scope: String,
     /// The signed-in user's role here.
     pub role: Role,
+    /// Admin-defined custom fields and their values for this engagement.
+    pub custom_fields: Vec<EngagementFieldValue>,
+}
+
+/// Company CI / workspace branding shown in the sidebar and sign-in hero.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct BrandConfig {
+    pub company_name: String,
+    pub has_logo: bool,
+    pub logo_version: String,
+}
+
+keyed_enum! {
+    /// Input type for an admin-defined custom engagement field.
+    EngagementFieldType {
+        Text => "text", "Single-line text";
+        Textarea => "textarea", "Multi-line text";
+        Date => "date", "Date";
+        Url => "url", "URL";
+    }
+}
+
+/// Definition of a custom engagement field managed by administrators.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EngagementFieldDef {
+    pub id: i64,
+    pub key: String,
+    pub label: String,
+    pub field_type: EngagementFieldType,
+    pub required: bool,
+    pub placeholder: String,
+    pub help_text: String,
+    pub sort_order: i64,
+}
+
+/// A custom engagement field together with its stored value on one engagement.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EngagementFieldValue {
+    pub field_id: i64,
+    pub key: String,
+    pub label: String,
+    pub field_type: EngagementFieldType,
+    pub required: bool,
+    pub placeholder: String,
+    pub help_text: String,
+    pub value: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

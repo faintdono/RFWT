@@ -53,7 +53,9 @@
     --w-red: #f0507b;
     --w-on-red: #1a0b0a;
     --w-sev-high: #f85149;
+    --w-sev-rather-high: #f5704a;
     --w-sev-medium: #e8915c;
+    --w-sev-rather-low: #8fd16a;
     --w-sev-low: #4fd1c5;
 
     --w-font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -89,7 +91,9 @@
       --w-red: #9f1239;
       --w-on-red: #ffffff;
       --w-sev-high: #b3261e;
+      --w-sev-rather-high: #c2410c;
       --w-sev-medium: #a64b00;
+      --w-sev-rather-low: #3f6212;
       --w-sev-low: #0f766e;
     }
   }
@@ -119,7 +123,9 @@
     --color-sev-critical: var(--w-red);
     --color-on-critical: var(--w-on-red);
     --color-sev-high: var(--w-sev-high);
+    --color-sev-rather-high: var(--w-sev-rather-high);
     --color-sev-medium: var(--w-sev-medium);
+    --color-sev-rather-low: var(--w-sev-rather-low);
     --color-sev-low: var(--w-sev-low);
     /* Info gets no hue: its text is muted ink, its marks the control edge. */
     --color-sev-info: var(--w-control-edge);
@@ -202,6 +208,7 @@
 
   html {
     color-scheme: dark light;
+    scroll-padding-top: 1.5rem;
   }
 
   @media (prefers-color-scheme: light) {
@@ -332,18 +339,25 @@
   }
 
   .skip-link {
-    position: absolute;
+    position: fixed;
     left: 0.5rem;
-    top: -3rem;
+    top: -4rem;
     padding: var(--space-2) var(--space-3);
     background: var(--color-action);
     color: var(--color-on-action);
     border-radius: var(--radius);
-    z-index: 10;
+    z-index: 100;
   }
 
   .skip-link:focus {
     top: 0.5rem;
+  }
+
+  .not-found-page {
+    width: 100%;
+    max-width: var(--content-max);
+    margin-inline: auto;
+    padding: var(--space-7);
   }
 
   ul.plain {
@@ -398,25 +412,58 @@
     display: inline-flex;
     align-items: center;
     gap: 10px;
+    min-width: 0;
+    max-width: 100%;
     min-height: var(--control-h);
     padding: var(--space-1) 10px;
+    overflow: hidden;
     color: var(--color-ink);
     font: 700 15px/1 var(--font-ui);
     letter-spacing: 0.12em;
     text-decoration: none;
   }
 
-  .wordmark::before {
-    content: "";
+  .wordmark-name,
+  .wordmark-text {
+    flex-shrink: 0;
+  }
+
+  .wordmark-mark {
     width: 8px;
     height: 8px;
     border-radius: 2px;
     background: var(--color-action);
+    flex-shrink: 0;
+  }
+
+  .brand-logo {
+    display: block;
+    width: 22px;
+    height: 22px;
+    object-fit: contain;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+
+  .brand-company {
+    min-width: 0;
+    margin-left: 2px;
+    padding-left: 8px;
+    border-left: 1px solid var(--color-rule);
+    color: var(--color-ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-transform: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* Shown on phones only (beats the general .btn display). */
   .sidebar .nav-toggle {
     display: none;
+    flex-shrink: 0;
   }
 
   .nav-toggle-icon {
@@ -985,6 +1032,10 @@
     border-color: var(--color-ink-muted);
   }
 
+  button.chip:active {
+    transform: scale(0.98);
+  }
+
   button.chip[aria-pressed="true"] {
     border-color: var(--color-action);
     background: var(--color-action-soft);
@@ -1154,25 +1205,33 @@
   }
 
   /* Row-level delete in tables: quiet until hovered or focused, like comments.
-     The confirm step still shows the red button. */
-  .data-table .confirm > summary.btn {
+     The confirm step inside the dialog still shows the red button. */
+  .data-table .confirm > summary.btn,
+  .data-table .row-actions .btn.danger-quiet {
     border-color: transparent;
+    background: none;
     color: var(--color-ink-muted);
   }
 
   .data-table .confirm > summary.btn:hover,
   .data-table .confirm > summary.btn:focus-visible,
-  .data-table .confirm[open] > summary.btn {
+  .data-table .confirm[open] > summary.btn,
+  .data-table .row-actions .btn.danger-quiet:hover,
+  .data-table .row-actions .btn.danger-quiet:focus-visible {
     border-color: currentColor;
+    background: var(--color-danger-soft);
     color: var(--color-danger);
   }
 
+  .data-table td.row-actions,
   .row-actions {
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
-    align-items: flex-start;
+    align-items: center;
     gap: var(--space-2);
+    height: auto;
+    min-height: var(--row-h);
   }
 
   /* Delete is a confirm toggle; match the small Edit and Export buttons. */
@@ -1660,6 +1719,10 @@
     border-color: var(--color-ink-muted);
   }
 
+  .tab:active {
+    transform: scale(0.98);
+  }
+
   .tab[aria-selected="true"] {
     border-color: var(--color-action);
     background: var(--color-action-soft);
@@ -1668,6 +1731,8 @@
 
   .tab-name {
     min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     overflow-wrap: anywhere;
   }
@@ -1729,6 +1794,26 @@
     margin-top: var(--space-7);
   }
 
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--space-3) var(--space-4);
+  }
+
+  .section-head > :first-child {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 18rem;
+  }
+
+  .section-head > .btn {
+    flex: 0 0 auto;
+  }
+
   /* Buttons. One shape for every action; colour carries intent. */
   .btn {
     display: inline-flex;
@@ -1750,9 +1835,11 @@
     touch-action: manipulation;
   }
 
-  /* Dynamic names inside confirm/danger buttons wrap rather than overflowing narrow viewports. */
+  /* Dynamic names and narrow side/sync buttons wrap rather than overflowing. */
   .confirm-body .btn,
-  .danger-zone .btn {
+  .danger-zone .btn,
+  .check-detail-side > .btn,
+  .calc-sync-line .btn {
     white-space: normal;
     text-align: center;
     padding-block: 5px;
@@ -1761,6 +1848,7 @@
 
   .btn:hover {
     border-color: var(--color-ink-muted);
+    background: color-mix(in srgb, var(--color-raised) 88%, var(--color-ink));
   }
 
   .btn:active {
@@ -2038,25 +2126,43 @@
     margin-top: var(--space-3);
   }
 
-  /* Sign-in page, outside the workspace layout: the wordmark over one panel. */
+  /* Sign-in page, outside the workspace layout: brand header over one panel. */
   .login {
     display: flex;
     flex-direction: column;
+    justify-content: center;
     align-items: stretch;
     gap: var(--space-5);
     width: 100%;
-    max-width: 24rem;
+    max-width: 26rem;
+    min-height: 100dvh;
     margin: 0 auto;
     padding:
-      clamp(var(--space-6), 12dvh, 7rem)
+      max(var(--space-6), env(safe-area-inset-top))
       max(var(--space-4), env(safe-area-inset-right))
-      max(var(--space-7), env(safe-area-inset-bottom))
+      clamp(var(--space-7), 10dvh, 6rem)
       max(var(--space-4), env(safe-area-inset-left));
+  }
+
+  .login-header {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-2);
   }
 
   .login .wordmark {
     align-self: flex-start;
+    max-width: 100%;
+    min-width: 0;
     padding-inline: 0;
+  }
+
+  .login-about {
+    color: var(--color-ink-muted);
+    font-size: var(--text-md);
+    line-height: 1.45;
+    max-width: 60ch;
   }
 
   .login-panel {
@@ -2074,8 +2180,96 @@
   }
 
   .login form .field,
+  .login .form-error,
+  .login .form-ok,
   .login .btn {
     width: 100%;
+  }
+
+  /* Admin Customization: Company CI & custom engagement fields. */
+  .ci-grid {
+    display: grid;
+    grid-template-columns: minmax(220px, 16rem) minmax(0, 1fr);
+    gap: var(--space-6);
+    align-items: start;
+    margin-top: var(--space-4);
+  }
+
+  .ci-preview-box {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-4);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-ground);
+  }
+
+  .ci-preview-label {
+    font-size: var(--text-xs);
+    color: var(--color-ink-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .ci-wordmark-preview {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: var(--text-md);
+    font-weight: 700;
+    letter-spacing: 0.12em;
+  }
+
+  .ci-controls {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  .ci-upload-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--space-3);
+  }
+
+  .ci-upload-form .field {
+    flex: 1 1 16rem;
+  }
+
+  .field-row.ci-name-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--space-3);
+  }
+
+  .ci-name-row .field {
+    flex: 1 1 16rem;
+    min-width: 0;
+  }
+
+  .ci-name-row > .btn {
+    flex: 0 0 auto;
+  }
+
+  .field-sub-help {
+    font-size: var(--text-xs);
+    font-weight: 400;
+    margin-top: 2px;
+  }
+
+  .custom-field-val {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 767px) {
+    .ci-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   /* Loading placeholder shaped like a short list. */
@@ -2111,6 +2305,9 @@
     .segmented label,
     .tab,
     button.chip,
+    .kebab-toggle,
+    .kebab-item,
+    .modal-close,
     .toolbar-search,
     .toolbar-select,
     .status-select,
@@ -2263,8 +2460,38 @@
     button.chip,
     .segmented label,
     .sidebar nav a,
-    .field.checkbox {
+    .field.checkbox,
+    .wordmark,
+    .data-table thead th button {
       min-height: 44px;
+    }
+
+    .btn {
+      min-width: 44px;
+    }
+
+    .empty > a,
+    .data-table tbody th a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+    }
+
+    .field input[type="file"]::file-selector-button {
+      min-height: 36px;
+      padding-block: 6px;
+    }
+
+    .segmented {
+      gap: var(--space-2);
+      padding: 4px;
+    }
+
+    .sidebar nav,
+    .nav-group {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
     }
 
     .field.checkbox input {
@@ -2284,6 +2511,20 @@
   }
 
   @media (max-width: 767px) {
+    html {
+      scroll-padding-top: 5.5rem;
+    }
+
+    .not-found-page {
+      padding: var(--space-4);
+    }
+
+    .btn {
+      white-space: normal;
+      text-align: center;
+      padding-block: 5px;
+    }
+
     .meter-legend {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -2304,6 +2545,8 @@
 
     .tab-name {
       white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
     }
 
     .sidebar {
@@ -2448,6 +2691,10 @@
       padding: var(--space-4);
     }
 
+    .login .field input:not([type="checkbox"], [type="radio"]) {
+      font-size: 16px;
+    }
+
     .page-header:has(> .page-actions),
     .page-header.page-header-actions {
       flex-direction: column;
@@ -2563,7 +2810,8 @@
     }
 
     /* No hover on phones: show the quiet border on row confirm toggles. */
-    .data-table .confirm > summary.btn {
+    .data-table .confirm > summary.btn,
+    .data-table .row-actions .btn.danger-quiet {
       border-color: var(--color-control-edge);
     }
 
@@ -2590,6 +2838,12 @@
 
   /* Compact phones: 2-column summary strip, full-width segmented pickers and user actions. */
   @media (max-width: 480px) {
+    .btn {
+      white-space: normal;
+      text-align: center;
+      padding-block: 5px;
+    }
+
     .summary-strip {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -2858,6 +3112,10 @@
   }
 
   .checklist-source-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    padding-block: 3px;
     font-weight: 500;
     margin-right: auto;
     text-decoration: none;
@@ -2945,9 +3203,18 @@
 
   /* "n findings have no evidence yet": the chip is the link. */
   .overview-gap {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
     padding-block: 0.1875rem;
     text-decoration: none;
+  }
+
+  @media (pointer: coarse) {
+    .checklist-source-link,
+    .overview-gap {
+      min-height: 44px;
+    }
   }
 
   .overview-gap:hover .chip {
@@ -3138,11 +3405,6 @@
     min-width: 8.5rem;
   }
 
-  .team-actions {
-    width: 1%;
-    white-space: nowrap;
-  }
-
   /* Adding members (the group list itself is styled with the admin pages) - */
 
   .people {
@@ -3169,6 +3431,10 @@
     align-items: flex-start;
     gap: var(--space-4);
     margin-top: var(--space-7);
+  }
+
+  .modal .add-members {
+    margin-top: 0;
   }
 
   .add-members > h2 {
@@ -3452,11 +3718,6 @@
     .team-table .status-select {
       width: 100%;
       max-width: 12rem;
-    }
-
-    .team-actions {
-      width: auto;
-      white-space: normal;
     }
   }
 
@@ -3849,6 +4110,13 @@
   .cvss-score[data-severity="high"] { --sev: var(--color-sev-high); }
   .cvss-score[data-severity="medium"] { --sev: var(--color-sev-medium); }
   .cvss-score[data-severity="low"] { --sev: var(--color-sev-low); }
+  .cvss-score[data-owasp-risk="very-low"] { --sev: var(--color-sev-info); }
+  .cvss-score[data-owasp-risk="low"] { --sev: var(--color-sev-low); }
+  .cvss-score[data-owasp-risk="rather-low"] { --sev: var(--color-sev-rather-low); }
+  .cvss-score[data-owasp-risk="medium"] { --sev: var(--color-sev-medium); }
+  .cvss-score[data-owasp-risk="rather-high"] { --sev: var(--color-sev-rather-high); }
+  .cvss-score[data-owasp-risk="high"] { --sev: var(--color-sev-high); }
+  .cvss-score[data-owasp-risk="critical"] { --sev: var(--color-sev-critical); }
 
   .calc-body {
     display: flex;
@@ -4026,6 +4294,315 @@
     cursor: pointer;
   }
 
+  /* OWASP Risk Assessment Calculator (3 Levels & 5 Levels, 16 factors) */
+  .owasp-calc {
+    gap: var(--space-4);
+  }
+
+  .owasp-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .owasp-level-switch {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  [data-owasp-risk="very-low"] { --owasp-hue: var(--color-sev-info); }
+  [data-owasp-risk="low"] { --owasp-hue: var(--color-sev-low); }
+  [data-owasp-risk="rather-low"] { --owasp-hue: var(--color-sev-rather-low); }
+  [data-owasp-risk="medium"] { --owasp-hue: var(--color-sev-medium); }
+  [data-owasp-risk="rather-high"] { --owasp-hue: var(--color-sev-rather-high); }
+  [data-owasp-risk="high"] { --owasp-hue: var(--color-sev-high); }
+  [data-owasp-risk="critical"] { --owasp-hue: var(--color-sev-critical); }
+
+  .owasp-score-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+    overflow: hidden;
+  }
+
+  .owasp-score-card {
+    --owasp-hue: var(--color-control-edge);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4);
+    box-shadow: -1px 0 0 var(--color-rule);
+  }
+
+  .owasp-score-card:first-child {
+    box-shadow: none;
+  }
+
+  .owasp-score-label {
+    color: var(--color-ink-muted);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .owasp-score-val-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .owasp-score-num {
+    font-size: var(--text-lg);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-ink);
+  }
+
+  .owasp-overall-badge,
+  .owasp-band-pill {
+    --owasp-hue: var(--color-control-edge);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    padding: 2px var(--space-2);
+    border: 1px solid color-mix(in srgb, var(--owasp-hue) 55%, transparent);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--owasp-hue) 12%, var(--color-ground));
+    color: var(--owasp-hue);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    line-height: 18px;
+  }
+
+  .owasp-overall-badge {
+    font-size: var(--text-md);
+    padding: 3px 10px;
+  }
+
+  .owasp-overall-badge[data-owasp-risk="very-low"] {
+    color: var(--color-ink-muted);
+  }
+
+  .owasp-overall-badge[data-owasp-risk="critical"] {
+    border-color: var(--color-sev-critical);
+    background: var(--color-sev-critical);
+    color: var(--color-on-critical);
+  }
+
+  .owasp-risk-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: currentColor;
+    flex: none;
+  }
+
+  .owasp-vector-field {
+    margin: 0;
+  }
+
+  .owasp-vector-row {
+    display: flex;
+    gap: var(--space-2);
+    align-items: stretch;
+  }
+
+  .owasp-vector-row input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .owasp-copy-btn {
+    flex: none;
+  }
+
+  .owasp-visuals {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: var(--space-4) var(--space-6);
+    align-items: center;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+  }
+
+  .owasp-radar-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .owasp-radar-svg {
+    --owasp-hue: var(--color-sev-low);
+    display: block;
+    width: 100%;
+    max-width: 340px;
+    height: auto;
+    margin-inline: auto;
+    overflow: visible;
+  }
+
+  .owasp-radar-area {
+    fill: color-mix(in srgb, var(--owasp-hue) 22%, transparent);
+    stroke: var(--owasp-hue);
+    stroke-width: 2;
+    stroke-linejoin: round;
+  }
+
+  .owasp-radar-dot {
+    fill: var(--owasp-hue);
+    stroke: var(--color-panel);
+    stroke-width: 1.25;
+  }
+
+  .owasp-radar-label {
+    fill: var(--color-ink-muted);
+    font: 600 9.5px var(--font-data);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .owasp-matrix-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .owasp-matrix-head {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .owasp-matrix-note {
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .owasp-matrix-grid {
+    display: grid;
+    gap: 4px;
+    align-items: stretch;
+  }
+
+  .owasp-matrix-grid[data-cols="3"] {
+    grid-template-columns: 3.4rem repeat(3, minmax(0, 1fr));
+  }
+
+  .owasp-matrix-grid[data-cols="5"] {
+    grid-template-columns: 3.4rem repeat(5, minmax(0, 1fr));
+  }
+
+  .owasp-matrix-corner,
+  .owasp-matrix-axis {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .owasp-matrix-cell {
+    --owasp-hue: var(--color-control-edge);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--control-h);
+    padding: 4px 6px;
+    border: 1px solid color-mix(in srgb, var(--owasp-hue) 45%, transparent);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--owasp-hue) 10%, var(--color-ground));
+    color: var(--owasp-hue);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-align: center;
+    line-height: 1.15;
+  }
+
+  .owasp-matrix-cell[data-owasp-risk="very-low"] {
+    color: var(--color-ink-muted);
+  }
+
+  .owasp-matrix-cell[data-active="true"] {
+    border: 2px solid var(--color-action);
+    background: color-mix(in srgb, var(--owasp-hue) 24%, var(--color-panel));
+    color: var(--color-ink);
+    box-shadow: inset 0 0 0 1px var(--color-panel);
+  }
+
+  .owasp-axis-hint {
+    max-width: none;
+  }
+
+  .owasp-factor-grid {
+    gap: var(--space-4);
+  }
+
+  .owasp-factor-card {
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+    gap: var(--space-3);
+  }
+
+  .owasp-group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding-bottom: var(--space-2);
+    border-bottom: 1px solid var(--color-rule);
+  }
+
+  .owasp-factor-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .owasp-factor-label-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
+
+  .owasp-factor-key {
+    font-size: var(--text-xs);
+    font-weight: 400;
+  }
+
+  .owasp-factor-val {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--color-action);
+  }
+
+  .owasp-aside-sub {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--text-xs);
+  }
+
   .calc-foot {
     padding-top: var(--space-2);
     border-top: 1px solid var(--color-rule);
@@ -4056,8 +4633,8 @@
   }
 
   .library-table .col-severity { width: 8rem; }
-  .library-table .col-cvss { width: 6.5rem; }
-  .findings-table .col-cvss { width: 6.5rem; }
+  .library-table .col-cvss { width: 7.5rem; }
+  .findings-table .col-cvss { width: 7.5rem; }
 
   .library-editor {
     margin-top: var(--space-8);
@@ -4093,7 +4670,8 @@
   }
 
   @media (max-width: 960px) {
-    .calc-columns {
+    .calc-columns,
+    .owasp-visuals {
       grid-template-columns: minmax(0, 1fr);
     }
   }
@@ -4151,6 +4729,41 @@
 
     .calc-box {
       padding: var(--space-3);
+    }
+
+    .owasp-score-strip {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .owasp-score-card {
+      box-shadow: 0 -1px 0 var(--color-rule);
+    }
+
+    .owasp-score-card:first-child {
+      box-shadow: none;
+    }
+
+    .owasp-vector-row {
+      flex-direction: column;
+    }
+
+    .owasp-matrix-grid[data-cols="5"],
+    .owasp-matrix-grid[data-cols="3"] {
+      grid-template-columns: 2.1rem repeat(var(--cols, 5), minmax(0, 1fr));
+      gap: 3px;
+    }
+
+    .owasp-matrix-grid[data-cols="3"] { --cols: 3; }
+    .owasp-matrix-grid[data-cols="5"] { --cols: 5; }
+
+    .owasp-matrix-corner,
+    .owasp-matrix-axis,
+    .owasp-matrix-cell {
+      padding: 3px 2px;
+      font-size: 10px;
+      line-height: 1.15;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .risk-grid,
@@ -4469,18 +5082,28 @@
     margin-left: 0;
   }
 
-  /* Quiet until hovered: it sits on every comment. Only the toggle is quiet;
-     the confirm button inside stays red. */
-  .comment-delete .confirm > summary.btn {
+  /* Quiet until hovered: it sits on every comment and oplog entry. Only the
+     trigger is quiet; the confirm button inside the modal stays red. */
+  .comment-delete .confirm > summary.btn,
+  .comment-delete .btn.danger-quiet,
+  .oplog-delete .btn.danger-quiet {
+    min-height: var(--control-h-small);
+    padding: 0 10px;
     border-color: transparent;
     background: none;
     color: var(--color-ink-muted);
+    font-size: var(--text-sm);
   }
 
   .comment-delete .confirm > summary.btn:hover,
   .comment-delete .confirm > summary.btn:focus-visible,
-  .comment-delete .confirm[open] > summary.btn {
+  .comment-delete .confirm[open] > summary.btn,
+  .comment-delete .btn.danger-quiet:hover,
+  .comment-delete .btn.danger-quiet:focus-visible,
+  .oplog-delete .btn.danger-quiet:hover,
+  .oplog-delete .btn.danger-quiet:focus-visible {
     border-color: currentColor;
+    background: var(--color-danger-soft);
     color: var(--color-danger);
   }
 
@@ -4577,9 +5200,27 @@
   }
 
   .evidence-row-link {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    padding-block: 3px;
     margin-bottom: var(--space-2);
     font-size: var(--text-sm);
+  }
+
+  @media (pointer: coarse) {
+    .evidence-row-link {
+      min-height: 44px;
+    }
+
+    .check-row {
+      row-gap: var(--space-2);
+    }
+
+    .comment-delete .btn.danger-quiet,
+    .oplog-delete .btn.danger-quiet {
+      min-height: 44px;
+    }
   }
 
   /* The summary already names the evidence; the legacy card drops its frame. */
@@ -4831,7 +5472,9 @@
   }
 
   @media (max-width: 640px) {
-    .comment-delete .confirm > summary.btn {
+    .comment-delete .confirm > summary.btn,
+    .comment-delete .btn.danger-quiet,
+    .oplog-delete .btn.danger-quiet {
       border-color: var(--color-control-edge);
     }
 
@@ -5034,33 +5677,6 @@
     flex-wrap: wrap;
     gap: var(--space-2);
     margin-bottom: var(--space-6);
-  }
-
-  .activity-filter-btn {
-    min-height: 32px;
-    padding: 0 var(--space-3);
-    border: 1px solid var(--color-control-edge);
-    border-radius: var(--radius);
-    background: transparent;
-    color: var(--color-ink-muted);
-    font: 500 var(--text-md, 13px) / 1.25 var(--font-ui);
-    cursor: pointer;
-  }
-
-  .activity-filter-btn:hover {
-    color: var(--color-ink);
-    background: var(--color-raised);
-  }
-
-  .activity-filter-btn[aria-pressed="true"] {
-    border-color: var(--color-action);
-    background: var(--color-action-soft);
-    color: var(--color-ink);
-  }
-
-  .activity-filter-btn:focus-visible {
-    outline: 2px solid var(--color-focus);
-    outline-offset: 2px;
   }
 
   .activity-day {
@@ -5315,8 +5931,29 @@
 
   .api-docs-grid {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-5);
     margin-top: var(--space-6);
+  }
+
+  .api-docs-grid > .section {
+    margin-top: 0;
+    min-width: 0;
+  }
+
+  .api-docs-grid pre.code {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .api-endpoint-table th,
+  .api-endpoint-table td {
+    padding-inline: var(--space-3);
+  }
+
+  .api-endpoint-table td:nth-child(2) {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .api-docs-grid .section > * + * {
@@ -5411,7 +6048,6 @@
   }
 
   @media (pointer: coarse) {
-    .activity-filter-btn,
     .oplog-output > summary {
       min-height: 44px;
     }
@@ -5592,13 +6228,18 @@
 @layer pages {
   .kebab {
     position: relative;
+    margin-left: auto;
+  }
+
+  .context-role + .kebab {
+    margin-left: 0;
   }
 
   .kebab-toggle {
     display: grid;
     place-items: center;
-    width: 32px;
-    height: 32px;
+    width: var(--control-h);
+    height: var(--control-h);
     border: 1px solid transparent;
     border-radius: var(--radius);
     color: var(--color-ink-muted);
@@ -5619,6 +6260,10 @@
     color: var(--color-ink);
   }
 
+  .kebab-toggle:active {
+    transform: scale(0.96);
+  }
+
   .kebab-toggle:focus-visible {
     outline: 2px solid var(--color-focus);
     outline-offset: 2px;
@@ -5629,7 +6274,11 @@
     top: calc(100% + 6px);
     right: 0;
     z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     min-width: 200px;
+    max-width: calc(100vw - 32px);
     padding: var(--space-1);
     border: 1px solid var(--color-rule);
     border-radius: var(--radius);
@@ -5655,6 +6304,10 @@
   .kebab-item:hover,
   .kebab-item:focus-visible {
     background: var(--color-raised);
+  }
+
+  .kebab-item:active {
+    transform: scale(0.98);
   }
 
   .kebab-item:focus-visible {
@@ -5688,8 +6341,18 @@
       height: 44px;
     }
 
+    .kebab-menu {
+      gap: var(--space-2);
+    }
+
     .kebab-item {
       min-height: 44px;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .context-role + .kebab {
+      margin-left: auto;
     }
   }
 }
@@ -5704,6 +6367,8 @@
     border-radius: var(--radius);
     background: var(--color-panel);
     color: var(--color-ink);
+    text-align: left;
+    white-space: normal;
     box-shadow: var(--shadow-float);
     overflow: auto;
     overscroll-behavior: contain;
@@ -5731,7 +6396,7 @@
 
   .modal-title {
     margin: 0;
-    padding-right: 40px;
+    padding-right: 48px;
     font-size: var(--text-lg);
     line-height: 1.3;
     overflow-wrap: anywhere;
@@ -5765,8 +6430,8 @@
     right: var(--space-3);
     display: grid;
     place-items: center;
-    width: 32px;
-    height: 32px;
+    width: var(--control-h);
+    height: var(--control-h);
     border: 1px solid transparent;
     border-radius: var(--radius);
     background: none;
@@ -5780,6 +6445,10 @@
     border-color: var(--color-control-edge);
     background: var(--color-raised);
     color: var(--color-ink);
+  }
+
+  .modal-close:active {
+    transform: scale(0.96);
   }
 
   .modal-close:focus-visible {
@@ -5892,6 +6561,10 @@
   }
 
   @media (pointer: coarse) {
+    .modal-title {
+      padding-right: 56px;
+    }
+
     .modal-close {
       width: 44px;
       height: 44px;

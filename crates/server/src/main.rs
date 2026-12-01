@@ -23,7 +23,9 @@ use rfwt_app::{
         AppError, AppState, activity,
         auth::{Need, authorize, bootstrap_admin, user_from_headers},
         checklists, connect,
-        files::{MAX_UPLOAD_BYTES, owner_engagement, store_screenshot},
+        files::{
+            MAX_LOGO_BYTES, MAX_UPLOAD_BYTES, owner_engagement, store_brand_logo, store_screenshot,
+        },
         report,
     },
     model::EvidenceOwner,
@@ -45,6 +47,20 @@ impl axum::extract::FromRef<ServerState> for LeptosOptions {
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#0b1120"/><rect x="9" y="9" width="14" height="14" rx="3" fill="#6aa2ff"/></svg>"##;
+
+async fn favicon() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        FAVICON_SVG,
+    )
+        .into_response()
 }
 
 #[tokio::main]
@@ -107,6 +123,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/files/{id}", get(evidence_file))
         .route("/files/{id}/download", get(evidence_download))
+        .route("/brand/logo", get(brand_logo_file))
+        .route("/favicon.ico", get(favicon))
+        .route("/favicon.svg", get(favicon))
+        .route(
+            "/admin/brand/logo",
+            post(brand_logo_upload).layer(DefaultBodyLimit::max(MAX_LOGO_BYTES + 64 * 1024)),
+        )
         .route(
             "/engagements/{id}/checklist/csv",
             get(engagement_checklist_csv),
@@ -530,6 +553,99 @@ async fn template_csv(
 enum Disposition {
     Inline,
     Download,
+}
+
+/// `GET /brand/logo`: serves the workspace's uploaded company CI logo (if any).
+async fn brand_logo_file(State(state): State<ServerState>) -> Response {
+    serve_brand_logo(&state.app)
+        .await
+        .unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+async fn serve_brand_logo(app: &AppState) -> Result<Response, AppError> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT logo_file_name, logo_mime FROM workspace_settings WHERE id = 1")
+            .fetch_optional(&app.pool)
+            .await?;
+    let (Some(file_name), Some(mime)) = row.unwrap_or((None, None)) else {
+        return Err(AppError::NotFound);
+    };
+    if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::NotFound);
+    }
+    let bytes = tokio::fs::read(app.files_dir.join(&file_name)).await?;
+    let mime = HeaderValue::from_str(&mime).map_err(|_| AppError::Internal)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("inline; filename=\"brand-logo\""),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `POST /admin/brand/logo`: administrator multipart upload for the company CI logo.
+async fn brand_logo_upload(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let app = &state.app;
+    let user = match user_from_headers(&app.pool, &headers).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return Redirect::to("/login").into_response(),
+        Err(e) => return (e.status(), e.to_string()).into_response(),
+    };
+    if !user.is_admin {
+        return Redirect::to("/admin/customization?logo=denied").into_response();
+    }
+    let mut bytes = None;
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) if field.name() == Some("file") => {
+                let data = match field.bytes().await {
+                    Ok(d) => d,
+                    Err(_) => {
+                        return Redirect::to("/admin/customization?logo=size").into_response();
+                    }
+                };
+                if data.len() > MAX_LOGO_BYTES {
+                    return Redirect::to("/admin/customization?logo=size").into_response();
+                }
+                bytes = Some(data.to_vec());
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => return Redirect::to("/admin/customization?logo=error").into_response(),
+        }
+    }
+    let data = bytes.unwrap_or_default();
+    let code = match store_brand_logo(&app.pool, &app.files_dir, &data).await {
+        Ok(()) => "ok",
+        Err(AppError::Invalid(msg)) => {
+            if msg.starts_with("Only ") {
+                "type"
+            } else if msg.starts_with("Logo file is larger") {
+                "size"
+            } else {
+                "empty"
+            }
+        }
+        Err(_) => "error",
+    };
+    Redirect::to(&format!("/admin/customization?logo={code}")).into_response()
 }
 
 /// `GET /files/{id}`: a stored screenshot, for members of its engagement only.

@@ -2,7 +2,11 @@
 //! moving into the dialog, Escape to close, an inert page behind it and the top
 //! layer, and closing returns focus to the control that opened it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use leptos::prelude::*;
+
+static NEXT_MODAL_ID: AtomicUsize = AtomicUsize::new(1);
 
 /// A modal dialog, shown while `open` is true. Its content stays mounted while
 /// closed, so a half-filled form survives Escape or a click outside. Put
@@ -23,7 +27,12 @@ pub fn Modal(
     children: Children,
 ) -> impl IntoView {
     let dialog = NodeRef::<leptos::html::Dialog>::new();
-    let name = title.clone();
+    let title_id = format!(
+        "modal-title-{}",
+        NEXT_MODAL_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let labelled_by = title_id.clone();
+    let backdrop_down = RwSignal::new(false);
     Effect::new(move |_| {
         let want = open.get();
         if let Some(d) = dialog.get() {
@@ -42,19 +51,26 @@ pub fn Modal(
             class:modal-danger=danger
             class:modal-wide=wide
             role=danger.then_some("alertdialog")
-            aria-label=name
+            aria-labelledby=labelled_by
             // Escape and close() both end here.
             on:close=move |_| open.set(false)
-            // A click on the backdrop lands on the dialog element itself.
+            // Only close when both mousedown and click land on the backdrop (<dialog>),
+            // so dragging text selection out of an input never dismisses the form.
+            on:mousedown=move |ev| {
+                let target: leptos::web_sys::Element = event_target(&ev);
+                backdrop_down.set(target.tag_name().eq_ignore_ascii_case("dialog"));
+            }
             on:click=move |ev| {
                 let target: leptos::web_sys::Element = event_target(&ev);
-                if target.tag_name().eq_ignore_ascii_case("dialog") {
+                if backdrop_down.get_untracked() && target.tag_name().eq_ignore_ascii_case("dialog")
+                {
                     open.set(false);
                 }
+                backdrop_down.set(false);
             }
         >
             <div class="modal-box">
-                <h2 class="modal-title">{title}</h2>
+                <h2 id=title_id class="modal-title">{title}</h2>
                 <div class="modal-body">{children()}</div>
                 // Last in the DOM so a form's first field gets focus first.
                 <button type="button" class="modal-close" aria-label="Close" on:click=move |_| open.set(false)>

@@ -506,6 +506,116 @@ pub async fn list_engagements() -> Result<Vec<EngagementSummary>, ServerFnError>
     .await
 }
 
+/// Loads all custom engagement field definitions and their values for one engagement.
+#[cfg(feature = "ssr")]
+async fn load_custom_fields(
+    pool: &sqlx::SqlitePool,
+    engagement_id: i64,
+) -> Result<Vec<EngagementFieldValue>, AppError> {
+    type CustomFieldRow = (
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+    );
+    let rows: Vec<CustomFieldRow> = sqlx::query_as(
+        "SELECT d.id, d.key, d.label, d.field_type, d.required, d.placeholder, d.help_text, v.value
+             FROM engagement_field_defs d
+             LEFT JOIN engagement_field_values v
+               ON v.field_id = d.id AND v.engagement_id = ?
+             ORDER BY d.sort_order ASC, d.id ASC",
+    )
+    .bind(engagement_id)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(
+            |(field_id, key, label, field_type, req, placeholder, help_text, value)| {
+                Ok(EngagementFieldValue {
+                    field_id,
+                    key,
+                    label,
+                    field_type: parse("field_type", &field_type, EngagementFieldType::from_key)?,
+                    required: req != 0,
+                    placeholder,
+                    help_text,
+                    value: value.unwrap_or_default(),
+                })
+            },
+        )
+        .collect()
+}
+
+/// Validates and stores custom engagement field values from a JSON map (`{ "<id>": "<val>" }`).
+#[cfg(feature = "ssr")]
+async fn save_custom_fields(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    engagement_id: i64,
+    custom_fields_json: &str,
+) -> Result<(), AppError> {
+    let defs: Vec<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT id, label, field_type, required FROM engagement_field_defs ORDER BY sort_order ASC, id ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if defs.is_empty() {
+        return Ok(());
+    }
+    let parsed: std::collections::HashMap<String, String> = if custom_fields_json.trim().is_empty()
+    {
+        std::collections::HashMap::new()
+    } else {
+        serde_json::from_str(custom_fields_json)
+            .map_err(|_| AppError::invalid("Invalid custom fields payload."))?
+    };
+
+    for (field_id, label, field_type, req) in defs {
+        let raw = parsed
+            .get(&field_id.to_string())
+            .map(String::as_str)
+            .unwrap_or("");
+        let val = raw.trim();
+        let kind = parse("field_type", &field_type, EngagementFieldType::from_key)?;
+        if req != 0 && val.is_empty() {
+            return Err(AppError::invalid(format!("{label} is required.")));
+        }
+        let clean = if val.is_empty() {
+            String::new()
+        } else {
+            match kind {
+                EngagementFieldType::Date => date(&label, val)?,
+                EngagementFieldType::Url => {
+                    let u = limit(&label, val, 1000)?;
+                    if !u.starts_with("https://") && !u.starts_with("http://") {
+                        return Err(AppError::invalid(format!(
+                            "{label} must start with http:// or https://."
+                        )));
+                    }
+                    u
+                }
+                EngagementFieldType::Text | EngagementFieldType::Textarea => {
+                    limit(&label, val, 5000)?
+                }
+            }
+        };
+        sqlx::query(
+            "INSERT INTO engagement_field_values (engagement_id, field_id, value)
+             VALUES (?, ?, ?)
+             ON CONFLICT (engagement_id, field_id) DO UPDATE SET value = excluded.value",
+        )
+        .bind(engagement_id)
+        .bind(field_id)
+        .bind(clean)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Administrators create engagements and become their first PM.
 #[server]
 pub async fn create_engagement(
@@ -517,6 +627,8 @@ pub async fn create_engagement(
     scope: String,
     /// Checklist template IDs, comma-separated; may be empty.
     checklists: String,
+    /// JSON map of custom field ID -> value.
+    custom_fields_json: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_admin().await?;
@@ -542,6 +654,7 @@ pub async fn create_engagement(
         .bind(limit("Scope", scope.trim(), 20_000)?)
         .fetch_one(&mut *tx)
         .await?;
+        save_custom_fields(&mut tx, id, &custom_fields_json).await?;
         sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, 'pm')")
             .bind(id)
             .bind(user.id)
@@ -584,6 +697,7 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
         .bind(id)
         .fetch_one(&state.pool)
         .await?;
+        let custom_fields = load_custom_fields(&state.pool, id).await?;
         Ok(Engagement {
             id,
             name,
@@ -594,6 +708,7 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
             status: parse("status", &status, EngagementStatus::from_key)?,
             scope,
             role,
+            custom_fields,
         })
     })
     .await
@@ -609,10 +724,12 @@ pub async fn update_engagement(
     ends_on: String,
     status: String,
     scope: String,
+    custom_fields_json: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let mut tx = state.pool.begin().await?;
         sqlx::query(
             "UPDATE engagements SET name = ?, client = ?, kind = ?, starts_on = ?, ends_on = ?,
                     status = ?, scope = ? WHERE id = ?",
@@ -625,8 +742,10 @@ pub async fn update_engagement(
         .bind(parse("status", &status, EngagementStatus::from_key)?.key())
         .bind(limit("Scope", scope.trim(), 20_000)?)
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+        save_custom_fields(&mut tx, id, &custom_fields_json).await?;
+        tx.commit().await?;
         backend::activity::record(
             &state.pool,
             id,
@@ -2364,6 +2483,192 @@ pub async fn delete_api_token(token_id: i64) -> Result<(), ServerFnError> {
     run(async move {
         let (state, _) = auth::require_admin().await?;
         backend::tokens::delete(&state.pool, token_id).await
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Workspace customization: Company CI (logo + name) & custom engagement fields
+// ---------------------------------------------------------------------------
+
+/// Public branding configuration shown in the sidebar wordmark and sign-in hero.
+#[server]
+pub async fn get_brand_config() -> Result<BrandConfig, ServerFnError> {
+    run(async move {
+        let state = expect_context::<backend::AppState>();
+        let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT company_name, logo_file_name, logo_updated_at FROM workspace_settings WHERE id = 1",
+        )
+        .fetch_optional(&state.pool)
+        .await?;
+        Ok(match row {
+            Some((company_name, logo_file_name, logo_version)) => BrandConfig {
+                company_name,
+                has_logo: logo_file_name.is_some(),
+                logo_version,
+            },
+            None => BrandConfig::default(),
+        })
+    })
+    .await
+}
+
+#[server]
+pub async fn update_brand_name(company_name: String) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        let clean = limit("Company name", company_name.trim(), 100)?;
+        sqlx::query("UPDATE workspace_settings SET company_name = ? WHERE id = 1")
+            .bind(clean)
+            .execute(&state.pool)
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[server]
+pub async fn remove_brand_logo() -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        backend::files::remove_brand_logo(&state.pool, &state.files_dir).await
+    })
+    .await
+}
+
+#[server]
+pub async fn list_engagement_field_defs() -> Result<Vec<EngagementFieldDef>, ServerFnError> {
+    run(async move {
+        type FieldDefRow = (i64, String, String, String, i64, String, String, i64);
+        let (state, _) = auth::require_user().await?;
+        let rows: Vec<FieldDefRow> = sqlx::query_as(
+            "SELECT id, key, label, field_type, required, placeholder, help_text, sort_order
+             FROM engagement_field_defs
+             ORDER BY sort_order ASC, id ASC",
+        )
+        .fetch_all(&state.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(id, key, label, field_type, req, placeholder, help_text, sort_order)| {
+                    Ok(EngagementFieldDef {
+                        id,
+                        key,
+                        label,
+                        field_type: parse(
+                            "field_type",
+                            &field_type,
+                            EngagementFieldType::from_key,
+                        )?,
+                        required: req != 0,
+                        placeholder,
+                        help_text,
+                        sort_order,
+                    })
+                },
+            )
+            .collect()
+    })
+    .await
+}
+
+#[cfg(feature = "ssr")]
+fn slugify_field_key(label: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_owned();
+    if trimmed.is_empty() {
+        "custom_field".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+#[server]
+pub async fn create_engagement_field_def(
+    label: String,
+    field_type: String,
+    required_field: bool,
+    placeholder: String,
+    help_text: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        let label = required("Field label", &label, 80)?;
+        let kind = parse("field_type", &field_type, EngagementFieldType::from_key)?;
+        let placeholder = limit("Placeholder", placeholder.trim(), 120)?;
+        let help_text = limit("Help text", help_text.trim(), 200)?;
+
+        let base_key = slugify_field_key(&label);
+        const STANDARD_KEYS: &[&str] = &[
+            "name",
+            "client",
+            "kind",
+            "status",
+            "starts_on",
+            "ends_on",
+            "scope",
+        ];
+        let mut candidate = if STANDARD_KEYS.contains(&base_key.as_str()) {
+            format!("custom_{base_key}")
+        } else {
+            base_key.clone()
+        };
+        let mut suffix = 2usize;
+        loop {
+            let exists: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM engagement_field_defs WHERE key = ?")
+                    .bind(&candidate)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            if exists.is_none() {
+                break;
+            }
+            candidate = format!("{base_key}_{suffix}");
+            suffix += 1;
+        }
+
+        let (next_order,): (i64,) =
+            sqlx::query_as("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM engagement_field_defs")
+                .fetch_one(&state.pool)
+                .await?;
+
+        sqlx::query(
+            "INSERT INTO engagement_field_defs (key, label, field_type, required, placeholder, help_text, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(candidate)
+        .bind(label)
+        .bind(kind.key())
+        .bind(if required_field { 1 } else { 0 })
+        .bind(placeholder)
+        .bind(help_text)
+        .bind(next_order)
+        .execute(&state.pool)
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[server]
+pub async fn delete_engagement_field_def(field_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        sqlx::query("DELETE FROM engagement_field_defs WHERE id = ?")
+            .bind(field_id)
+            .execute(&state.pool)
+            .await?;
+        Ok(())
     })
     .await
 }

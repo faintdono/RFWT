@@ -3,6 +3,7 @@ mod activity;
 mod admin;
 mod api_access;
 mod checklist;
+mod customization;
 mod engagement_menu;
 mod engagements;
 mod evidence;
@@ -20,6 +21,7 @@ pub use activity::ActivityPage;
 pub use admin::{GroupsPage, UsersPage};
 pub use api_access::ApiPage;
 pub use checklist::ChecklistPage;
+pub use customization::CustomizationPage;
 pub use engagements::{EngagementsPage, OverviewPage};
 pub use findings::{FindingPage, FindingsPage};
 pub use layouts::{AdminLayout, EngagementContext, EngagementLayout, SidebarUser, use_engagement};
@@ -34,7 +36,9 @@ use leptos_router::{components::Redirect, hooks::use_params_map};
 
 use crate::{
     Session,
-    model::{EngagementStatus, ItemStatus, MSG_NOT_FOUND, MSG_UNAUTHORIZED, Role, Severity},
+    model::{
+        CurrentUser, EngagementStatus, ItemStatus, MSG_NOT_FOUND, MSG_UNAUTHORIZED, Role, Severity,
+    },
 };
 
 /// The user-facing message inside a server function error.
@@ -195,6 +199,23 @@ pub fn RoleTag(role: Role) -> impl IntoView {
     view! { <span class="tag" data-role=role.key()>{role.label()}</span> }
 }
 
+/// Tracks successful completions of a [`ServerAction`], returning the action's
+/// version only when its latest outcome is `Ok(_)`.
+pub fn ok_version<I, T>(action: ServerAction<I>) -> Signal<usize>
+where
+    I: server_fn::ServerFn<Output = T> + Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    Signal::derive(move || {
+        let v = action.version().get();
+        if action.value().with(|val| matches!(val, Some(Ok(_)))) {
+            v
+        } else {
+            0
+        }
+    })
+}
+
 /// Two-step destructive action: the submit button only appears once opened.
 /// `aria_label` names the target ("Delete Invoice IDOR") when the visible label
 /// alone is ambiguous; the confirm button is the caller's child, so it goes on
@@ -203,9 +224,22 @@ pub fn RoleTag(role: Role) -> impl IntoView {
 pub fn ConfirmDelete(
     label: &'static str,
     #[prop(optional, into)] aria_label: Option<String>,
+    /// Optional signal from [`ok_version`] so the dialog stays open while busy
+    /// or if the server returns an error, and closes once the action succeeds.
+    #[prop(optional)]
+    close_on: Option<Signal<usize>>,
     children: Children,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    if let Some(done) = close_on {
+        Effect::new(move |prev: Option<usize>| {
+            let v = done.get();
+            if prev.is_some_and(|p| v > p) {
+                open.set(false);
+            }
+            v
+        });
+    }
     // The dialog names the item: "Delete evidence GetUserSPNs output?"
     let title = format!(
         "{}?",
@@ -222,8 +256,7 @@ pub fn ConfirmDelete(
             {label}
         </button>
         <modal::Modal open=open title=title danger=true>
-            // Submitting the caller's form closes the dialog; its result shows on the page.
-            <div class="confirm-dialog" on:submit=move |_| open.set(false)>
+            <div class="confirm-dialog">
                 {children()}
                 // Focus starts on the safe choice.
                 <button type="button" class="btn" autofocus on:click=move |_| open.set(false)>
@@ -241,19 +274,36 @@ pub fn NotFound() -> impl IntoView {
         response.set_status(http::StatusCode::NOT_FOUND);
     }
 
+    let in_workspace = use_context::<CurrentUser>().is_some();
+    let body = || {
+        view! {
+            <div class="empty">
+                <h1>"Page not found"</h1>
+                <p class="muted">"This page doesn't exist, or you are not a member of this engagement."</p>
+                <a href="/">"Back to engagements"</a>
+            </div>
+        }
+    };
+
     view! {
         <Title text="Not found | RFWT"/>
-        <div class="empty">
-            <h1>"Page not found"</h1>
-            <p class="muted">"This page doesn't exist, or you are not a member of this engagement."</p>
-            <a href="/">"Back to engagements"</a>
-        </div>
+        {if in_workspace {
+            body().into_any()
+        } else {
+            view! {
+                <main id="main" class="not-found-page" tabindex="-1">
+                    {body()}
+                </main>
+            }
+                .into_any()
+        }}
     }
 }
 
 #[component]
 pub fn LoginPage() -> impl IntoView {
     let session = expect_context::<Session>();
+    let brand_ctx = expect_context::<crate::BrandContext>();
     let login = session.login;
 
     view! {
@@ -264,11 +314,42 @@ pub fn LoginPage() -> impl IntoView {
             })}
         </Suspense>
         <main id="main" class="login" tabindex="-1">
-            <p class="wordmark">"RFWT"</p>
-            <div class="login-panel">
+            <header class="login-header">
+                <div class="wordmark">
+                    <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> <span class="wordmark-name">"RFWT"</span> }>
+                        {move || Suspend::new(async move {
+                            let brand = brand_ctx.brand.await.unwrap_or_default();
+                            view! {
+                                {if brand.has_logo {
+                                    view! {
+                                        <img
+                                            class="brand-logo"
+                                            src=format!("/brand/logo?v={}", brand.logo_version)
+                                            alt=""
+                                        />
+                                    }
+                                        .into_any()
+                                } else {
+                                    view! { <span class="wordmark-mark" aria-hidden="true"></span> }.into_any()
+                                }}
+                                <span class="wordmark-name">"RFWT"</span>
+                                {(!brand.company_name.is_empty()).then(|| {
+                                    view! { <span class="brand-company">{brand.company_name}</span> }
+                                })}
+                            }
+                        })}
+                    </Suspense>
+                </div>
+                <p class="login-about">
+                    "Self-hosted evidence workspace for pentest and red team engagements."
+                </p>
+            </header>
+
+            <section class="login-panel" aria-labelledby="login-title">
                 <header class="page-header">
                     <div class="page-title">
-                        <h1>"Sign in"</h1>
+                        <h1 id="login-title">"Sign in"</h1>
+                        <p class="page-meta">"Enter your team credentials to continue."</p>
                     </div>
                 </header>
                 <ActionForm action=login>
@@ -303,7 +384,7 @@ pub fn LoginPage() -> impl IntoView {
                         {move || if login.pending().get() { "Signing in…" } else { "Sign in" }}
                     </button>
                 </ActionForm>
-            </div>
+            </section>
         </main>
     }
 }

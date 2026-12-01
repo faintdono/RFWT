@@ -4,6 +4,7 @@ use leptos_meta::Title;
 use super::{
     Avatar, ConfirmDelete, Loading, error_view, form_status,
     modal::Modal,
+    ok_version,
     picker::{PeoplePicker, SearchScope},
 };
 use crate::{
@@ -157,11 +158,19 @@ pub fn UsersPage() -> impl IntoView {
                                                                     <ActionForm action=toggle>
                                                                         <input type="hidden" name="user_id" value=uid/>
                                                                         <input type="hidden" name="disabled" value="false"/>
-                                                                        <button class="btn small" type="submit" aria-label=enable_label>"Enable"</button>
+                                                                        <button
+                                                                            class="btn small"
+                                                                            type="submit"
+                                                                            aria-label=enable_label
+                                                                            disabled=move || toggle.pending().get()
+                                                                            aria-busy=move || toggle.pending().get().to_string()
+                                                                        >
+                                                                            {move || if toggle.pending().get() { "Enabling…" } else { "Enable" }}
+                                                                        </button>
                                                                     </ActionForm>
                                                                 }.into_any()),
                                                                 (false, false) => Some(view! {
-                                                                    <ConfirmDelete label="Disable" aria_label=disable_label.clone()>
+                                                                    <ConfirmDelete label="Disable" aria_label=disable_label.clone() close_on=ok_version(toggle)>
                                                                         <ActionForm action=toggle>
                                                                             <input type="hidden" name="user_id" value=uid/>
                                                                             <input type="hidden" name="disabled" value="true"/>
@@ -170,8 +179,10 @@ pub fn UsersPage() -> impl IntoView {
                                                                                 class="btn danger small"
                                                                                 type="submit"
                                                                                 aria-label=format!("Disable the account of {name}")
+                                                                                disabled=move || toggle.pending().get()
+                                                                                aria-busy=move || toggle.pending().get().to_string()
                                                                             >
-                                                                                "Disable account"
+                                                                                {move || if toggle.pending().get() { "Disabling…" } else { "Disable account" }}
                                                                             </button>
                                                                         </ActionForm>
                                                                     </ConfirmDelete>
@@ -255,13 +266,20 @@ fn ResetPassword(
     action: ServerAction<ResetPassword>,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    let done = ok_version(action);
+    Effect::new(move |prev: Option<usize>| {
+        let v = done.get();
+        if prev.is_some_and(|p| v > p) {
+            open.set(false);
+        }
+        v
+    });
     view! {
         <button type="button" class="btn small" aria-label=label aria-haspopup="dialog" on:click=move |_| open.set(true)>
             "Reset password"
         </button>
         <Modal open=open title=format!("Reset password for {name}")>
-            // The result shows at the top of the page once the dialog closes.
-            <ActionForm action=action on:submit=move |_| open.set(false)>
+            <ActionForm action=action>
                 <input type="hidden" name="user_id" value=user_id/>
                 <div class="field">
                     <label for=field_id.clone()>"New password"</label>
@@ -279,12 +297,18 @@ fn ResetPassword(
                         "At least 12 characters. They are signed out everywhere."
                     </p>
                 </div>
+                {form_status(action.value(), None)}
                 <div class="modal-actions">
                     <button type="button" class="btn" on:click=move |_| open.set(false)>
                         "Cancel"
                     </button>
-                    <button class="btn primary" type="submit">
-                        "Set password"
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || action.pending().get()
+                        aria-busy=move || action.pending().get().to_string()
+                    >
+                        {move || if action.pending().get() { "Setting…" } else { "Set password" }}
                     </button>
                 </div>
             </ActionForm>
@@ -441,12 +465,17 @@ fn GroupBlock(
                     <h2 id=format!("group-{gid}-h")>{g.name.clone()}</h2>
                     <p class="muted group-count">{count}</p>
                 </div>
-                <ConfirmDelete label="Delete group" aria_label=format!("Delete the group {}", g.name)>
+                <ConfirmDelete label="Delete group" aria_label=format!("Delete the group {}", g.name) close_on=ok_version(delete)>
                     <ActionForm action=delete>
                         <input type="hidden" name="group_id" value=gid/>
                         <p class="help">"Engagement memberships stay as they are."</p>
-                        <button class="btn danger small" type="submit">
-                            "Delete " {g.name.clone()}
+                        <button
+                            class="btn danger small"
+                            type="submit"
+                            disabled=move || delete.pending().get()
+                            aria-busy=move || delete.pending().get().to_string()
+                        >
+                            {move || if delete.pending().get() { "Deleting…".to_owned() } else { format!("Delete {}", g.name) }}
                         </button>
                     </ActionForm>
                 </ConfirmDelete>
@@ -474,8 +503,10 @@ fn GroupBlock(
                                                 class="btn small"
                                                 type="submit"
                                                 aria-label=format!("Remove {} from the group", m.display_name)
+                                                disabled=move || remove.pending().get()
+                                                aria-busy=move || remove.pending().get().to_string()
                                             >
-                                                "Remove"
+                                                {move || if remove.pending().get() { "Removing…" } else { "Remove" }}
                                             </button>
                                         </ActionForm>
                                     </li>

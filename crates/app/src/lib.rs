@@ -18,12 +18,12 @@ use leptos_router::{
     path,
 };
 
-use api::{Login, Logout, get_current_user};
-use model::CurrentUser;
+use api::{Login, Logout, get_brand_config, get_current_user};
+use model::{BrandConfig, CurrentUser};
 use pages::{
     AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage,
-    EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage, LibraryPage,
-    LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SidebarUser, UsersPage,
+    CustomizationPage, EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage,
+    LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SidebarUser, UsersPage,
 };
 
 /// The HTML document the server renders around [`App`].
@@ -40,6 +40,7 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 // leptos_meta's <Meta> has no `media` prop.
                 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b1120"/>
                 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f7fa"/>
+                <link rel="icon" type="image/svg+xml" href="/favicon.svg"/>
                 <AutoReload options=options.clone()/>
                 <HydrationScripts options/>
                 <MetaTags/>
@@ -60,6 +61,13 @@ pub struct Session {
     pub user: Resource<Result<Option<CurrentUser>, ServerFnError>>,
 }
 
+/// Workspace branding (company CI logo + name) shared by the sidebar and sign-in hero.
+#[derive(Clone, Copy)]
+pub struct BrandContext {
+    pub brand: Resource<Result<BrandConfig, ServerFnError>>,
+    pub refresh: RwSignal<usize>,
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     provide_meta_context();
@@ -73,6 +81,12 @@ pub fn App() -> impl IntoView {
         login,
         logout,
         user,
+    });
+    let brand_refresh = RwSignal::new(0usize);
+    let brand = Resource::new(move || brand_refresh.get(), |_| get_brand_config());
+    provide_context(BrandContext {
+        brand,
+        refresh: brand_refresh,
     });
 
     view! {
@@ -103,6 +117,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("checklists") view=ChecklistsPage/>
                         <Route path=path!("library") view=LibraryPage/>
                         <Route path=path!("api") view=ApiPage/>
+                        <Route path=path!("customization") view=CustomizationPage/>
                     </ParentRoute>
                     <Route path=path!("ai-access") view=|| view! { <Redirect path="/admin/api"/> }/>
                     <Route path=path!("account") view=AccountPage/>
@@ -142,6 +157,7 @@ fn Workspace() -> impl IntoView {
 
 #[component]
 fn Sidebar(user: CurrentUser) -> impl IntoView {
+    let brand_ctx = expect_context::<BrandContext>();
     let location = use_location();
     // Engagement links appear while viewing an engagement.
     let engagement = Memo::new(move |_| {
@@ -174,7 +190,31 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
             }
         >
             <div class="sidebar-top">
-                <a class="wordmark" href="/" on:click=move |_| menu_open.set(false)>"RFWT"</a>
+                <a class="wordmark" href="/" on:click=move |_| menu_open.set(false)>
+                    <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> "RFWT" }>
+                        {move || Suspend::new(async move {
+                            let brand = brand_ctx.brand.await.unwrap_or_default();
+                            view! {
+                                {if brand.has_logo {
+                                    view! {
+                                        <img
+                                            class="brand-logo"
+                                            src=format!("/brand/logo?v={}", brand.logo_version)
+                                            alt=""
+                                        />
+                                    }
+                                        .into_any()
+                                } else {
+                                    view! { <span class="wordmark-mark" aria-hidden="true"></span> }.into_any()
+                                }}
+                                <span class="wordmark-name">"RFWT"</span>
+                                {(!brand.company_name.is_empty()).then(|| {
+                                    view! { <span class="brand-company">{brand.company_name}</span> }
+                                })}
+                            }
+                        })}
+                    </Suspense>
+                </a>
                 <button
                     type="button"
                     class="btn nav-toggle"
@@ -217,6 +257,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                 <A href="/admin/checklists">"Checklists"</A>
                                 <A href="/admin/library">"Finding library"</A>
                                 <A href="/admin/api">"API"</A>
+                                <A href="/admin/customization">"Customization"</A>
                             </div>
                         }
                     })}

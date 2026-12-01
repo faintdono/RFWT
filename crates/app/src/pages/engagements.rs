@@ -10,8 +10,9 @@ use super::{
 use crate::{
     api::*,
     model::{
-        ActivityEntry, ChecklistEntry, CurrentUser, Engagement, EngagementStatus, FindingSummary,
-        ItemStatus, Member, Role, Severity, item_count, people_count,
+        ActivityEntry, ChecklistEntry, CurrentUser, Engagement, EngagementFieldType,
+        EngagementFieldValue, EngagementStatus, FindingSummary, ItemStatus, Member, Role, Severity,
+        item_count, people_count,
     },
 };
 
@@ -130,6 +131,8 @@ pub fn EngagementsPage() -> impl IntoView {
 #[component]
 fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
     let templates = Resource::new(|| (), |_| list_checklist_templates());
+    let field_defs = Resource::new(|| (), |_| list_engagement_field_defs());
+    let custom_values = RwSignal::new(std::collections::HashMap::<i64, String>::new());
     let chosen = RwSignal::new(Vec::<i64>::new());
     let toggle = move |id: i64| {
         chosen.update(|ids| {
@@ -197,7 +200,39 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
                         <textarea id="ne-scope" name="scope" rows="4" aria-describedby="ne-scope-help"></textarea>
                         <p id="ne-scope-help" class="help">"One target per line: URLs, hosts or IP ranges."</p>
                     </div>
+                    <Suspense>
+                        {move || Suspend::new(async move {
+                            let Ok(defs) = field_defs.await else {
+                                return None;
+                            };
+                            if defs.is_empty() {
+                                return None;
+                            }
+                            Some(
+                                defs.into_iter()
+                                    .map(|f| {
+                                        let val = EngagementFieldValue {
+                                            field_id: f.id,
+                                            key: f.key,
+                                            label: f.label,
+                                            field_type: f.field_type,
+                                            required: f.required,
+                                            placeholder: f.placeholder,
+                                            help_text: f.help_text,
+                                            value: String::new(),
+                                        };
+                                        render_custom_field_input("ne-cf", val, custom_values)
+                                    })
+                                    .collect_view(),
+                            )
+                        })}
+                    </Suspense>
                 </div>
+                <input
+                    type="hidden"
+                    name="custom_fields_json"
+                    prop:value=move || encode_custom_fields_json(&custom_values.get())
+                />
                 <input
                     type="hidden"
                     name="checklists"
@@ -545,7 +580,7 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
             {move || {
                 let axes = active_axes();
                 let n = axes.len();
-                let (cx, cy, radius) = (190.0_f64, 150.0_f64, 92.0_f64);
+                let (cx, cy, radius) = (210.0_f64, 150.0_f64, 86.0_f64);
                 let angle = |i: usize| -> f64 { (i as f64 * TAU / n as f64) - FRAC_PI_2 };
                 let pt = |i: usize, r: f64| -> (f64, f64) {
                     let a = angle(i);
@@ -581,7 +616,7 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                         <div class="radar-canvas">
                             <svg
                                 class="radar-svg"
-                                viewBox="0 0 380 300"
+                                viewBox="0 0 420 300"
                                 role="img"
                                 aria-label=format!("Spider chart: {aria_summary}")
                             >
@@ -810,10 +845,10 @@ pub fn OverviewPage() -> impl IntoView {
                             </div>
                             <div class="page-actions">
                                 <a class="btn" href=format!("/engagements/{id}/checklist")>
-                                    "Checklist"
+                                    "Open checklist"
                                 </a>
                                 <a class="btn primary" href=format!("/engagements/{id}/findings")>
-                                    "Findings"
+                                    "View findings"
                                 </a>
                             </div>
                         </header>
@@ -1011,6 +1046,32 @@ pub fn OverviewPage() -> impl IntoView {
                                                 }}
                                             </dd>
                                         </div>
+                                        {e.custom_fields
+                                            .into_iter()
+                                            .filter(|f| !f.value.is_empty())
+                                            .map(|f| {
+                                                let is_url = f.field_type == EngagementFieldType::Url;
+                                                let is_date = f.field_type == EngagementFieldType::Date;
+                                                view! {
+                                                    <div>
+                                                        <dt>{f.label}</dt>
+                                                        <dd class:mono=is_date>
+                                                            {if is_url {
+                                                                let href = f.value.clone();
+                                                                view! {
+                                                                    <a href=href target="_blank" rel="noopener noreferrer">
+                                                                        {f.value}
+                                                                    </a>
+                                                                }
+                                                                    .into_any()
+                                                            } else {
+                                                                view! { <span class="custom-field-val">{f.value}</span> }.into_any()
+                                                            }}
+                                                        </dd>
+                                                    </div>
+                                                }
+                                            })
+                                            .collect_view()}
                                     </dl>
                                 </section>
 
@@ -1120,6 +1181,95 @@ fn OverviewTeam(
         .into_any()
 }
 
+/// Encodes `{ field_id: value }` as a JSON object without requiring `serde_json` in WASM.
+fn encode_custom_fields_json(values: &std::collections::HashMap<i64, String>) -> String {
+    let mut out = String::from("{");
+    for (i, (id, val)) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(&id.to_string());
+        out.push_str("\":\"");
+        for ch in val.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+/// Renders a single admin-defined custom engagement field input inside `.form-grid`.
+fn render_custom_field_input(
+    prefix: &str,
+    field: EngagementFieldValue,
+    values: RwSignal<std::collections::HashMap<i64, String>>,
+) -> impl IntoView {
+    let fid = field.field_id;
+    let input_id = format!("{prefix}-{fid}");
+    let help_id = format!("{prefix}-help-{fid}");
+    let has_help = !field.help_text.is_empty();
+    let on_change = move |ev| {
+        let v = event_target_value(&ev);
+        values.update(|m| {
+            m.insert(fid, v);
+        });
+    };
+
+    match field.field_type {
+        EngagementFieldType::Textarea => view! {
+            <div class="field wide">
+                <label for=input_id.clone()>{field.label}</label>
+                <textarea
+                    id=input_id
+                    rows="3"
+                    required=field.required
+                    placeholder=field.placeholder
+                    aria-describedby=has_help.then_some(help_id.clone())
+                    on:input=on_change
+                >{field.value}</textarea>
+                {has_help.then(|| view! { <p id=help_id class="help">{field.help_text}</p> })}
+            </div>
+        }
+        .into_any(),
+        EngagementFieldType::Date | EngagementFieldType::Url | EngagementFieldType::Text => {
+            let input_type = match field.field_type {
+                EngagementFieldType::Date => "date",
+                EngagementFieldType::Url => "url",
+                EngagementFieldType::Text | EngagementFieldType::Textarea => "text",
+            };
+            view! {
+                <div class="field">
+                    <label for=input_id.clone()>{field.label}</label>
+                    <input
+                        id=input_id
+                        type=input_type
+                        required=field.required
+                        placeholder=field.placeholder
+                        value=field.value
+                        aria-describedby=has_help.then_some(help_id.clone())
+                        on:input=on_change
+                    />
+                    {has_help.then(|| view! { <p id=help_id class="help">{field.help_text}</p> })}
+                </div>
+            }
+            .into_any()
+        }
+    }
+}
+
 /// The engagement details form, opened from the engagement bar's menu.
 #[component]
 pub(super) fn EngagementForm(
@@ -1130,9 +1280,20 @@ pub(super) fn EngagementForm(
     autofocus: bool,
 ) -> impl IntoView {
     let e = engagement;
+    let initial: std::collections::HashMap<i64, String> = e
+        .custom_fields
+        .iter()
+        .map(|f| (f.field_id, f.value.clone()))
+        .collect();
+    let custom_values = RwSignal::new(initial);
     view! {
             <ActionForm action=action>
                 <input type="hidden" name="id" value=e.id/>
+                <input
+                    type="hidden"
+                    name="custom_fields_json"
+                    prop:value=move || encode_custom_fields_json(&custom_values.get())
+                />
                 <div class="form-grid">
                     <div class="field">
                         <label for="ee-name">"Name"</label>
@@ -1175,6 +1336,10 @@ pub(super) fn EngagementForm(
                         <label for="ee-scope">"Scope"</label>
                         <textarea id="ee-scope" name="scope" rows="4">{e.scope}</textarea>
                     </div>
+                    {e.custom_fields
+                        .into_iter()
+                        .map(|f| render_custom_field_input("ee-cf", f, custom_values))
+                        .collect_view()}
                 </div>
                 {form_status(action.value(), Some("Saved."))}
                 <button

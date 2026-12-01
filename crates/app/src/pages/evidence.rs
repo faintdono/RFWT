@@ -146,8 +146,14 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                                                 <input type="hidden" name="id" value=engagement/>
                                                 <input type="hidden" name="evidence_id" value=e.id/>
                                                 <input type="hidden" name=owner.field() value=owner.id()/>
-                                                <button class="btn small" type="submit" aria-label=label>
-                                                    "Link"
+                                                <button
+                                                    class="btn small"
+                                                    type="submit"
+                                                    aria-label=label
+                                                    disabled=move || actions.link.pending().get()
+                                                    aria-busy=move || actions.link.pending().get().to_string()
+                                                >
+                                                    {move || if actions.link.pending().get() { "Linking…" } else { "Link" }}
                                                 </button>
                                             </ActionForm>
                                         </li>
@@ -207,8 +213,14 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                                                 <input type="hidden" name="id" value=engagement/>
                                                 <input type="hidden" name="entry_id" value=e.id/>
                                                 <input type="hidden" name=owner.field() value=owner.id()/>
-                                                <button class="btn small" type="submit" aria-label=label>
-                                                    "Add as evidence"
+                                                <button
+                                                    class="btn small"
+                                                    type="submit"
+                                                    aria-label=label
+                                                    disabled=move || actions.from_oplog.pending().get()
+                                                    aria-busy=move || actions.from_oplog.pending().get().to_string()
+                                                >
+                                                    {move || if actions.from_oplog.pending().get() { "Adding…" } else { "Add as evidence" }}
                                                 </button>
                                             </ActionForm>
                                         </li>

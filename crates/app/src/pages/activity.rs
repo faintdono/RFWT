@@ -107,7 +107,7 @@ pub fn ActivityPage() -> impl IntoView {
                                 view! {
                                     <button
                                         type="button"
-                                        class="activity-filter-btn"
+                                        class="btn"
                                         aria-pressed=move || (filter.get() == i).to_string()
                                         on:click=move |_| filter.set(i)
                                     >
@@ -181,7 +181,13 @@ pub fn ActivityPage() -> impl IntoView {
                     }}
                     {move || load_error.get().map(|e| view! { <p class="form-error" role="alert">{e}</p> })}
                     <Show when=move || more.get()>
-                        <button type="button" class="btn load-older" on:click=load_older disabled=move || loading_more.get()>
+                        <button
+                            type="button"
+                            class="btn load-older"
+                            on:click=load_older
+                            disabled=move || loading_more.get()
+                            aria-busy=move || loading_more.get().to_string()
+                        >
                             {move || if loading_more.get() { "Loading older entries…" } else { "Load older" }}
                         </button>
                     </Show>

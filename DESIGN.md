@@ -341,7 +341,7 @@ A cool slate palette with one blue signal, an amber attention state and a severi
 
 ## Layout
 
-The app is a two-column grid: a sticky 232px sidebar and a fluid content column (padding 28px 32px 48px). Page content is capped at 1216px. The context bar alone runs edge to edge across the top of the content column, with a 56px minimum height, showing the engagement name, then client and type, then the date window in mono, separated by thin vertical rules, and your role pill pushed to the right.
+The app is a two-column grid: a sticky 232px sidebar and a fluid content column (padding 28px 32px 48px). Page content scales responsively via `--content-max` (`1680px` up to `2280px` on 4K displays). The context bar alone runs edge to edge across the top of the content column, with a 56px minimum height, showing the engagement name, then client and type, then the date window in mono, separated by thin vertical rules, and your role pill pushed to the right.
 
 The page header sets the title and a muted meta line ("1 finding · 3 evidence items · updated 2026-11-28 07:58", with the parts separated by ` · ` and numbers in tabular figures) on the left, and the actions on the right, aligned to the bottom edge. Below it, in this order and only when the page needs them: the summary strip (24px below), the toolbar, and the table. A toolbar directly above a table fuses with it into one bordered block.
 
@@ -388,7 +388,7 @@ Every component is utilitarian and exact: one shape for each job, with color car
 - **Pressed toggle** (`aria-pressed="true"`): Signal Blue border, soft blue wash, Ink text.
 - **Busy** (`aria-busy="true"`): the label already says what is happening ("Saving…"), and the cursor shows progress.
 - **Hover / Active / Disabled:** on hover the border lifts to Muted Slate, and filled buttons mix in 14% Ink. Pressing scales to 0.98. Disabled is 55% opacity with a not-allowed cursor.
-- **Confirm toggles:** destructive actions are a `<details>` whose summary is a button and which opens a confirm body. Nothing is deleted on one click. In table rows the toggle is borderless and muted until hovered or focused.
+- **Confirm dialogs:** destructive actions use a `danger-quiet` button that opens a two-step `<dialog>` confirmation modal (`ConfirmDelete`, `role="alertdialog"`, with focus starting on `Cancel`). Nothing is deleted on one click. In table rows, comments, and operation-log headers the trigger is borderless and muted until hovered or focused.
 - **Link button:** an action inside a sentence looks like a link: Signal Blue, underlined, with a 2px underline on hover.
 
 ### Chips and Pills

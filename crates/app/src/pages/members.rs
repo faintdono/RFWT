@@ -4,6 +4,7 @@ use leptos_meta::Title;
 use super::{
     Avatar, ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
     modal::Modal,
+    ok_version,
     picker::{PeoplePicker, SearchScope},
     use_engagement, use_id, with_id,
 };
@@ -158,13 +159,18 @@ pub fn MembersPage() -> impl IntoView {
                                                     {manage
                                                         .then(|| {
                                                             view! {
-                                                                <td class="num row-actions team-actions">
-                                                                    <ConfirmDelete label="Remove" aria_label=remove_label>
+                                                                <td class="row-actions">
+                                                                    <ConfirmDelete label="Remove" aria_label=remove_label close_on=ok_version(remove)>
                                                                         <ActionForm action=remove>
                                                                             <input type="hidden" name="id" value=eid/>
                                                                             <input type="hidden" name="user_id" value=m.user_id/>
-                                                                            <button class="btn danger small" type="submit">
-                                                                                "Remove from engagement"
+                                                                            <button
+                                                                                class="btn danger small"
+                                                                                type="submit"
+                                                                                disabled=move || remove.pending().get()
+                                                                                aria-busy=move || remove.pending().get().to_string()
+                                                                            >
+                                                                                {move || if remove.pending().get() { "Removing…" } else { "Remove from engagement" }}
                                                                             </button>
                                                                         </ActionForm>
                                                                     </ConfirmDelete>
@@ -309,8 +315,9 @@ fn AddMembers(
                                         type="button"
                                         on:click=submit
                                         disabled=move || add.pending().get() || add_group.pending().get()
+                                        aria-busy=move || (add.pending().get() || add_group.pending().get()).to_string()
                                     >
-                                        "Add to engagement"
+                                        {move || if add.pending().get() || add_group.pending().get() { "Adding…" } else { "Add to engagement" }}
                                     </button>
                                     <button class="btn" type="button" on:click=move |_| picked.set(None)>
                                         "Cancel"

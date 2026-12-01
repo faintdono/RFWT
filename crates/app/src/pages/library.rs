@@ -4,7 +4,7 @@ use leptos_meta::Title;
 use super::{
     ConfirmDelete, Loading, SeverityTag, error_view,
     findings::{Draft, FindingFields, focus_id, score_cell},
-    form_status,
+    form_status, ok_version,
 };
 use crate::{api::*, model::FindingTemplate};
 
@@ -137,11 +137,16 @@ pub fn LibraryPage() -> impl IntoView {
                                                         >
                                                             "Edit"
                                                         </button>
-                                                        <ConfirmDelete label="Delete" aria_label=delete_label>
+                                                        <ConfirmDelete label="Delete" aria_label=delete_label close_on=ok_version(delete)>
                                                             <ActionForm action=delete>
                                                                 <input type="hidden" name="template_id" value=tid/>
-                                                                <button class="btn danger small" type="submit">
-                                                                    "Delete entry"
+                                                                <button
+                                                                    class="btn danger small"
+                                                                    type="submit"
+                                                                    disabled=move || delete.pending().get()
+                                                                    aria-busy=move || delete.pending().get().to_string()
+                                                                >
+                                                                    {move || if delete.pending().get() { "Deleting…" } else { "Delete entry" }}
                                                                 </button>
                                                             </ActionForm>
                                                         </ConfirmDelete>
