@@ -559,6 +559,16 @@ pub async fn make(
             super::crypto::MIN_PASSPHRASE
         )));
     }
+    let managed: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT managed_by FROM engagements WHERE id = ?")
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?;
+    if kind == Kind::Issue && matches!(managed, Some((Some(_),))) {
+        return Err(PackageError::Invalid(
+            "This is a field copy; only the PM's RFWT issues it.".into(),
+        ));
+    }
     let contents = collect(pool, files_dir, engagement_id, kind).await?;
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -621,6 +631,12 @@ pub async fn make(
         .bind(&head.hash)
         .execute(&mut *tx)
         .await?;
+    }
+    if kind == Kind::Issue {
+        sqlx::query("UPDATE engagements SET handoff_state = 'issued' WHERE id = ?")
+            .bind(engagement_id)
+            .execute(&mut *tx)
+            .await?;
     }
     crate::backend::activity::append(
         &mut tx,

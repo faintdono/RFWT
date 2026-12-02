@@ -20,6 +20,9 @@ see docs/deployment.md):
 
 Local workspace (one machine, loopback only, everything in one folder):
     rfwt-server init <dir> [--port N]     create a workspace (PM hub)
+    rfwt-server init <dir> --from <issue.rfwtpkg> [--as <username>] [--port N]
+                                          create a pentester's field workspace
+                                          from the PM's issue package
     rfwt-server open <dir> [--no-browser] start it and open the browser
 
 Checks:
@@ -51,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print!("{USAGE}");
             Ok(())
         }
-        Some("init") => exit_on_error(init(&args[1..])),
+        Some("init") => exit_on_error(init(&args[1..]).await),
         Some("open") => exit_on_error(open(&args[1..]).await),
         Some("verify") => exit_on_error(verify(&args[1..]).await),
         Some("package") => exit_on_error(package(&args[1..]).await),
@@ -144,17 +147,26 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// `init <dir> [--port N] [--mode hub]`
-fn init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+/// `init <dir> [--port N] [--mode hub]`, or
+/// `init <dir> --from <issue package> [--as <username>] [--port N]`.
+async fn init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let dir = dir_arg(args)?;
     let port = match flag_value(args, "--port") {
         Some(p) => p.parse().map_err(|_| format!("invalid port {p}"))?,
         None => DEFAULT_PORT,
     };
+    if let Some(file) = flag_value(args, "--from") {
+        return init_field(dir, port, file, flag_value(args, "--as")).await;
+    }
     let mode = match flag_value(args, "--mode") {
         Some(m) => Mode::from_key(m).ok_or_else(|| format!("unknown mode {m}"))?,
         None => Mode::Hub,
     };
+    if mode == Mode::Field {
+        return Err("a field workspace is created from the PM's issue package: \
+                    rfwt-server init <dir> --from <file>"
+            .into());
+    }
     let ws = Workspace::init(dir, mode, port)?;
     println!(
         "created {} workspace in {}\nstart it with: rfwt-server open {}",
@@ -163,6 +175,111 @@ fn init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         ws.dir.display()
     );
     Ok(())
+}
+
+/// A pentester's workspace from an issue package: checks the package, asks
+/// the tester to confirm the PM's fingerprint, imports it and sets the
+/// account password. The folder is removed again if anything fails.
+async fn init_field(
+    dir: &Path,
+    port: u16,
+    file: &str,
+    username: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use rfwt_app::backend::package;
+
+    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let passphrase = read_passphrase(false)?;
+    let pkg = package::open(&bytes, &passphrase)?;
+    print_manifest(&pkg.id, &pkg.manifest);
+    let choices = package::import::pentesters(&pkg);
+    let username = match (username, choices.as_slice()) {
+        (Some(u), _) => u.to_owned(),
+        (None, [only]) => only.clone(),
+        (None, []) => {
+            return Err(
+                "this engagement has no pentester; ask the PM to add you and issue \
+                        it again"
+                    .into(),
+            );
+        }
+        (None, _) => {
+            return Err(format!(
+                "several pentesters are on this engagement; choose with --as ({})",
+                choices.join(", ")
+            )
+            .into());
+        }
+    };
+
+    let interactive = std::io::stdin().is_terminal();
+    let confirmed = if interactive {
+        println!(
+            "\nAsk the PM to read you the fingerprint of their RFWT (shown on the engagement's \
+             Team page). It must be:\n\n    {}\n",
+            group4(&pkg.manifest.signer.instance_id)
+        );
+        let answer = prompt("Does it match? [y/N] ")?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Err("not created: the package may not come from your PM".into());
+        }
+        true
+    } else {
+        eprintln!(
+            "warning: fingerprint not confirmed (no terminal); compare {} with the PM",
+            pkg.manifest.signer.instance_id
+        );
+        false
+    };
+
+    let ws = Workspace::init(dir, Mode::Field, port)?;
+    let result = async {
+        let pool = connect_file(&ws.database_file()).await?;
+        let done =
+            package::import::import_issue(&pool, &ws.files_dir(), &pkg, &username, confirmed)
+                .await?;
+        println!(
+            "Imported \"{}\" for {}.",
+            pkg.manifest.engagement_name, done.username
+        );
+        if interactive {
+            set_field_password(&pool, done.user_id, &done.username).await?;
+        }
+        pool.close().await;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&ws.dir);
+        return Err(e);
+    }
+    println!(
+        "created field workspace in {}\nstart it with: rfwt-server open {}",
+        ws.dir.display(),
+        ws.dir.display()
+    );
+    Ok(())
+}
+
+/// Asks for the field account's password until a valid one is given.
+async fn set_field_password(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    username: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Choose the password for {username} on this machine.");
+    loop {
+        let password = prompt_hidden("Password (12+ characters): ")?;
+        if prompt_hidden("Repeat password: ")? != password {
+            eprintln!("Passwords do not match.");
+            continue;
+        }
+        match rfwt_app::backend::auth::activate_local_account(pool, user_id, password).await {
+            Ok(()) => return Ok(()),
+            Err(rfwt_app::backend::AppError::Invalid(msg)) => eprintln!("{msg}"),
+            Err(e) => return Err(e.to_string().into()),
+        }
+    }
 }
 
 /// `open <dir> [--no-browser]`
@@ -191,6 +308,17 @@ async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     if users == 0 {
         create_first_user(&pool).await?;
+    } else if let Some((id, username)) = rfwt_app::backend::auth::account_without_password(&pool)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if !std::io::stdin().is_terminal() {
+            return Err(format!(
+                "{username} has no password yet: run `open` in a terminal once to set it"
+            )
+            .into());
+        }
+        set_field_password(&pool, id, &username).await?;
     }
 
     let app = AppState {

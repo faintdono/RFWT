@@ -506,3 +506,94 @@ async fn closed_engagement_is_read_only_over_http() {
     .await;
     assert_eq!(json.status(), StatusCode::OK);
 }
+
+/// A PM on a shared server can hand an engagement to a pentester who works
+/// offline: the Team page form downloads a signed, encrypted issue package.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn server_issues_packages_for_offline_pentesters() {
+    let _serial = serial();
+    let dir = TempDir::new("issue");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let post = |body: &'static str| {
+        Request::post(format!("/engagements/{engagement}/package"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let redirect = |r: &Response<Body>| {
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .rsplit('=')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    const GOOD: &str = "passphrase=offline+handoff+1&repeat=offline+handoff+1";
+
+    // The package is opened as a pentester, so one must be on the team.
+    let r = send(&router, post(GOOD)).await;
+    assert_eq!(redirect(&r), "no-pentester");
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess'",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = send(&router, post("passphrase=short&repeat=short")).await;
+    assert_eq!(redirect(&r), "short");
+    let r = send(
+        &router,
+        post("passphrase=offline+handoff+1&repeat=offline+handoff+2"),
+    )
+    .await;
+    assert_eq!(redirect(&r), "mismatch");
+
+    let r = send(&router, post(GOOD)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(
+        r.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains(".rfwtpkg")
+    );
+    let file = body_bytes(r).await;
+    let pkg = rfwt_app::backend::package::open(&file, "offline handoff 1").unwrap();
+    assert_eq!(pkg.manifest.kind, rfwt_app::backend::package::Kind::Issue);
+    assert_eq!(
+        rfwt_app::backend::package::import::pentesters(&pkg),
+        vec!["tess".to_owned()]
+    );
+    let (state, logged): (Option<String>, i64) = sqlx::query_as(
+        "SELECT handoff_state,
+                (SELECT COUNT(*) FROM activity WHERE engagement_id = e.id AND action = 'package.issued')
+         FROM engagements e WHERE id = ?",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_deref(), logged), (Some("issued"), 1));
+
+    // Without a session there is no package.
+    let r = send(
+        &router,
+        Request::post(format!("/engagements/{engagement}/package"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(GOOD))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+}

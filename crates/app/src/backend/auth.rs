@@ -241,6 +241,10 @@ pub enum Need {
 /// Shown when a write is attempted on a closed engagement.
 pub const MSG_CLOSED: &str = "This engagement is closed. A PM can reopen it to make changes.";
 
+/// Shown on a field copy when its settings, team or structure would change.
+pub const MSG_MANAGED: &str = "This is a field copy. Its settings and team are managed by the PM \
+     and arrive with the next package from them.";
+
 /// The user's role on the engagement, if it permits `need`.
 /// Non-members get [`AppError::NotFound`] so engagement IDs cannot be probed.
 pub async fn authorize(
@@ -249,15 +253,16 @@ pub async fn authorize(
     engagement_id: i64,
     need: Need,
 ) -> Result<Role, AppError> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT m.role, e.status FROM members m JOIN engagements e ON e.id = m.engagement_id
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT m.role, e.status, e.managed_by
+         FROM members m JOIN engagements e ON e.id = m.engagement_id
          WHERE m.engagement_id = ? AND m.user_id = ?",
     )
     .bind(engagement_id)
     .bind(user.id)
     .fetch_optional(pool)
     .await?;
-    let (role, status) = row.ok_or(AppError::NotFound)?;
+    let (role, status, managed_by) = row.ok_or(AppError::NotFound)?;
     let role = Role::from_key(&role).ok_or(AppError::NotFound)?;
     let allowed = match need {
         Need::Read => true,
@@ -266,6 +271,10 @@ pub async fn authorize(
     };
     if !allowed {
         return Err(AppError::Forbidden);
+    }
+    // Field copies (offline handoff): PM-owned parts live on the PM's RFWT.
+    if matches!(need, Need::Manage | Need::ManageEngagement) && managed_by.is_some() {
+        return Err(AppError::invalid(MSG_MANAGED));
     }
     if matches!(need, Need::Contribute | Need::Manage) && status == "closed" {
         return Err(AppError::invalid(MSG_CLOSED));
@@ -286,6 +295,43 @@ pub async fn ensure_open(pool: &SqlitePool, engagement_id: i64) -> Result<(), Ap
         Some((s,)) if s == "closed" => Err(AppError::invalid(MSG_CLOSED)),
         Some(_) => Ok(()),
     }
+}
+
+/// Sets the password of an account created by importing an issue package
+/// (it has none until then) and enables it. Refuses accounts that already
+/// have a password.
+pub async fn activate_local_account(
+    pool: &SqlitePool,
+    user_id: i64,
+    password: String,
+) -> Result<(), AppError> {
+    validate_password(&password)?;
+    let hash = hash_password(password).await?;
+    let done = sqlx::query(
+        "UPDATE users SET password_hash = ?, disabled = 0 WHERE id = ? AND password_hash = ?",
+    )
+    .bind(hash)
+    .bind(user_id)
+    .bind(crate::backend::package::import::NO_PASSWORD)
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(AppError::invalid("That account already has a password."))
+    }
+}
+
+/// The account of a field workspace still waiting for its password, if any.
+pub async fn account_without_password(
+    pool: &SqlitePool,
+) -> Result<Option<(i64, String)>, AppError> {
+    Ok(sqlx::query_as(
+        "SELECT id, username FROM users WHERE password_hash = ? AND disabled = 0 ORDER BY id LIMIT 1",
+    )
+    .bind(crate::backend::package::import::NO_PASSWORD)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Creates the first administrator from the environment when no users exist.

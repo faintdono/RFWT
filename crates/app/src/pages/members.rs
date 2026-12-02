@@ -1,5 +1,6 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
+use leptos_router::hooks::use_query_map;
 
 use super::{
     Avatar, ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
@@ -48,7 +49,8 @@ pub fn MembersPage() -> impl IntoView {
                         (Err(err), _) | (_, Err(err)) => return error_view(err),
                     };
                     let eid = e.id;
-                    let manage = e.role.can_manage();
+                    // A field copy's team is managed on the PM's RFWT.
+                    let manage = e.role.can_manage() && e.managed_by.is_none();
                     let member_total = members.len();
                     view! {
                         <Title text=format!("Team | {} | RFWT", e.name)/>
@@ -184,6 +186,7 @@ pub fn MembersPage() -> impl IntoView {
                                 </tbody>
                             </table>
                         </div>
+                        {manage.then(|| view! { <OfflineHandoff engagement=eid/> })}
                     }
                         .into_any()
                 })
@@ -201,6 +204,101 @@ pub fn MembersPage() -> impl IntoView {
             </Suspense>
         </Modal>
     }
+}
+
+/// Outcome of `POST /engagements/{id}/package`, from its `?package=` redirect.
+fn package_message(code: &str) -> Option<&'static str> {
+    match code {
+        "short" => Some("Use a passphrase of at least 12 characters."),
+        "mismatch" => Some("The passphrases do not match."),
+        "no-pentester" => Some("Add a pentester to the team first: the package is opened as them."),
+        "error" => Some("Could not make the package. The server log has details."),
+        _ => None,
+    }
+}
+
+/// PM-only: hand the engagement to a pentester who works offline. The form
+/// posts to the server, which answers with the package file.
+#[component]
+fn OfflineHandoff(engagement: i64) -> impl IntoView {
+    let query = use_query_map();
+    let fingerprint = Resource::new(|| (), |_| instance_fingerprint());
+    let message = move || {
+        query
+            .with(|q| q.get("package"))
+            .and_then(|c| package_message(&c))
+    };
+    view! {
+        <section class="section panel-static handoff" aria-labelledby="handoff-heading">
+            <div class="section-head">
+                <div>
+                    <h2 id="handoff-heading">"Offline handoff"</h2>
+                    <p class="muted">
+                        "For engagements where testing happens on a machine that cannot reach \
+                         this RFWT. The package holds this engagement, its team, checklist, \
+                         evidence and the finding library, encrypted with the passphrase. \
+                         The pentester opens it with "
+                        <code>"rfwt-server init <folder> --from <file>"</code>
+                        "."
+                    </p>
+                </div>
+            </div>
+            <p class="handoff-fingerprint">
+                "Fingerprint of this RFWT, for the pentester to confirm: "
+                <Suspense fallback=|| view! { <span class="muted">"…"</span> }>
+                    {move || Suspend::new(async move {
+                        fingerprint
+                            .await
+                            .map(|f| view! { <span class="mono">{group4(&f)}</span> }.into_any())
+                            .unwrap_or_else(|e| view! { <span class="muted">{err_text(&e)}</span> }.into_any())
+                    })}
+                </Suspense>
+            </p>
+            {move || message().map(|m| view! { <p class="form-error" role="alert">{m}</p> })}
+            <form method="post" action=format!("/engagements/{engagement}/package") class="handoff-form">
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="handoff-pass">"Passphrase"</label>
+                        <input
+                            id="handoff-pass"
+                            name="passphrase"
+                            type="password"
+                            required
+                            minlength="12"
+                            autocomplete="new-password"
+                        />
+                    </div>
+                    <div class="field">
+                        <label for="handoff-repeat">"Repeat passphrase"</label>
+                        <input
+                            id="handoff-repeat"
+                            name="repeat"
+                            type="password"
+                            required
+                            minlength="12"
+                            autocomplete="new-password"
+                        />
+                    </div>
+                </div>
+                <p class="muted">
+                    "Send the passphrase by a different channel than the file, and read \
+                     the fingerprint to the pentester when they open it."
+                </p>
+                <div class="form-actions">
+                    <button class="btn primary" type="submit">"Download issue package"</button>
+                </div>
+            </form>
+        </section>
+    }
+}
+
+/// "0a1b2c3d…" as "0a1b 2c3d …", easier to read aloud.
+pub fn group4(s: &str) -> String {
+    s.as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// PM-only: search for a person or a group, choose a role, add.

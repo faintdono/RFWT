@@ -89,7 +89,7 @@ To populate an example engagement (`OSCP-A (Example)`) with targets, checklists,
 - **On startup:** set `RFWT_SEED_EXAMPLE=1` (idempotent; skips if already present).
 - **One-off CLI:** run `rfwt-server --seed-example` (or `cargo run -p rfwt-server --no-default-features -- --seed-example`).
 
-To run on one machine with no server (for example a Kali laptop), use a local workspace: `rfwt-server init <dir>` once, then `rfwt-server open <dir>`. See [docs/deployment.md](docs/deployment.md#local-workspace-no-server). To move an engagement between machines, `rfwt-server package make` writes it to one encrypted, signed file ([details](docs/deployment.md#engagement-packages)).
+To run on one machine with no server (for example a Kali laptop), use a local workspace: `rfwt-server init <dir>` once, then `rfwt-server open <dir>`. See [docs/deployment.md](docs/deployment.md#local-workspace-no-server). A PM can hand an engagement to a pentester who works offline: the Team page downloads an encrypted, signed issue package, and `rfwt-server init <dir> --from <file>` turns it into the pentester's workspace ([details](docs/deployment.md#field-workspace-pentester)).
 
 Checks that CI runs on every pull request:
 

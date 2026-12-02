@@ -1,6 +1,6 @@
 # Offline field mode: PM → pentester → PM handoff
 
-Status: Phases 0–2 implemented (branches `feat/field-mode-phase0`, `feat/field-mode-phase1`, `feat/field-mode-phase2`); Phases 3–5 proposed · 2026-12-02
+Status: Phases 0–3 implemented (branches `feat/field-mode-phase0` … `feat/field-mode-phase3`); Phases 4–5 proposed · 2026-12-02
 
 ## 1. Problem
 
@@ -436,9 +436,11 @@ CREATE TABLE package_chain_heads ( -- what the signer's next package must extend
   hash TEXT NOT NULL,
   PRIMARY KEY (package_id, instance_id)
 );
--- Phase 3+:
+-- Built in Phase 3 (0016_handoff.sql). Both NULL unless packages are used:
+ALTER TABLE engagements ADD COLUMN managed_by TEXT;  -- field copy: the PM's instance id
 ALTER TABLE engagements ADD COLUMN handoff_state TEXT
-  CHECK (handoff_state IN ('issued','in_review','returned'));  -- NULL = server use
+  CHECK (handoff_state IN ('issued','in_review','returned'));
+-- Phase 4+:
 ALTER TABLE findings ADD COLUMN review_state TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN origin_instance TEXT;
 ```
@@ -512,12 +514,33 @@ Each phase is one PR, shippable on its own, with tests in `crates/app`.
     CLI: `rfwt-server package make|inspect` (nothing is imported yet).
     Not done: importing (Phase 3/4) and the UI.
 
-**Phase 3 – Issue (PM → pentester)**
-11. Hub: "Issue to pentester" on the engagement (choose member, passphrase or
-    recipient key) → `outbox/*.rfwtpkg`.
-12. Field: `rfwt init <dir> --from issue.rfwtpkg` creates a field workspace
-    with one engagement, the tester account (password set locally), library
-    copy, read-only PM-owned fields.
+**Phase 3 – Issue (PM → pentester)** *(done)*
+11. Team page, PMs only: "Offline handoff" shows this RFWT's fingerprint and
+    a passphrase form; `POST /engagements/{id}/package` answers with the
+    issue package as a download (works on a server too, as rule 6 asks).
+    The package carries every member; the pentester picks themselves when
+    opening it, so the PM does not choose one. `package make` stays
+    available on the command line. Issuing sets `handoff_state = 'issued'`
+    and is logged (`package.created`, `package.issued`).
+12. `rfwt-server init <dir> --from <file> [--as <username>]`
+    (`backend::package::import`): opens the package, shows the signer
+    fingerprint and asks the tester to confirm it with the PM (declining
+    creates nothing), creates the field workspace and imports in one
+    transaction with UUIDs kept: engagement (`managed_by` = PM's instance),
+    team, custom fields, checklist, findings, evidence and screenshots,
+    oplog, the PM's activity chain as signed, and the library (templates
+    matched by UUID, then title). Every person becomes an account without a
+    password; only the chosen pentester's is enabled, and its password is
+    set on the terminal (now, or on the first `open`). The PM is pinned as a
+    peer, the package recorded as received, and the import logged.
+    Only pentesters can be chosen; only an empty workspace accepts it.
+    Read-only PM-owned fields: `authorize` refuses `Manage` and
+    `ManageEngagement` while `managed_by` is set, whatever the local role;
+    the UI hides those controls and shows a field-copy note with the PM's
+    fingerprint. The tester is not an administrator, so admin pages (users,
+    library, checklists, customization) are closed too.
+    Not done: re-issuing to an existing field copy (Phase 4, with review
+    feedback), per-recipient keys.
 
 **Phase 4 – Return and review (pentester → PM)**
 13. Field: "Send to PM" (daily) and "Final return"; tombstones for deletes.

@@ -43,7 +43,7 @@ pub fn display_name(name: &str) -> String {
     }
 }
 
-fn random_name() -> Result<String, AppError> {
+pub(crate) fn random_name() -> Result<String, AppError> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| {
         eprintln!("random source failed: {e}");

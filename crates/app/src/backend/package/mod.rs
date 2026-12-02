@@ -18,6 +18,7 @@ pub mod archive;
 pub mod collect;
 pub mod crypto;
 pub mod history;
+pub mod import;
 
 use std::collections::{BTreeMap, BTreeSet};
 

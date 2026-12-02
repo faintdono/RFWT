@@ -16,7 +16,7 @@ mod embedded_site {
 }
 
 use axum::{
-    Router,
+    Form, Router,
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -113,6 +113,7 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
         .route("/engagements/{id}/oplog/csv", get(oplog_csv))
         .route("/engagements/{id}/report.md", get(report_markdown))
         .route("/engagements/{id}/export.json", get(export_json))
+        .route("/engagements/{id}/package", post(issue_package))
         .merge(api_routes::router())
         .leptos_routes_with_context(
             &state,
@@ -492,6 +493,109 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
     }
     .await;
     result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct IssueForm {
+    passphrase: String,
+    repeat: String,
+}
+
+/// `POST /engagements/{id}/package`: the PM downloads an issue package for a
+/// pentester who works offline. Problems redirect back to the Team page with
+/// `?package=<code>`.
+async fn issue_package(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<IssueForm>,
+) -> Response {
+    use rfwt_app::backend::package::{self, KdfParams, Kind, crypto::MIN_PASSPHRASE};
+
+    let app = &state.app;
+    let user = match user_from_headers(&app.pool, &headers).await {
+        Ok(Some(u)) => u,
+        _ => return Redirect::to("/login").into_response(),
+    };
+    if let Err(e) = authorize(&app.pool, &user, id, Need::ManageEngagement).await {
+        return (e.status(), e.to_string()).into_response();
+    }
+    let back = |code: &str| {
+        Redirect::to(&format!("/engagements/{id}/members?package={code}")).into_response()
+    };
+    if form.passphrase.chars().count() < MIN_PASSPHRASE {
+        return back("short");
+    }
+    if form.passphrase != form.repeat {
+        return back("mismatch");
+    }
+    let pentesters: Result<(i64,), _> = sqlx::query_as(
+        "SELECT COUNT(*) FROM members WHERE engagement_id = ? AND role = 'pentester'",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await;
+    match pentesters {
+        Ok((0,)) => return back("no-pentester"),
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("issue package: {e}");
+            return back("error");
+        }
+    }
+    let built = match package::collect::make(
+        &app.pool,
+        &app.files_dir,
+        id,
+        Kind::Issue,
+        &form.passphrase,
+        KdfParams::RECOMMENDED,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("issue package for engagement {id}: {e}");
+            return back("error");
+        }
+    };
+    let _ = activity::record(
+        &app.pool,
+        id,
+        &user,
+        "package.issued",
+        &format!(
+            "Downloaded issue package #{} ({})",
+            built.manifest.seq,
+            &built.id[..16]
+        ),
+    )
+    .await;
+    let name = format!(
+        "{}-issue-{}.{}",
+        slug(&built.manifest.engagement_name),
+        built.manifest.seq,
+        package::EXTENSION
+    );
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&attachment_header(0, &name))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+        ],
+        built.file,
+    )
+        .into_response()
 }
 
 /// `GET /engagements/{id}/oplog/csv`: the operation log, for members only.

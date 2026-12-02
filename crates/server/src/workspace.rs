@@ -81,13 +81,9 @@ impl Workspace {
     }
 
     /// Creates a new workspace folder (or adopts an empty existing one).
+    /// Creates the folder and its settings. A field workspace also needs its
+    /// engagement imported from an issue package (see `init --from`).
     pub fn init(dir: &Path, mode: Mode, port: u16) -> Result<Self, WorkspaceError> {
-        if mode == Mode::Field {
-            return err(
-                "Field workspaces are created from an engagement package issued by the PM. \
-                 That is not available yet; use --mode hub.",
-            );
-        }
         if port == 0 {
             return err("Choose a fixed port (1-65535).");
         }
@@ -266,14 +262,22 @@ mod tests {
     }
 
     #[test]
-    fn init_refuses_non_empty_folders_and_field_mode() {
+    fn init_refuses_non_empty_folders() {
         let dir = temp("refuse");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rfwt.db"), b"x").unwrap();
         assert!(Workspace::init(&dir, Mode::Hub, 3000).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(Workspace::init(&dir, Mode::Field, 3000).is_err());
-        assert!(!dir.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn field_mode_round_trips() {
+        let dir = temp("field");
+        let ws = Workspace::init(&dir, Mode::Field, 3001).unwrap();
+        assert_eq!(Workspace::load(&dir).unwrap(), ws);
+        assert_eq!(ws.mode, Mode::Field);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

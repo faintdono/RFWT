@@ -263,6 +263,10 @@ pub struct Engagement {
     pub role: Role,
     /// Admin-defined custom fields and their values for this engagement.
     pub custom_fields: Vec<EngagementFieldValue>,
+    /// On a field copy (offline handoff), the fingerprint of the PM's RFWT
+    /// that owns its settings and team. Absent everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
 }
 
 /// Company CI / workspace branding shown in the sidebar and sign-in hero.

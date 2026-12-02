@@ -97,9 +97,20 @@ pub fn EngagementLayout() -> impl IntoView {
                                     <span class="context-role-summary">{role_summary(e.role)}</span>
                                     <RoleTag role=e.role/>
                                 </div>
-                                {e.role.can_manage().then(|| view! { <EngagementMenu dialogs=dialogs/> })}
+                                {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementMenu dialogs=dialogs/> })}
                             </div>
-                            {e.role.can_manage().then(|| view! { <EngagementModals engagement=e.clone() dialogs=dialogs update=update/> })}
+                            {e.managed_by
+                                .as_deref()
+                                .map(|hub| {
+                                    view! {
+                                        <p class="handoff-note" role="note">
+                                            "Field copy. Details and team come from the PM's RFWT ("
+                                            <span class="mono">{super::members::group4(hub)}</span>
+                                            "); your findings, evidence, checklist and log go back in your return package."
+                                        </p>
+                                    }
+                                })}
+                            {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementModals engagement=e.clone() dialogs=dialogs update=update/> })}
                         }
                     })
             })}

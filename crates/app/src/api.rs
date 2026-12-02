@@ -683,7 +683,7 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         let role = auth::authorize(&state.pool, &user, id, Need::Read).await?;
-        let (name, client, kind, starts_on, ends_on, status, scope): (
+        let (name, client, kind, starts_on, ends_on, status, scope, managed_by): (
             String,
             String,
             String,
@@ -691,8 +691,10 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
             String,
             String,
             String,
+            Option<String>,
         ) = sqlx::query_as(
-            "SELECT name, client, kind, starts_on, ends_on, status, scope FROM engagements WHERE id = ?",
+            "SELECT name, client, kind, starts_on, ends_on, status, scope, managed_by
+             FROM engagements WHERE id = ?",
         )
         .bind(id)
         .fetch_one(&state.pool)
@@ -709,7 +711,19 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
             scope,
             role,
             custom_fields,
+            managed_by,
         })
+    })
+    .await
+}
+
+/// This installation's fingerprint, for confirming packages it signs.
+#[server]
+pub async fn instance_fingerprint() -> Result<String, ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_user().await?;
+        let mut conn = state.pool.acquire().await?;
+        crate::backend::identity::ensure(&mut conn).await
     })
     .await
 }

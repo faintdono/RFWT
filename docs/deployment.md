@@ -176,8 +176,25 @@ rfwt-server open ~/rfwt/acme-2026                # every day; opens the browser
 - Chromium accepts the `Secure` session cookie over `http://127.0.0.1`. Check
   that Kali's Firefox ESR does too before relying on it on an engagement.
 
-Moving an engagement between a PM and pentesters (issue and return packages)
-is planned; see `docs/offline-field-mode-design.md`.
+### Field workspace (pentester)
+
+When the PM's RFWT cannot be reached from where the testing happens, the PM
+downloads an issue package from the engagement's **Team** page ("Offline
+handoff") and sends it, with the passphrase by a different channel. The
+pentester creates their workspace from it:
+
+```sh
+rfwt-server init ~/rfwt/acme-field --from acme-issue-1.rfwtpkg
+rfwt-server open ~/rfwt/acme-field
+```
+
+`init` asks for the passphrase, shows the fingerprint of the PM's RFWT and
+asks whether it matches what the PM reads out (the PM sees it on the same
+Team page), then asks for the pentester's password. If several pentesters
+are on the team, add `--as <username>`. The field copy has the engagement,
+team, checklist, findings, evidence and finding library; its details and
+team can only be changed by the PM. Sending work back to the PM arrives in a
+later release.
 
 ### Single-file Linux binary
 
@@ -228,8 +245,9 @@ Account changes on the Users page are not yet recorded in it.
 
 A package is one engagement in a single encrypted, signed file
 (`.rfwtpkg`), for moving work between machines that cannot reach each
-other. Making one is available today; importing one arrives with the field
-workflow (see `docs/offline-field-mode-design.md`).
+other. PMs make issue packages from the Team page or the command line, and
+pentesters open them with `init --from` (see above). Returning work to the
+PM arrives later (see `docs/offline-field-mode-design.md`).
 
 ```sh
 # Server mode: same RFWT_DATABASE_URL / RFWT_FILES_DIR as the service

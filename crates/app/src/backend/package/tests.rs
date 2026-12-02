@@ -698,3 +698,225 @@ fn golden_package_is_stable() {
     }
     built.file.clear();
 }
+
+// Import (Phase 3) ---------------------------------------------------------------
+
+/// A migrated database with its identity and nothing else: a new field workspace.
+async fn empty_instance() -> SqlitePool {
+    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    crate::backend::identity::ensure(&mut conn).await.unwrap();
+    drop(conn);
+    pool
+}
+
+/// The PM's instance with the example engagement and a pentester on it.
+async fn hub_with_tester(files_dir: &std::path::Path) -> (SqlitePool, i64) {
+    let pool = instance().await;
+    let eid = engagement(&pool, files_dir).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, 2, 'pentester')")
+        .bind(eid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    (pool, eid)
+}
+
+fn user(id: i64, username: &str) -> CurrentUser {
+    CurrentUser {
+        id,
+        username: username.into(),
+        display_name: username.into(),
+        is_admin: false,
+    }
+}
+
+#[tokio::test]
+async fn issue_package_creates_a_field_copy() {
+    use crate::backend::auth::{self, Need};
+    use import::{import_issue, pentesters};
+
+    let hub_dir = TempDir::new("issue-hub");
+    let field_dir = TempDir::new("issue-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let issued = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let (state,): (Option<String>,) =
+        sqlx::query_as("SELECT handoff_state FROM engagements WHERE id = ?")
+            .bind(hub_eid)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert_eq!(state.as_deref(), Some("issued"));
+    let pkg = open(&issued.file, PASS).unwrap();
+    assert_eq!(pentesters(&pkg), vec!["tess".to_owned()]);
+
+    let field = empty_instance().await;
+    // Only a pentester on the engagement can be chosen.
+    let err = import_issue(&field, &field_dir.0, &pkg, "pm", true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Choose one of: tess"), "{err}");
+    let done = import_issue(&field, &field_dir.0, &pkg, "TESS", true)
+        .await
+        .unwrap();
+    assert_eq!(done.username, "tess");
+
+    // Same rows, same UUIDs: collecting the field copy gives the PM's content.
+    let copy = collect::collect(&field, &field_dir.0, done.engagement_id, Kind::Return)
+        .await
+        .unwrap();
+    let (a, b) = (&pkg.contents, &copy);
+    assert_eq!(a.findings, b.findings);
+    assert_eq!(a.evidence, b.evidence);
+    assert_eq!(a.checklist, b.checklist);
+    assert_eq!(a.oplog, b.oplog);
+    assert_eq!(a.blobs, b.blobs);
+    let (ea, eb) = (
+        a.engagement.as_ref().unwrap(),
+        b.engagement.as_ref().unwrap(),
+    );
+    assert_eq!(
+        (&ea.uuid, &ea.scope, &ea.members),
+        (&eb.uuid, &eb.scope, &eb.members)
+    );
+    // The PM's activity is kept as signed, and the import is logged on top.
+    assert!(a.activity.iter().all(|x| b.activity.contains(x)));
+    assert!(b.activity.iter().any(|x| x.action == "package.imported"));
+    assert!(
+        activity::verify(&field)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.problem.is_none())
+    );
+    for t in &a.library {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM finding_templates WHERE uuid = ?")
+            .bind(&t.uuid)
+            .fetch_one(&field)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "template {}", t.title);
+    }
+    let (managed_by,): (Option<String>,) =
+        sqlx::query_as("SELECT managed_by FROM engagements WHERE id = ?")
+            .bind(done.engagement_id)
+            .fetch_one(&field)
+            .await
+            .unwrap();
+    assert_eq!(managed_by.as_ref(), Some(&pkg.manifest.signer.instance_id));
+
+    // The tester's account waits for a password; everyone else is disabled.
+    assert_eq!(
+        auth::account_without_password(&field).await.unwrap(),
+        Some((done.user_id, "tess".into()))
+    );
+    auth::activate_local_account(&field, done.user_id, "a long enough password".into())
+        .await
+        .unwrap();
+    assert!(
+        auth::activate_local_account(&field, done.user_id, "another long password".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(auth::account_without_password(&field).await.unwrap(), None);
+    let (disabled,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM users WHERE disabled = 1 AND password_hash = '!'")
+            .fetch_one(&field)
+            .await
+            .unwrap();
+    assert_eq!(disabled, 1, "the PM's account is a name only");
+
+    // The tester contributes; settings and team stay with the PM, even for
+    // someone who is a PM on this copy.
+    let tess = user(done.user_id, "tess");
+    let eid = done.engagement_id;
+    auth::authorize(&field, &tess, eid, Need::Contribute)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth::authorize(&field, &tess, eid, Need::ManageEngagement).await,
+        Err(crate::backend::AppError::Forbidden)
+    );
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('boss', 'B', 'x')",
+    )
+    .execute(&field)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) SELECT ?, id, 'pm' FROM users WHERE username = 'boss'")
+        .bind(eid)
+        .execute(&field)
+        .await
+        .unwrap();
+    let (boss_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = 'boss'")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    for need in [Need::Manage, Need::ManageEngagement] {
+        assert_eq!(
+            auth::authorize(&field, &user(boss_id, "boss"), eid, need).await,
+            Err(crate::backend::AppError::invalid(auth::MSG_MANAGED))
+        );
+    }
+
+    // A field copy is never issued again from the field.
+    assert!(matches!(
+        make(&field, &field_dir.0, eid, Kind::Issue, PASS, FAST).await,
+        Err(PackageError::Invalid(_))
+    ));
+    // Importing again, into a workspace that has data, is refused.
+    assert!(matches!(
+        import_issue(&field, &field_dir.0, &pkg, "tess", true).await,
+        Err(PackageError::Rejected(_))
+    ));
+
+    // The tester's work goes back, and the PM's RFWT accepts it as the next
+    // step of the same history.
+    activity::record(&field, eid, &tess, "finding.updated", "Day one")
+        .await
+        .unwrap();
+    let ret = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let ret = open(&ret.file, PASS).unwrap();
+    let mut conn = hub.acquire().await.unwrap();
+    let report = check(&mut conn, &ret).await.unwrap();
+    assert_eq!(report.engagement_id, Some(hub_eid));
+    assert_eq!(report.signer, SignerStatus::New);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[tokio::test]
+async fn only_issue_packages_create_field_copies() {
+    let dir = TempDir::new("issue-kind");
+    let (hub, eid) = hub_with_tester(&dir.0).await;
+    let ret = make(&hub, &dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let pkg = open(&ret.file, PASS).unwrap();
+    let field = empty_instance().await;
+    let field_dir = TempDir::new("issue-kind-field");
+    let err = import::import_issue(&field, &field_dir.0, &pkg, "tess", false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, PackageError::Invalid(ref m) if m.contains("issue package")),
+        "{err}"
+    );
+    // Nothing was written.
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(std::fs::read_dir(&field_dir.0).unwrap().count(), 0);
+}
