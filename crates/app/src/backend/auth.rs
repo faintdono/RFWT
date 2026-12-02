@@ -227,9 +227,55 @@ pub async fn require_admin() -> Result<(AppState, CurrentUser), AppError> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Read,
+    /// Add or change findings, evidence, checklist results and the oplog.
+    /// Refused while the engagement is closed.
     Contribute,
+    /// Delete or restructure engagement content (PM only).
+    /// Refused while the engagement is closed.
     Manage,
+    /// Engagement settings and team (PM only). Allowed while closed, so a PM
+    /// can reopen the engagement or change who can read it.
+    ManageEngagement,
 }
+
+/// Shown when a write is attempted on a closed engagement.
+pub const MSG_CLOSED: &str = "This engagement is closed. A PM can reopen it to make changes.";
+
+/// Shown on a field copy after its final return was made.
+pub const MSG_FINAL: &str = "The final return was sent to the PM, so this field copy is \
+     read-only. It opens again if the PM issues the engagement again.";
+
+/// Shown when changing something another RFWT wrote (offline handoff).
+pub const MSG_FOREIGN: &str = "This was written on another RFWT. Only its author can change \
+     it; changes arrive with their next package.";
+
+/// Rows that can belong to another RFWT (see `backend::package::import`).
+#[derive(Clone, Copy, Debug)]
+pub enum Owned {
+    Finding,
+    Evidence,
+    Comment,
+    Oplog,
+}
+
+/// Refuses changes to a row written on another RFWT.
+pub async fn ensure_local(pool: &SqlitePool, what: Owned, id: i64) -> Result<(), AppError> {
+    let sql = match what {
+        Owned::Finding => "SELECT origin_instance IS NOT NULL FROM findings WHERE id = ?",
+        Owned::Evidence => "SELECT origin_instance IS NOT NULL FROM evidence WHERE id = ?",
+        Owned::Comment => "SELECT origin_instance IS NOT NULL FROM checklist_comments WHERE id = ?",
+        Owned::Oplog => "SELECT origin_instance IS NOT NULL FROM oplog_entries WHERE id = ?",
+    };
+    let foreign: Option<(bool,)> = sqlx::query_as(sql).bind(id).fetch_optional(pool).await?;
+    match foreign {
+        Some((true,)) => Err(AppError::invalid(MSG_FOREIGN)),
+        _ => Ok(()),
+    }
+}
+
+/// Shown on a field copy when its settings, team or structure would change.
+pub const MSG_MANAGED: &str = "This is a field copy. Its settings and team are managed by the PM \
+     and arrive with the next package from them.";
 
 /// The user's role on the engagement, if it permits `need`.
 /// Non-members get [`AppError::NotFound`] so engagement IDs cannot be probed.
@@ -239,25 +285,91 @@ pub async fn authorize(
     engagement_id: i64,
     need: Need,
 ) -> Result<Role, AppError> {
-    let role: Option<(String,)> =
-        sqlx::query_as("SELECT role FROM members WHERE engagement_id = ? AND user_id = ?")
-            .bind(engagement_id)
-            .bind(user.id)
-            .fetch_optional(pool)
-            .await?;
-    let role = role
-        .and_then(|(r,)| Role::from_key(&r))
-        .ok_or(AppError::NotFound)?;
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT m.role, e.status, e.managed_by, e.handoff_state
+         FROM members m JOIN engagements e ON e.id = m.engagement_id
+         WHERE m.engagement_id = ? AND m.user_id = ?",
+    )
+    .bind(engagement_id)
+    .bind(user.id)
+    .fetch_optional(pool)
+    .await?;
+    let (role, status, managed_by, handoff) = row.ok_or(AppError::NotFound)?;
+    let role = Role::from_key(&role).ok_or(AppError::NotFound)?;
     let allowed = match need {
         Need::Read => true,
         Need::Contribute => role.can_contribute(),
-        Need::Manage => role.can_manage(),
+        Need::Manage | Need::ManageEngagement => role.can_manage(),
     };
-    if allowed {
-        Ok(role)
-    } else {
-        Err(AppError::Forbidden)
+    if !allowed {
+        return Err(AppError::Forbidden);
     }
+    // Field copies (offline handoff): PM-owned parts live on the PM's RFWT.
+    if matches!(need, Need::Manage | Need::ManageEngagement) && managed_by.is_some() {
+        return Err(AppError::invalid(MSG_MANAGED));
+    }
+    if need == Need::Contribute && managed_by.is_some() && handoff.as_deref() == Some("returned") {
+        return Err(AppError::invalid(MSG_FINAL));
+    }
+    if matches!(need, Need::Contribute | Need::Manage) && status == "closed" {
+        return Err(AppError::invalid(MSG_CLOSED));
+    }
+    Ok(role)
+}
+
+/// For writes that are not tied to a member's role (API tokens): refuses
+/// them while the engagement is closed.
+pub async fn ensure_open(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {
+    let status: Option<(String, bool)> = sqlx::query_as(
+        "SELECT status, managed_by IS NOT NULL AND handoff_state IS 'returned'
+         FROM engagements WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(engagement_id)
+    .fetch_optional(pool)
+    .await?;
+    match status {
+        None => Err(AppError::NotFound),
+        Some((s, _)) if s == "closed" => Err(AppError::invalid(MSG_CLOSED)),
+        Some((_, true)) => Err(AppError::invalid(MSG_FINAL)),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Sets the password of an account created by importing an issue package
+/// (it has none until then) and enables it. Refuses accounts that already
+/// have a password.
+pub async fn activate_local_account(
+    pool: &SqlitePool,
+    user_id: i64,
+    password: String,
+) -> Result<(), AppError> {
+    validate_password(&password)?;
+    let hash = hash_password(password).await?;
+    let done = sqlx::query(
+        "UPDATE users SET password_hash = ?, disabled = 0 WHERE id = ? AND password_hash = ?",
+    )
+    .bind(hash)
+    .bind(user_id)
+    .bind(crate::backend::package::import::NO_PASSWORD)
+    .execute(pool)
+    .await?;
+    if done.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(AppError::invalid("That account already has a password."))
+    }
+}
+
+/// The account of a field workspace still waiting for its password, if any.
+pub async fn account_without_password(
+    pool: &SqlitePool,
+) -> Result<Option<(i64, String)>, AppError> {
+    Ok(sqlx::query_as(
+        "SELECT id, username FROM users WHERE password_hash = ? AND disabled = 0 ORDER BY id LIMIT 1",
+    )
+    .bind(crate::backend::package::import::NO_PASSWORD)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// Creates the first administrator from the environment when no users exist.
@@ -400,21 +512,93 @@ mod access_tests {
         join(&pool, other, &outsider, Role::Pm).await;
 
         use AppError::{Forbidden, NotFound};
-        let expected: [(&CurrentUser, [Result<(), AppError>; 3]); 4] = [
-            (&pm, [Ok(()), Ok(()), Ok(())]),
-            (&tester, [Ok(()), Ok(()), Err(Forbidden)]),
-            (&viewer, [Ok(()), Err(Forbidden), Err(Forbidden)]),
+        let expected: [(&CurrentUser, [Result<(), AppError>; 4]); 4] = [
+            (&pm, [Ok(()), Ok(()), Ok(()), Ok(())]),
+            (&tester, [Ok(()), Ok(()), Err(Forbidden), Err(Forbidden)]),
+            (
+                &viewer,
+                [Ok(()), Err(Forbidden), Err(Forbidden), Err(Forbidden)],
+            ),
             // Not a member: hidden, even with the PM role somewhere else.
-            (&outsider, [Err(NotFound), Err(NotFound), Err(NotFound)]),
+            (
+                &outsider,
+                [Err(NotFound), Err(NotFound), Err(NotFound), Err(NotFound)],
+            ),
         ];
         for (who, results) in expected {
-            for (need, want) in [Need::Read, Need::Contribute, Need::Manage]
-                .into_iter()
-                .zip(results)
+            for (need, want) in [
+                Need::Read,
+                Need::Contribute,
+                Need::Manage,
+                Need::ManageEngagement,
+            ]
+            .into_iter()
+            .zip(results)
             {
                 let got = authorize(&pool, who, e, need).await.map(|_| ());
                 assert_eq!(got, want, "{} needing {need:?}", who.username);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_engagements_are_read_only_but_can_be_reopened() {
+        let pool = pool().await;
+        let e = engagement(&pool).await;
+        let pm = user(&pool, "pm").await;
+        let tester = user(&pool, "tester").await;
+        join(&pool, e, &pm, Role::Pm).await;
+        join(&pool, e, &tester, Role::Pentester).await;
+        sqlx::query("UPDATE engagements SET status = 'closed' WHERE id = ?")
+            .bind(e)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let closed = Err(AppError::invalid(MSG_CLOSED));
+        for who in [&pm, &tester] {
+            assert_eq!(
+                authorize(&pool, who, e, Need::Read).await.map(|_| ()),
+                Ok(())
+            );
+            assert_eq!(
+                authorize(&pool, who, e, Need::Contribute).await.map(|_| ()),
+                closed
+            );
+        }
+        assert_eq!(
+            authorize(&pool, &pm, e, Need::Manage).await.map(|_| ()),
+            closed
+        );
+        // Role checks still come first: a tester learns nothing new.
+        assert_eq!(
+            authorize(&pool, &tester, e, Need::Manage).await,
+            Err(AppError::Forbidden)
+        );
+        // The PM can still change settings, e.g. reopen it.
+        assert_eq!(
+            authorize(&pool, &pm, e, Need::ManageEngagement)
+                .await
+                .map(|_| ()),
+            Ok(())
+        );
+        assert_eq!(ensure_open(&pool, e).await, closed);
+
+        for status in ["active", "reporting"] {
+            sqlx::query("UPDATE engagements SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(e)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                authorize(&pool, &tester, e, Need::Contribute)
+                    .await
+                    .map(|_| ()),
+                Ok(()),
+                "{status}"
+            );
+            assert_eq!(ensure_open(&pool, e).await, Ok(()), "{status}");
         }
     }
 

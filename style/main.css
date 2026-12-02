@@ -2077,6 +2077,54 @@
     color: var(--color-ok);
   }
 
+  /* Offline handoff: the field-copy note under the engagement bar, and the
+     PM's issue form on the Team page. */
+  .handoff-note {
+    margin-block: calc(-1 * var(--space-4)) var(--space-5);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--color-rule);
+    border-inline-start: 3px solid var(--color-warn);
+    border-radius: var(--radius);
+    background: var(--color-warn-soft);
+    color: var(--color-ink);
+    font-size: var(--text-base);
+  }
+
+  .handoff {
+    margin-block-start: var(--space-6);
+  }
+
+  .handoff-fingerprint .mono {
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+
+  .handoff-form .muted {
+    margin-block: var(--space-2);
+  }
+
+  .handoff .handoff-state {
+    margin-block: var(--space-3);
+  }
+
+  .review-note {
+    margin-block: var(--space-2) 0;
+    white-space: pre-wrap;
+  }
+
+  .finding-review {
+    margin-block: var(--space-5);
+  }
+
+  .finding-review .field {
+    margin-block-end: var(--space-3);
+  }
+
+  .handoff-title {
+    margin-block: var(--space-5) var(--space-2);
+    font-size: var(--text-lg);
+  }
+
   /* A row of submit and cancel buttons with the result beside them. */
   .form-actions {
     display: flex;

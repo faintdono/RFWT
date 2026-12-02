@@ -189,6 +189,18 @@ pub async fn unlink(
     owner: EvidenceOwner,
 ) -> Result<bool, AppError> {
     let (finding_id, item_id) = files::owner_columns(owner);
+    let foreign: Option<(bool,)> = sqlx::query_as(
+        "SELECT origin_instance IS NOT NULL FROM evidence_links
+         WHERE evidence_id = ? AND finding_id IS ? AND checklist_item_id IS ?",
+    )
+    .bind(evidence_id)
+    .bind(finding_id)
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((true,)) = foreign {
+        return Err(AppError::invalid(super::auth::MSG_FOREIGN));
+    }
     let done = sqlx::query(
         "DELETE FROM evidence_links
          WHERE evidence_id = ?1 AND finding_id IS ?2 AND checklist_item_id IS ?3
@@ -209,6 +221,7 @@ pub async fn delete(
     engagement_id: i64,
     evidence_id: i64,
 ) -> Result<Option<String>, AppError> {
+    super::auth::ensure_local(pool, super::auth::Owned::Evidence, evidence_id).await?;
     let row: Option<(Option<String>,)> = sqlx::query_as(
         "DELETE FROM evidence WHERE id = ? AND engagement_id = ? RETURNING file_name",
     )

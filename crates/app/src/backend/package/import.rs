@@ -1,0 +1,1447 @@
+//! Writing a verified package into this instance.
+//!
+//! Three cases, one set of rules:
+//!
+//! - an issue package creating a new field workspace ([`import_issue`]);
+//! - a later issue package updating that field copy ([`apply`]);
+//! - a return package from a field copy, into the PM's RFWT ([`apply`]).
+//!
+//! Rows keep their UUIDs everywhere. Each piece of tester content (findings,
+//! evidence, evidence links, checklist comments, operation log) has an owner:
+//! the instance that created it, stored as `origin_instance` when it is not
+//! this one. A package changes a row only if the package's signer owns it,
+//! and a signer leaving out a row it owns deletes it (packages are full
+//! snapshots, so no tombstones are needed). Rows this instance owns are never
+//! changed by a package. Everything else follows the design doc (5.6):
+//! engagement details, team, custom fields, library, checklist structure and
+//! the PM's review come only from the PM's RFWT; checklist status and notes
+//! go to the most recent change.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+    path::Path,
+};
+
+use sqlx::{SqliteConnection, SqlitePool};
+
+use super::{Kind, Opened, PackageError, history};
+use crate::backend::{activity, files, identity};
+
+/// Not a password hash: no password ever verifies against it.
+pub const NO_PASSWORD: &str = "!";
+
+/// What [`import_issue`] created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    pub engagement_id: i64,
+    /// The pentester this workspace belongs to. Their account has no
+    /// password yet; see [`crate::backend::auth::activate_local_account`].
+    pub user_id: i64,
+    pub username: String,
+    pub changes: Changes,
+}
+
+/// What [`apply`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub engagement_id: i64,
+    pub kind: Kind,
+    pub seq: i64,
+    pub changes: Changes,
+}
+
+/// Added, changed and removed rows of one kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Count {
+    pub added: u32,
+    pub changed: u32,
+    pub removed: u32,
+}
+
+impl Count {
+    fn is_empty(&self) -> bool {
+        self.added + self.changed + self.removed == 0
+    }
+}
+
+/// Everything a package changed here, and what it could not apply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub findings: Count,
+    pub evidence: Count,
+    pub checklist: Count,
+    pub comments: Count,
+    pub oplog: Count,
+    pub activity: u32,
+    /// Findings whose PM review changed (issue packages).
+    pub reviews: u32,
+    pub warnings: Vec<String>,
+}
+
+impl fmt::Display for Changes {
+    /// One line, for the package record and the activity log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        for (name, c) in [
+            ("findings", self.findings),
+            ("evidence", self.evidence),
+            ("checklist items", self.checklist),
+            ("checklist comments", self.comments),
+            ("log entries", self.oplog),
+        ] {
+            if !c.is_empty() {
+                parts.push(format!("{name} +{} ~{} -{}", c.added, c.changed, c.removed));
+            }
+        }
+        if self.reviews > 0 {
+            parts.push(format!("{} reviews", self.reviews));
+        }
+        if self.activity > 0 {
+            parts.push(format!("{} activity entries", self.activity));
+        }
+        if parts.is_empty() {
+            parts.push("no changes".into());
+        }
+        f.write_str(&parts.join(", "))?;
+        if !self.warnings.is_empty() {
+            write!(f, " ({} warnings)", self.warnings.len())?;
+        }
+        Ok(())
+    }
+}
+
+/// The pentesters an issue package can be opened as (usernames).
+pub fn pentesters(pkg: &Opened) -> Vec<String> {
+    let Some(e) = &pkg.contents.engagement else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = e
+        .members
+        .iter()
+        .filter(|m| m.role == "pentester")
+        .filter_map(|m| e.people.iter().find(|p| p.uuid == m.user_uuid))
+        .map(|p| p.username.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Creates the engagement of issue package `pkg` in an empty instance, for
+/// the pentester `username`. Records the package, pins its signer (as
+/// `confirmed` when a person compared the fingerprint) and logs the import.
+///
+/// Everyone else named in the package gets a disabled account without a
+/// password, so their names show on what they wrote.
+pub async fn import_issue(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    pkg: &Opened,
+    username: &str,
+    confirmed: bool,
+) -> Result<Imported, PackageError> {
+    if pkg.manifest.kind != Kind::Issue {
+        return Err(PackageError::Invalid(format!(
+            "This is a {} package. A field workspace is created from an issue package.",
+            pkg.manifest.kind.key()
+        )));
+    }
+    let engagement = pkg
+        .contents
+        .engagement
+        .as_ref()
+        .ok_or_else(|| PackageError::format("no engagement"))?;
+    let tester = engagement
+        .people
+        .iter()
+        .find(|p| p.username.eq_ignore_ascii_case(username))
+        .filter(|p| {
+            engagement
+                .members
+                .iter()
+                .any(|m| m.user_uuid == p.uuid && m.role == "pentester")
+        })
+        .ok_or_else(|| {
+            let choices = pentesters(pkg);
+            PackageError::Invalid(if choices.is_empty() {
+                "This engagement has no pentester. The PM must add one to the team and issue \
+                 the package again."
+                    .into()
+            } else {
+                format!(
+                    "{username} is not a pentester on this engagement. Choose one of: {}.",
+                    choices.join(", ")
+                )
+            })
+        })?
+        .uuid
+        .clone();
+
+    let mut files = Files::new(files_dir).await?;
+    let result = async {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let conn: &mut SqliteConnection = &mut tx;
+        let (engagements, users): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM engagements), (SELECT COUNT(*) FROM users)",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if engagements > 0 || users > 0 {
+            return Err(PackageError::Rejected(
+                "a field workspace is created empty from one issue package; this one already \
+                 has data"
+                    .into(),
+            ));
+        }
+        // Signer, sequence and chains (an empty instance has no history, but
+        // this also refuses a package this instance made itself).
+        history::check(conn, pkg).await?;
+
+        let users = people(conn, pkg).await?;
+        let tester_id = *users.get(&tester).ok_or(PackageError::Internal)?;
+        sqlx::query("UPDATE users SET disabled = 0 WHERE id = ?")
+            .bind(tester_id)
+            .execute(&mut *conn)
+            .await?;
+        let (eid,): (i64,) = sqlx::query_as(
+            "INSERT INTO engagements (uuid, name, client, kind, starts_on, ends_on, status,
+                                      created_at, managed_by, handoff_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'issued') RETURNING id",
+        )
+        .bind(&engagement.uuid)
+        .bind(&engagement.name)
+        .bind(&engagement.client)
+        .bind(&engagement.kind)
+        .bind(&engagement.starts_on)
+        .bind(&engagement.ends_on)
+        .bind(&engagement.status)
+        .bind(&engagement.created_at)
+        .bind(&pkg.manifest.signer.instance_id)
+        .fetch_one(&mut *conn)
+        .await?;
+
+        let mut m = Merge::new(conn, pkg, eid, users, true).await?;
+        m.managed().await?;
+        m.content(&mut files).await?;
+        let changes = m.changes;
+
+        history::pin(conn, pkg, "PM", confirmed).await?;
+        history::record_incoming(conn, pkg, eid).await?;
+        note(conn, pkg, &changes).await?;
+        activity::append(
+            conn,
+            eid,
+            None,
+            "RFWT",
+            "package.imported",
+            &format!(
+                "Created this field copy from issue package #{} ({}), signed by {}{}",
+                pkg.manifest.seq,
+                &pkg.id[..16],
+                pkg.manifest.signer.instance_id,
+                if confirmed {
+                    ", fingerprint confirmed"
+                } else {
+                    ", fingerprint NOT confirmed"
+                }
+            ),
+        )
+        .await?;
+        let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
+            .bind(tester_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        tx.commit().await?;
+        Ok(Imported {
+            engagement_id: eid,
+            user_id: tester_id,
+            username,
+            changes,
+        })
+    }
+    .await;
+    files.finish(result.is_ok()).await;
+    result
+}
+
+/// Applies `pkg` to an engagement this instance already has: a return or
+/// final return from a field copy (on the PM's RFWT), or a newer issue
+/// package from the PM (on a field copy).
+///
+/// A signer seen for the first time is only accepted with `confirmed`,
+/// meaning a person compared its fingerprint with the sender; until then
+/// this returns [`PackageError::Unconfirmed`].
+pub async fn apply(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    pkg: &Opened,
+    confirmed: bool,
+) -> Result<Applied, PackageError> {
+    let mut files = Files::new(files_dir).await?;
+    let result = async {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let conn: &mut SqliteConnection = &mut tx;
+        let local: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, name, managed_by, handoff_state FROM engagements
+             WHERE uuid = ? AND deleted_at IS NULL",
+        )
+        .bind(&pkg.manifest.engagement_uuid)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((eid, name, managed_by, handoff)) = local else {
+            return Err(PackageError::Invalid(format!(
+                "\"{}\" is not in this RFWT. A pentester creates a field workspace from an \
+                 issue package with `rfwt-server init <folder> --from <file>`.",
+                pkg.manifest.engagement_name
+            )));
+        };
+        let signer = &pkg.manifest.signer.instance_id;
+        let from_manager = match (pkg.manifest.kind, managed_by.as_deref()) {
+            (Kind::Issue, Some(m)) if m == signer => true,
+            (Kind::Issue, Some(_)) => {
+                return Err(PackageError::Rejected(
+                    "this field copy was issued by a different RFWT".into(),
+                ));
+            }
+            (Kind::Issue, None) => {
+                return Err(PackageError::Rejected(
+                    "this RFWT issues this engagement; it does not import issue packages for it"
+                        .into(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(PackageError::Rejected(
+                    "this is a field copy; returns go to the PM's RFWT".into(),
+                ));
+            }
+            (_, None) if handoff.as_deref() == Some("returned") => {
+                return Err(PackageError::Rejected(
+                    "the final return was already imported; issue the engagement again before \
+                     importing more work"
+                        .into(),
+                ));
+            }
+            (_, None) => false,
+        };
+
+        let report = history::check(conn, pkg).await?;
+        if report.signer == history::SignerStatus::New && !confirmed {
+            return Err(PackageError::Unconfirmed(signer.clone()));
+        }
+
+        let users = people(conn, pkg).await?;
+        let mut m = Merge::new(conn, pkg, eid, users, from_manager).await?;
+        m.changes.warnings.extend(report.warnings);
+        if from_manager {
+            m.managed().await?;
+        }
+        m.content(&mut files).await?;
+        let changes = m.changes;
+
+        let state = match pkg.manifest.kind {
+            Kind::Issue => "issued",
+            Kind::Return => "in_review",
+            Kind::Final => "returned",
+        };
+        sqlx::query("UPDATE engagements SET handoff_state = ? WHERE id = ?")
+            .bind(state)
+            .bind(eid)
+            .execute(&mut *conn)
+            .await?;
+        if pkg.manifest.kind == Kind::Final {
+            adopt(conn, eid, signer).await?;
+        }
+        let label = if from_manager {
+            "PM".to_owned()
+        } else {
+            format!("field copy of {name}")
+        };
+        if report.signer == history::SignerStatus::New || confirmed {
+            history::pin(conn, pkg, &label, confirmed).await?;
+        }
+        history::record_incoming(conn, pkg, eid).await?;
+        note(conn, pkg, &changes).await?;
+        activity::append(
+            conn,
+            eid,
+            None,
+            "RFWT",
+            "package.imported",
+            &format!(
+                "Imported {} package #{} ({}) from {}: {changes}",
+                pkg.manifest.kind.key(),
+                pkg.manifest.seq,
+                &pkg.id[..16],
+                signer
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Applied {
+            engagement_id: eid,
+            kind: pkg.manifest.kind,
+            seq: pkg.manifest.seq,
+            changes,
+        })
+    }
+    .await;
+    files.finish(result.is_ok()).await;
+    result
+}
+
+async fn note(
+    conn: &mut SqliteConnection,
+    pkg: &Opened,
+    changes: &Changes,
+) -> Result<(), PackageError> {
+    let mut text = changes.to_string();
+    for w in &changes.warnings {
+        text.push_str("\n- ");
+        text.push_str(w);
+    }
+    sqlx::query("UPDATE packages SET note = ? WHERE id = ? AND direction = 'in'")
+        .bind(text)
+        .bind(&pkg.id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// After the final return, the PM's RFWT takes over the tester's rows, so
+/// the PM can edit them for the report.
+async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<(), PackageError> {
+    for sql in [
+        "UPDATE findings SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE evidence SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE oplog_entries SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE evidence_links SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
+        "UPDATE checklist_comments SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND item_id IN (SELECT id FROM checklist_items WHERE engagement_id = ?1)",
+    ] {
+        sqlx::query(sql)
+            .bind(eid)
+            .bind(signer)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Every person the package names, as local user ids: existing accounts by
+/// UUID, others created disabled and without a password.
+async fn people(
+    conn: &mut SqliteConnection,
+    pkg: &Opened,
+) -> Result<HashMap<String, i64>, PackageError> {
+    let e = pkg
+        .contents
+        .engagement
+        .as_ref()
+        .ok_or(PackageError::Internal)?;
+    let mut ids = HashMap::new();
+    for p in &e.people {
+        let found: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE uuid = ?")
+            .bind(&p.uuid)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let id = match found {
+            Some((id,)) => id,
+            None => {
+                let taken: Option<(i64,)> =
+                    sqlx::query_as("SELECT id FROM users WHERE username = ?")
+                        .bind(&p.username)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                if taken.is_some() {
+                    return Err(PackageError::Rejected(format!(
+                        "the username {} belongs to a different person here",
+                        p.username
+                    )));
+                }
+                sqlx::query_as::<_, (i64,)>(
+                    "INSERT INTO users (uuid, username, display_name, password_hash, is_admin,
+                                        disabled)
+                     VALUES (?, ?, ?, ?, 0, 1) RETURNING id",
+                )
+                .bind(&p.uuid)
+                .bind(&p.username)
+                .bind(&p.display_name)
+                .bind(NO_PASSWORD)
+                .fetch_one(&mut *conn)
+                .await?
+                .0
+            }
+        };
+        ids.insert(p.uuid.clone(), id);
+    }
+    Ok(ids)
+}
+
+/// Screenshot files written during an import: removed again if it fails;
+/// files of replaced or deleted evidence removed once it succeeds.
+struct Files<'a> {
+    dir: &'a Path,
+    written: Vec<String>,
+    obsolete: Vec<String>,
+}
+
+impl<'a> Files<'a> {
+    async fn new(dir: &'a Path) -> Result<Self, PackageError> {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| io_error(dir, e))?;
+        Ok(Self {
+            dir,
+            written: Vec::new(),
+            obsolete: Vec::new(),
+        })
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<String, PackageError> {
+        let name = files::random_name()?;
+        tokio::fs::write(self.dir.join(&name), bytes)
+            .await
+            .map_err(|e| io_error(self.dir, e))?;
+        self.written.push(name.clone());
+        Ok(name)
+    }
+
+    async fn finish(self, committed: bool) {
+        let gone = if committed {
+            self.obsolete
+        } else {
+            self.written
+        };
+        files::remove(self.dir, gone).await;
+    }
+}
+
+fn io_error(dir: &Path, e: std::io::Error) -> PackageError {
+    eprintln!("files folder {}: {e}", dir.display());
+    PackageError::Invalid(format!(
+        "Could not write to the files folder {}.",
+        dir.display()
+    ))
+}
+
+/// What to do with one owned row from the package.
+enum Act {
+    Insert,
+    Update(i64),
+    Skip,
+}
+
+struct Merge<'c, 'p> {
+    conn: &'c mut SqliteConnection,
+    pkg: &'p Opened,
+    eid: i64,
+    me: String,
+    signer: String,
+    /// The package comes from the RFWT that manages this field copy.
+    from_manager: bool,
+    users: HashMap<String, i64>,
+    changes: Changes,
+}
+
+impl<'c, 'p> Merge<'c, 'p> {
+    async fn new(
+        conn: &'c mut SqliteConnection,
+        pkg: &'p Opened,
+        eid: i64,
+        users: HashMap<String, i64>,
+        from_manager: bool,
+    ) -> Result<Self, PackageError> {
+        let me = identity::ensure(conn).await?;
+        Ok(Self {
+            conn,
+            pkg,
+            eid,
+            me,
+            signer: pkg.manifest.signer.instance_id.clone(),
+            from_manager,
+            users,
+            changes: Changes::default(),
+        })
+    }
+
+    fn owner<'a>(&'a self, origin: &'a str) -> &'a str {
+        if origin.is_empty() {
+            &self.signer
+        } else {
+            origin
+        }
+    }
+
+    fn person(&self, uuid: &str) -> Result<i64, PackageError> {
+        self.users
+            .get(uuid)
+            .copied()
+            .ok_or_else(|| PackageError::format(format!("unknown person {uuid}")))
+    }
+
+    fn person_opt(&self, uuid: &Option<String>) -> Result<Option<i64>, PackageError> {
+        uuid.as_deref().map(|u| self.person(u)).transpose()
+    }
+
+    /// Insert a row the signer sends for the first time, update one it owns,
+    /// leave everything else (this instance's rows, stale relays).
+    fn decide(&mut self, what: &str, local: Option<(i64, Option<String>)>, origin: &str) -> Act {
+        let owner = self.owner(origin).to_owned();
+        if owner == self.me {
+            return Act::Skip;
+        }
+        match local {
+            None => Act::Insert,
+            Some((id, Some(o))) if o == owner && owner == self.signer => Act::Update(id),
+            Some((_, None)) => {
+                self.changes.warnings.push(format!(
+                    "{what} is owned here; the package's copy was not applied"
+                ));
+                Act::Skip
+            }
+            Some(_) => Act::Skip,
+        }
+    }
+
+    /// Engagement details, team, custom fields and library: the PM's.
+    async fn managed(&mut self) -> Result<(), PackageError> {
+        let e = self
+            .pkg
+            .contents
+            .engagement
+            .as_ref()
+            .ok_or(PackageError::Internal)?;
+        let conn = &mut *self.conn;
+        sqlx::query(
+            "UPDATE engagements SET name = ?, client = ?, kind = ?, starts_on = ?, ends_on = ?,
+                    status = ?, scope = ?
+             WHERE id = ?",
+        )
+        .bind(&e.name)
+        .bind(&e.client)
+        .bind(&e.kind)
+        .bind(&e.starts_on)
+        .bind(&e.ends_on)
+        .bind(&e.status)
+        .bind(&e.scope)
+        .bind(self.eid)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM members WHERE engagement_id = ?")
+            .bind(self.eid)
+            .execute(&mut *conn)
+            .await?;
+        for m in &e.members {
+            let user =
+                self.users.get(&m.user_uuid).copied().ok_or_else(|| {
+                    PackageError::format(format!("unknown person {}", m.user_uuid))
+                })?;
+            sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, ?)")
+                .bind(self.eid)
+                .bind(user)
+                .bind(&m.role)
+                .execute(&mut *conn)
+                .await?;
+        }
+        sqlx::query("DELETE FROM engagement_field_values WHERE engagement_id = ?")
+            .bind(self.eid)
+            .execute(&mut *conn)
+            .await?;
+        for f in &e.custom_fields {
+            // Same field by UUID, else by key (the PM's definition wins).
+            let existing: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM engagement_field_defs WHERE uuid = ? OR key = ?
+                 ORDER BY uuid = ? DESC LIMIT 1",
+            )
+            .bind(&f.uuid)
+            .bind(&f.key)
+            .bind(&f.uuid)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let field_id = match existing {
+                Some((id,)) => {
+                    sqlx::query(
+                        "UPDATE engagement_field_defs SET uuid = ?, key = ?, label = ?,
+                                field_type = ?, required = ?, placeholder = ?, help_text = ?,
+                                sort_order = ?
+                         WHERE id = ?",
+                    )
+                    .bind(&f.uuid)
+                    .bind(&f.key)
+                    .bind(&f.label)
+                    .bind(&f.field_type)
+                    .bind(f.required)
+                    .bind(&f.placeholder)
+                    .bind(&f.help_text)
+                    .bind(f.sort_order)
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+                    id
+                }
+                None => {
+                    sqlx::query_as::<_, (i64,)>(
+                        "INSERT INTO engagement_field_defs (uuid, key, label, field_type,
+                                                            required, placeholder, help_text,
+                                                            sort_order)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    )
+                    .bind(&f.uuid)
+                    .bind(&f.key)
+                    .bind(&f.label)
+                    .bind(&f.field_type)
+                    .bind(f.required)
+                    .bind(&f.placeholder)
+                    .bind(&f.help_text)
+                    .bind(f.sort_order)
+                    .fetch_one(&mut *conn)
+                    .await?
+                    .0
+                }
+            };
+            sqlx::query(
+                "INSERT INTO engagement_field_values (engagement_id, field_id, value)
+                 VALUES (?, ?, ?)",
+            )
+            .bind(self.eid)
+            .bind(field_id)
+            .bind(&f.value)
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Finding library: the PM's copy replaces templates of the same name.
+        for t in &self.pkg.contents.library {
+            let existing: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM finding_templates WHERE uuid = ? OR title = ?
+                 ORDER BY uuid = ? DESC LIMIT 1",
+            )
+            .bind(&t.uuid)
+            .bind(&t.title)
+            .bind(&t.uuid)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let sql = if existing.is_some() {
+                "UPDATE finding_templates SET uuid = ?1, title = ?2, severity = ?3,
+                        cvss_vector = ?4, description = ?5, impact = ?6, remediation = ?7,
+                        refs = ?8, updated_at = ?9
+                 WHERE id = ?10"
+            } else {
+                "INSERT INTO finding_templates (uuid, title, severity, cvss_vector, description,
+                                                impact, remediation, refs, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+            };
+            let mut q = sqlx::query(sql)
+                .bind(&t.uuid)
+                .bind(&t.title)
+                .bind(&t.severity)
+                .bind(&t.cvss_vector)
+                .bind(&t.description)
+                .bind(&t.impact)
+                .bind(&t.remediation)
+                .bind(&t.refs)
+                .bind(&t.updated_at);
+            if let Some((id,)) = existing {
+                q = q.bind(id);
+            }
+            q.execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
+    /// Findings, checklist, evidence, operation log and activity.
+    async fn content(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
+        self.findings().await?;
+        self.checklist().await?;
+        self.evidence(files).await?;
+        self.oplog().await?;
+        self.deletions(files).await?;
+        self.activity().await?;
+        Ok(())
+    }
+
+    async fn local(
+        &mut self,
+        sql: &'static str,
+        uuid: &str,
+    ) -> Result<Option<(i64, Option<String>)>, PackageError> {
+        Ok(sqlx::query_as(sql)
+            .bind(uuid)
+            .bind(self.eid)
+            .fetch_optional(&mut *self.conn)
+            .await?)
+    }
+
+    async fn findings(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for f in &pkg.contents.findings {
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM findings WHERE uuid = ? AND engagement_id = ?",
+                    &f.uuid,
+                )
+                .await?;
+            let local_id = local.as_ref().map(|(id, _)| *id);
+            let owner = self.owner(&f.origin).to_owned();
+            match self.decide(&format!("finding \"{}\"", f.title), local, &f.origin) {
+                Act::Insert => {
+                    sqlx::query(
+                        "INSERT INTO findings (uuid, engagement_id, title, severity, target,
+                                               description, impact, remediation, refs,
+                                               cvss_vector, checklist_ref, created_by,
+                                               created_at, updated_at, origin_instance,
+                                               review_state, review_note)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&f.uuid)
+                    .bind(self.eid)
+                    .bind(&f.title)
+                    .bind(&f.severity)
+                    .bind(&f.target)
+                    .bind(&f.description)
+                    .bind(&f.impact)
+                    .bind(&f.remediation)
+                    .bind(&f.refs)
+                    .bind(&f.cvss_vector)
+                    .bind(&f.checklist_ref)
+                    .bind(self.person(&f.created_by)?)
+                    .bind(&f.created_at)
+                    .bind(&f.updated_at)
+                    .bind(&owner)
+                    .bind(if self.from_manager {
+                        f.review_state.as_str()
+                    } else {
+                        "pending"
+                    })
+                    .bind(if self.from_manager {
+                        f.review_note.as_str()
+                    } else {
+                        ""
+                    })
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.findings.added += 1;
+                }
+                Act::Update(id) => {
+                    type Content = (
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                    );
+                    let before: Content = sqlx::query_as(
+                        "SELECT title, severity, target, description, impact, remediation, refs,
+                                cvss_vector, checklist_ref
+                         FROM findings WHERE id = ?",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *self.conn)
+                    .await?;
+                    let after: Content = (
+                        f.title.clone(),
+                        f.severity.clone(),
+                        f.target.clone(),
+                        f.description.clone(),
+                        f.impact.clone(),
+                        f.remediation.clone(),
+                        f.refs.clone(),
+                        f.cvss_vector.clone(),
+                        f.checklist_ref.clone(),
+                    );
+                    if before != after {
+                        // A changed finding needs the PM to look again.
+                        sqlx::query(
+                            "UPDATE findings SET title = ?, severity = ?, target = ?,
+                                    description = ?, impact = ?, remediation = ?, refs = ?,
+                                    cvss_vector = ?, checklist_ref = ?, updated_at = ?,
+                                    review_state = CASE WHEN ? THEN review_state ELSE 'pending' END
+                             WHERE id = ?",
+                        )
+                        .bind(&f.title)
+                        .bind(&f.severity)
+                        .bind(&f.target)
+                        .bind(&f.description)
+                        .bind(&f.impact)
+                        .bind(&f.remediation)
+                        .bind(&f.refs)
+                        .bind(&f.cvss_vector)
+                        .bind(&f.checklist_ref)
+                        .bind(&f.updated_at)
+                        .bind(self.from_manager)
+                        .bind(id)
+                        .execute(&mut *self.conn)
+                        .await?;
+                        self.changes.findings.changed += 1;
+                    }
+                }
+                Act::Skip => {}
+            }
+            // The PM's review travels with every issue package, whoever owns
+            // the finding.
+            if self.from_manager
+                && let Some(id) = local_id
+            {
+                let done = sqlx::query(
+                    "UPDATE findings SET review_state = ?, review_note = ?
+                     WHERE id = ? AND (review_state IS NOT ? OR review_note IS NOT ?)",
+                )
+                .bind(&f.review_state)
+                .bind(&f.review_note)
+                .bind(id)
+                .bind(&f.review_state)
+                .bind(&f.review_note)
+                .execute(&mut *self.conn)
+                .await?;
+                self.changes.reviews += done.rows_affected() as u32;
+            }
+        }
+        Ok(())
+    }
+
+    async fn checklist(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for i in &pkg.contents.checklist {
+            let local: Option<(i64, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, status, note, updated_at FROM checklist_items
+                 WHERE uuid = ? AND engagement_id = ?",
+            )
+            .bind(&i.uuid)
+            .bind(self.eid)
+            .fetch_optional(&mut *self.conn)
+            .await?;
+            match local {
+                None if self.from_manager => {
+                    sqlx::query(
+                        "INSERT INTO checklist_items (uuid, engagement_id, position, source, ref,
+                                                      category, title, status, note,
+                                                      updated_by, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&i.uuid)
+                    .bind(self.eid)
+                    .bind(i.position)
+                    .bind(&i.source)
+                    .bind(&i.item_ref)
+                    .bind(&i.category)
+                    .bind(&i.title)
+                    .bind(&i.status)
+                    .bind(&i.note)
+                    .bind(self.person_opt(&i.updated_by)?)
+                    .bind(&i.updated_at)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.checklist.added += 1;
+                }
+                None => self.changes.warnings.push(format!(
+                    "checklist item {} is not on this engagement; its result was not applied",
+                    i.item_ref
+                )),
+                Some((id, status, note, updated_at)) => {
+                    if self.from_manager {
+                        sqlx::query(
+                            "UPDATE checklist_items SET position = ?, source = ?, ref = ?,
+                                    category = ?, title = ?
+                             WHERE id = ?",
+                        )
+                        .bind(i.position)
+                        .bind(&i.source)
+                        .bind(&i.item_ref)
+                        .bind(&i.category)
+                        .bind(&i.title)
+                        .bind(id)
+                        .execute(&mut *self.conn)
+                        .await?;
+                    }
+                    // Status and note: the most recent change wins; on a tie
+                    // the tester's (a return) does.
+                    let differs = status != i.status || note != i.note;
+                    let newer = match (&i.updated_at, &updated_at) {
+                        (Some(theirs), Some(ours)) => {
+                            theirs > ours || (theirs == ours && !self.from_manager)
+                        }
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if differs && newer {
+                        sqlx::query(
+                            "UPDATE checklist_items SET status = ?, note = ?, updated_by = ?,
+                                    updated_at = ?
+                             WHERE id = ?",
+                        )
+                        .bind(&i.status)
+                        .bind(&i.note)
+                        .bind(self.person_opt(&i.updated_by)?)
+                        .bind(&i.updated_at)
+                        .bind(id)
+                        .execute(&mut *self.conn)
+                        .await?;
+                        self.changes.checklist.changed += 1;
+                    }
+                }
+            }
+            // Comments on the item.
+            let item: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM checklist_items WHERE uuid = ? AND engagement_id = ?",
+            )
+            .bind(&i.uuid)
+            .bind(self.eid)
+            .fetch_optional(&mut *self.conn)
+            .await?;
+            let Some((item_id,)) = item else { continue };
+            for c in &i.comments {
+                let local: Option<(i64, Option<String>)> = sqlx::query_as(
+                    "SELECT id, origin_instance FROM checklist_comments WHERE uuid = ?",
+                )
+                .bind(&c.uuid)
+                .fetch_optional(&mut *self.conn)
+                .await?;
+                let owner = self.owner(&c.origin).to_owned();
+                match self.decide("a checklist comment", local, &c.origin) {
+                    Act::Insert => {
+                        sqlx::query(
+                            "INSERT INTO checklist_comments (uuid, item_id, user_id, body,
+                                                             created_at, origin_instance)
+                             VALUES (?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(&c.uuid)
+                        .bind(item_id)
+                        .bind(self.person(&c.user_uuid)?)
+                        .bind(&c.body)
+                        .bind(&c.created_at)
+                        .bind(&owner)
+                        .execute(&mut *self.conn)
+                        .await?;
+                        self.changes.comments.added += 1;
+                    }
+                    Act::Update(id) => {
+                        let done = sqlx::query(
+                            "UPDATE checklist_comments SET body = ? WHERE id = ? AND body IS NOT ?",
+                        )
+                        .bind(&c.body)
+                        .bind(id)
+                        .bind(&c.body)
+                        .execute(&mut *self.conn)
+                        .await?;
+                        self.changes.comments.changed += done.rows_affected() as u32;
+                    }
+                    Act::Skip => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn evidence(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for v in &pkg.contents.evidence {
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM evidence WHERE uuid = ? AND engagement_id = ?",
+                    &v.uuid,
+                )
+                .await?;
+            let owner = self.owner(&v.origin).to_owned();
+            let blob = |sha: &str| {
+                pkg.contents
+                    .blobs
+                    .get(sha)
+                    .ok_or_else(|| PackageError::format(format!("missing file {sha}")))
+            };
+            match self.decide(&format!("evidence \"{}\"", v.title), local, &v.origin) {
+                Act::Insert => {
+                    let file_name = if v.kind == "screenshot" {
+                        Some(files.write(blob(&v.sha256)?).await?)
+                    } else {
+                        None
+                    };
+                    sqlx::query(
+                        "INSERT INTO evidence (uuid, engagement_id, kind, title, body, body2,
+                                               file_name, original_name, mime, sha256,
+                                               created_by, created_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&v.uuid)
+                    .bind(self.eid)
+                    .bind(&v.kind)
+                    .bind(&v.title)
+                    .bind(&v.body)
+                    .bind(&v.body2)
+                    .bind(file_name)
+                    .bind(&v.original_name)
+                    .bind(&v.mime)
+                    .bind(&v.sha256)
+                    .bind(self.person(&v.created_by)?)
+                    .bind(&v.created_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.evidence.added += 1;
+                }
+                Act::Update(id) => {
+                    let (title, body, body2, sha, file): (
+                        String,
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                    ) = sqlx::query_as(
+                        "SELECT title, body, body2, sha256, file_name FROM evidence WHERE id = ?",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *self.conn)
+                    .await?;
+                    if (title.as_str(), body.as_str(), body2.as_str(), sha.as_str())
+                        != (
+                            v.title.as_str(),
+                            v.body.as_str(),
+                            v.body2.as_str(),
+                            v.sha256.as_str(),
+                        )
+                    {
+                        let file_name = if v.kind == "screenshot" && sha != v.sha256 {
+                            files.obsolete.extend(file.clone());
+                            Some(files.write(blob(&v.sha256)?).await?)
+                        } else {
+                            file
+                        };
+                        sqlx::query(
+                            "UPDATE evidence SET title = ?, body = ?, body2 = ?, sha256 = ?,
+                                    file_name = ?, original_name = ?, mime = ?
+                             WHERE id = ?",
+                        )
+                        .bind(&v.title)
+                        .bind(&v.body)
+                        .bind(&v.body2)
+                        .bind(&v.sha256)
+                        .bind(file_name)
+                        .bind(&v.original_name)
+                        .bind(&v.mime)
+                        .bind(id)
+                        .execute(&mut *self.conn)
+                        .await?;
+                        self.changes.evidence.changed += 1;
+                    }
+                }
+                Act::Skip => {}
+            }
+        }
+        // Links, once every finding, item and piece of evidence is in place.
+        for v in &pkg.contents.evidence {
+            let evidence: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM evidence WHERE uuid = ? AND engagement_id = ?")
+                    .bind(&v.uuid)
+                    .bind(self.eid)
+                    .fetch_optional(&mut *self.conn)
+                    .await?;
+            let Some((evidence_id,)) = evidence else {
+                continue;
+            };
+            for l in &v.links {
+                let local: Option<(i64, Option<String>)> =
+                    sqlx::query_as("SELECT id, origin_instance FROM evidence_links WHERE uuid = ?")
+                        .bind(&l.uuid)
+                        .fetch_optional(&mut *self.conn)
+                        .await?;
+                let owner = self.owner(&l.origin).to_owned();
+                if !matches!(
+                    self.decide("an evidence link", local, &l.origin),
+                    Act::Insert
+                ) {
+                    continue;
+                }
+                let target: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT (SELECT id FROM findings WHERE uuid = ?1 AND engagement_id = ?3),
+                            (SELECT id FROM checklist_items WHERE uuid = ?2 AND engagement_id = ?3)",
+                )
+                .bind(&l.finding_uuid)
+                .bind(&l.checklist_item_uuid)
+                .bind(self.eid)
+                .fetch_optional(&mut *self.conn)
+                .await?;
+                let (finding, item) = target.unwrap_or((None, None));
+                if finding.is_none() && item.is_none() {
+                    self.changes.warnings.push(format!(
+                        "evidence \"{}\" is attached to something that is not here",
+                        v.title
+                    ));
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO evidence_links (uuid, evidence_id, finding_id,
+                                                           checklist_item_id, created_by,
+                                                           created_at, origin_instance)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&l.uuid)
+                .bind(evidence_id)
+                .bind(finding)
+                .bind(item)
+                .bind(self.person_opt(&l.created_by)?)
+                .bind(&l.created_at)
+                .bind(&owner)
+                .execute(&mut *self.conn)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn oplog(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for o in &pkg.contents.oplog {
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM oplog_entries
+                     WHERE uuid = ? AND engagement_id = ?",
+                    &o.uuid,
+                )
+                .await?;
+            let owner = self.owner(&o.origin).to_owned();
+            let finding: Option<(i64,)> = match &o.finding_uuid {
+                Some(u) => {
+                    sqlx::query_as("SELECT id FROM findings WHERE uuid = ? AND engagement_id = ?")
+                        .bind(u)
+                        .bind(self.eid)
+                        .fetch_optional(&mut *self.conn)
+                        .await?
+                }
+                None => None,
+            };
+            let finding = finding.map(|(f,)| f);
+            match self.decide("an operation log entry", local, &o.origin) {
+                Act::Insert => {
+                    sqlx::query(
+                        "INSERT INTO oplog_entries (uuid, engagement_id, at, operator_id,
+                                                    operator, source, destination, user_context,
+                                                    tool, command, output, note, finding_id,
+                                                    created_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&o.uuid)
+                    .bind(self.eid)
+                    .bind(&o.at)
+                    .bind(self.person_opt(&o.operator_uuid)?)
+                    .bind(&o.operator)
+                    .bind(&o.source)
+                    .bind(&o.destination)
+                    .bind(&o.user_context)
+                    .bind(&o.tool)
+                    .bind(&o.command)
+                    .bind(&o.output)
+                    .bind(&o.note)
+                    .bind(finding)
+                    .bind(&o.created_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.oplog.added += 1;
+                }
+                Act::Update(id) => {
+                    type Entry = (
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        String,
+                        Option<i64>,
+                    );
+                    let before: Entry = sqlx::query_as(
+                        "SELECT at, operator, source, destination, user_context, tool, command,
+                                output, note, finding_id
+                         FROM oplog_entries WHERE id = ?",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *self.conn)
+                    .await?;
+                    let after: Entry = (
+                        o.at.clone(),
+                        o.operator.clone(),
+                        o.source.clone(),
+                        o.destination.clone(),
+                        o.user_context.clone(),
+                        o.tool.clone(),
+                        o.command.clone(),
+                        o.output.clone(),
+                        o.note.clone(),
+                        finding,
+                    );
+                    if before != after {
+                        sqlx::query(
+                            "UPDATE oplog_entries SET at = ?, operator_id = ?, operator = ?,
+                                    source = ?, destination = ?, user_context = ?, tool = ?,
+                                    command = ?, output = ?, note = ?, finding_id = ?
+                             WHERE id = ?",
+                        )
+                        .bind(&o.at)
+                        .bind(self.person_opt(&o.operator_uuid)?)
+                        .bind(&o.operator)
+                        .bind(&o.source)
+                        .bind(&o.destination)
+                        .bind(&o.user_context)
+                        .bind(&o.tool)
+                        .bind(&o.command)
+                        .bind(&o.output)
+                        .bind(&o.note)
+                        .bind(finding)
+                        .bind(id)
+                        .execute(&mut *self.conn)
+                        .await?;
+                        self.changes.oplog.changed += 1;
+                    }
+                }
+                Act::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows the signer owns here that its snapshot no longer has. From the
+    /// PM's RFWT this also removes checklist items it took off.
+    async fn deletions(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
+        let c = &self.pkg.contents;
+        let keep = |list: Vec<&String>| list.into_iter().cloned().collect::<BTreeSet<String>>();
+        let links = keep(
+            c.evidence
+                .iter()
+                .flat_map(|v| v.links.iter().map(|l| &l.uuid))
+                .collect(),
+        );
+        let evidence = keep(c.evidence.iter().map(|v| &v.uuid).collect());
+        let oplog = keep(c.oplog.iter().map(|o| &o.uuid).collect());
+        let comments = keep(
+            c.checklist
+                .iter()
+                .flat_map(|i| i.comments.iter().map(|x| &x.uuid))
+                .collect(),
+        );
+        let findings = keep(c.findings.iter().map(|f| &f.uuid).collect());
+        let items = keep(c.checklist.iter().map(|i| &i.uuid).collect());
+
+        // Owned rows of the signer: select, delete, what to keep, counter.
+        type Step<'a> = (
+            &'static str,
+            &'static str,
+            &'a BTreeSet<String>,
+            Option<fn(&mut Changes) -> &mut u32>,
+        );
+        let plan: [Step; 5] = [
+            (
+                "SELECT l.id, l.uuid FROM evidence_links l JOIN evidence v ON v.id = l.evidence_id
+                 WHERE v.engagement_id = ?1 AND l.origin_instance = ?2",
+                "DELETE FROM evidence_links WHERE id = ?",
+                &links,
+                None,
+            ),
+            (
+                "SELECT id, uuid FROM evidence WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM evidence WHERE id = ?",
+                &evidence,
+                Some(|c| &mut c.evidence.removed),
+            ),
+            (
+                "SELECT id, uuid FROM oplog_entries
+                 WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM oplog_entries WHERE id = ?",
+                &oplog,
+                Some(|c| &mut c.oplog.removed),
+            ),
+            (
+                "SELECT c.id, c.uuid FROM checklist_comments c
+                 JOIN checklist_items i ON i.id = c.item_id
+                 WHERE i.engagement_id = ?1 AND c.origin_instance = ?2",
+                "DELETE FROM checklist_comments WHERE id = ?",
+                &comments,
+                Some(|c| &mut c.comments.removed),
+            ),
+            (
+                "SELECT id, uuid FROM findings WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM findings WHERE id = ?",
+                &findings,
+                Some(|c| &mut c.findings.removed),
+            ),
+        ];
+        for (select, delete, keep, counter) in plan {
+            let rows: Vec<(i64, String)> = sqlx::query_as(select)
+                .bind(self.eid)
+                .bind(&self.signer)
+                .fetch_all(&mut *self.conn)
+                .await?;
+            for (id, uuid) in rows {
+                if keep.contains(&uuid) {
+                    continue;
+                }
+                if delete.starts_with("DELETE FROM evidence WHERE") {
+                    let (file,): (Option<String>,) =
+                        sqlx::query_as("SELECT file_name FROM evidence WHERE id = ?")
+                            .bind(id)
+                            .fetch_one(&mut *self.conn)
+                            .await?;
+                    files.obsolete.extend(file);
+                }
+                sqlx::query(delete)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                if let Some(counter) = counter {
+                    *counter(&mut self.changes) += 1;
+                }
+            }
+        }
+        if self.from_manager {
+            let rows: Vec<(i64, String)> =
+                sqlx::query_as("SELECT id, uuid FROM checklist_items WHERE engagement_id = ?")
+                    .bind(self.eid)
+                    .fetch_all(&mut *self.conn)
+                    .await?;
+            for (id, uuid) in rows {
+                if !items.contains(&uuid) {
+                    sqlx::query("DELETE FROM checklist_items WHERE id = ?")
+                        .bind(id)
+                        .execute(&mut *self.conn)
+                        .await?;
+                    self.changes.checklist.removed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every chain entry not held here yet, exactly as signed.
+    async fn activity(&mut self) -> Result<(), PackageError> {
+        for a in &self.pkg.contents.activity {
+            let done = sqlx::query(
+                "INSERT OR IGNORE INTO activity (uuid, engagement_id, actor, action, summary, at,
+                                                 instance_id, lseq, prev_hash, hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&a.uuid)
+            .bind(self.eid)
+            .bind(&a.actor)
+            .bind(&a.action)
+            .bind(&a.summary)
+            .bind(&a.at)
+            .bind(&a.instance_id)
+            .bind(a.lseq)
+            .bind(&a.prev_hash)
+            .bind(&a.hash)
+            .execute(&mut *self.conn)
+            .await?;
+            self.changes.activity += done.rows_affected() as u32;
+        }
+        Ok(())
+    }
+}

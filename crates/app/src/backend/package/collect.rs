@@ -1,0 +1,702 @@
+//! Reading an engagement out of the database into a package, and recording
+//! the packages this instance makes.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+};
+
+use ed25519_dalek::SigningKey;
+use sqlx::{SqliteConnection, SqlitePool};
+
+use super::{
+    ActivityData, Built, ChecklistCommentData, ChecklistItemData, Contents, CustomField,
+    EngagementData, EvidenceData, EvidenceLinkData, FindingData, FindingTemplateData, Header,
+    KdfParams, Kind, Member, OplogData, PackageError, Person, Randomness, build, sha256_hex,
+};
+use crate::backend::identity;
+
+/// uuid, name, client, kind, starts_on, ends_on, status, scope, created_at
+type EngagementRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+/// evidence_id, uuid, finding_id, checklist_item_id, created_by, created_at, origin
+type LinkRow = (
+    i64,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    String,
+);
+
+/// This instance's signing key.
+pub async fn signing_key(conn: &mut SqliteConnection) -> Result<SigningKey, PackageError> {
+    identity::ensure(conn).await?;
+    let (private,): (Vec<u8>,) = sqlx::query_as("SELECT private_key FROM instance")
+        .fetch_one(&mut *conn)
+        .await?;
+    let bytes: [u8; 32] = private.try_into().map_err(|_| PackageError::Internal)?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+/// Local user id to package person, filled as rows refer to users.
+struct People {
+    known: HashMap<i64, Person>,
+    used: BTreeSet<i64>,
+}
+
+impl People {
+    async fn load(conn: &mut SqliteConnection) -> Result<Self, PackageError> {
+        let rows: Vec<(i64, String, String, String)> =
+            sqlx::query_as("SELECT id, uuid, username, display_name FROM users")
+                .fetch_all(&mut *conn)
+                .await?;
+        Ok(Self {
+            known: rows
+                .into_iter()
+                .map(|(id, uuid, username, display_name)| {
+                    (
+                        id,
+                        Person {
+                            uuid,
+                            username,
+                            display_name,
+                        },
+                    )
+                })
+                .collect(),
+            used: BTreeSet::new(),
+        })
+    }
+
+    fn uuid(&mut self, id: i64) -> Result<String, PackageError> {
+        let p = self.known.get(&id).ok_or(PackageError::Internal)?;
+        self.used.insert(id);
+        Ok(p.uuid.clone())
+    }
+
+    fn opt(&mut self, id: Option<i64>) -> Result<Option<String>, PackageError> {
+        id.map(|i| self.uuid(i)).transpose()
+    }
+
+    fn into_list(self) -> Vec<Person> {
+        let mut list: Vec<Person> = self
+            .used
+            .iter()
+            .filter_map(|id| self.known.get(id).cloned())
+            .collect();
+        list.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+        list
+    }
+}
+
+/// Reads one engagement, in a single read transaction so the snapshot is
+/// consistent while others keep working. Screenshots are read from
+/// `files_dir` and checked against their recorded SHA-256.
+pub async fn collect(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+) -> Result<Contents, PackageError> {
+    let mut tx = pool.begin().await?;
+    let conn: &mut SqliteConnection = &mut tx;
+
+    let row: Option<EngagementRow> = sqlx::query_as(
+        "SELECT uuid, name, client, kind, starts_on, ends_on, status, scope, created_at
+             FROM engagements WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(engagement_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((uuid, name, client, ekind, starts_on, ends_on, status, scope, created_at)) = row
+    else {
+        return Err(PackageError::Invalid(
+            "That engagement does not exist.".into(),
+        ));
+    };
+    let (unsealed,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ? AND hash IS NULL")
+            .bind(engagement_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if unsealed > 0 {
+        return Err(PackageError::Invalid(
+            "The activity log has entries that are not chained yet. Restart RFWT, then try again."
+                .into(),
+        ));
+    }
+
+    let mut people = People::load(conn).await?;
+
+    let member_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT user_id, role FROM members WHERE engagement_id = ? ORDER BY user_id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut members = Vec::new();
+    for (user_id, role) in member_rows {
+        members.push(Member {
+            user_uuid: people.uuid(user_id)?,
+            role,
+        });
+    }
+    members.sort_by(|a, b| a.user_uuid.cmp(&b.user_uuid));
+
+    type FieldRow = (
+        String,
+        String,
+        String,
+        String,
+        bool,
+        String,
+        String,
+        i64,
+        String,
+    );
+    let fields: Vec<FieldRow> = sqlx::query_as(
+        "SELECT d.uuid, d.key, d.label, d.field_type, d.required, d.placeholder, d.help_text,
+                d.sort_order, v.value
+         FROM engagement_field_values v JOIN engagement_field_defs d ON d.id = v.field_id
+         WHERE v.engagement_id = ? ORDER BY d.sort_order, d.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let custom_fields = fields
+        .into_iter()
+        .map(
+            |(
+                uuid,
+                key,
+                label,
+                field_type,
+                required,
+                placeholder,
+                help_text,
+                sort_order,
+                value,
+            )| {
+                CustomField {
+                    uuid,
+                    key,
+                    label,
+                    field_type,
+                    required,
+                    placeholder,
+                    help_text,
+                    sort_order,
+                    value,
+                }
+            },
+        )
+        .collect();
+
+    // Findings.
+    type FindingRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        String,
+        String,
+    );
+    let finding_rows: Vec<FindingRow> = sqlx::query_as(
+        "SELECT id, uuid, title, severity, target, description, impact, remediation, refs,
+                cvss_vector, checklist_ref, created_by, created_at, updated_at
+         FROM findings WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut review: HashMap<i64, (String, String, String)> =
+        sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT id, COALESCE(origin_instance, (SELECT id FROM instance)), review_state,
+                review_note
+         FROM findings WHERE engagement_id = ?",
+        )
+        .bind(engagement_id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, o, s, n)| (id, (o, s, n)))
+        .collect();
+    let mut finding_uuid = HashMap::new();
+    let mut findings = Vec::new();
+    for r in finding_rows {
+        finding_uuid.insert(r.0, r.1.clone());
+        let (origin, review_state, review_note) =
+            review.remove(&r.0).ok_or(PackageError::Internal)?;
+        findings.push(FindingData {
+            uuid: r.1,
+            title: r.2,
+            severity: r.3,
+            target: r.4,
+            description: r.5,
+            impact: r.6,
+            remediation: r.7,
+            refs: r.8,
+            cvss_vector: r.9,
+            checklist_ref: r.10,
+            created_by: people.uuid(r.11)?,
+            created_at: r.12,
+            updated_at: r.13,
+            origin,
+            review_state,
+            review_note,
+        });
+    }
+
+    // Checklist items and comments.
+    type ItemRow = (
+        i64,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+    );
+    let item_rows: Vec<ItemRow> = sqlx::query_as(
+        "SELECT id, uuid, position, source, ref, category, title, status, note, updated_by,
+                updated_at
+         FROM checklist_items WHERE engagement_id = ? ORDER BY position, id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let comment_rows: Vec<(i64, String, i64, String, String, String)> = sqlx::query_as(
+        "SELECT c.item_id, c.uuid, c.user_id, c.body, c.created_at,
+                COALESCE(c.origin_instance, (SELECT id FROM instance))
+         FROM checklist_comments c JOIN checklist_items i ON i.id = c.item_id
+         WHERE i.engagement_id = ? ORDER BY c.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut comments: HashMap<i64, Vec<ChecklistCommentData>> = HashMap::new();
+    for (item_id, uuid, user_id, body, created_at, origin) in comment_rows {
+        comments
+            .entry(item_id)
+            .or_default()
+            .push(ChecklistCommentData {
+                uuid,
+                user_uuid: people.uuid(user_id)?,
+                body,
+                created_at,
+                origin,
+            });
+    }
+    let mut item_uuid = HashMap::new();
+    let mut checklist = Vec::new();
+    for r in item_rows {
+        item_uuid.insert(r.0, r.1.clone());
+        checklist.push(ChecklistItemData {
+            uuid: r.1,
+            position: r.2,
+            source: r.3,
+            item_ref: r.4,
+            category: r.5,
+            title: r.6,
+            status: r.7,
+            note: r.8,
+            updated_by: people.opt(r.9)?,
+            updated_at: r.10,
+            comments: comments.remove(&r.0).unwrap_or_default(),
+        });
+    }
+
+    // Evidence, links and screenshot files.
+    type EvidenceRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        String,
+        String,
+    );
+    let evidence_rows: Vec<EvidenceRow> = sqlx::query_as(
+        "SELECT id, uuid, kind, title, body, body2, file_name, original_name, mime, sha256,
+                created_by, created_at, COALESCE(origin_instance, (SELECT id FROM instance))
+         FROM evidence WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let link_rows: Vec<LinkRow> = sqlx::query_as(
+        "SELECT l.evidence_id, l.uuid, l.finding_id, l.checklist_item_id, l.created_by,
+                    l.created_at, COALESCE(l.origin_instance, (SELECT id FROM instance))
+             FROM evidence_links l JOIN evidence v ON v.id = l.evidence_id
+             WHERE v.engagement_id = ? ORDER BY l.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut links: HashMap<i64, Vec<EvidenceLinkData>> = HashMap::new();
+    for (evidence_id, uuid, finding_id, item_id, created_by, created_at, origin) in link_rows {
+        links
+            .entry(evidence_id)
+            .or_default()
+            .push(EvidenceLinkData {
+                uuid,
+                finding_uuid: finding_id.and_then(|f| finding_uuid.get(&f).cloned()),
+                checklist_item_uuid: item_id.and_then(|i| item_uuid.get(&i).cloned()),
+                created_by: people.opt(created_by)?,
+                created_at,
+                origin,
+            });
+    }
+    let mut evidence = Vec::new();
+    let mut blobs = BTreeMap::new();
+    for r in evidence_rows {
+        if r.2 == "screenshot" && !blobs.contains_key(&r.9) {
+            let file_name = r.6.as_deref().ok_or(PackageError::Internal)?;
+            if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(PackageError::Internal);
+            }
+            let bytes = tokio::fs::read(files_dir.join(file_name))
+                .await
+                .map_err(|e| {
+                    eprintln!("evidence file {file_name}: {e}");
+                    PackageError::Invalid(format!(
+                        "The screenshot \"{}\" is missing from the files folder.",
+                        r.3
+                    ))
+                })?;
+            if sha256_hex(&bytes) != r.9 {
+                return Err(PackageError::Invalid(format!(
+                    "The screenshot \"{}\" no longer matches the hash recorded at upload.",
+                    r.3
+                )));
+            }
+            blobs.insert(r.9.clone(), bytes);
+        }
+        evidence.push(EvidenceData {
+            uuid: r.1,
+            kind: r.2,
+            title: r.3,
+            body: r.4,
+            body2: r.5,
+            original_name: r.7,
+            mime: r.8,
+            sha256: r.9,
+            created_by: people.uuid(r.10)?,
+            created_at: r.11,
+            links: links.remove(&r.0).unwrap_or_default(),
+            origin: r.12,
+        });
+    }
+
+    // Operation log.
+    type OplogRow = (
+        String,
+        String,
+        Option<i64>,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        String,
+        String,
+    );
+    let oplog_rows: Vec<OplogRow> = sqlx::query_as(
+        "SELECT uuid, at, operator_id, operator, source, destination, user_context, tool,
+                command, output, note, finding_id, created_at, COALESCE(origin_instance, (SELECT id FROM instance))
+         FROM oplog_entries WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut oplog = Vec::new();
+    for r in oplog_rows {
+        oplog.push(OplogData {
+            uuid: r.0,
+            at: r.1,
+            operator_uuid: people.opt(r.2)?,
+            operator: r.3,
+            source: r.4,
+            destination: r.5,
+            user_context: r.6,
+            tool: r.7,
+            command: r.8,
+            output: r.9,
+            note: r.10,
+            finding_uuid: r.11.and_then(|f| finding_uuid.get(&f).cloned()),
+            created_at: r.12,
+            origin: r.13,
+        });
+    }
+
+    // Activity, every chain on this engagement.
+    type ActivityRow = (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let activity_rows: Vec<ActivityRow> = sqlx::query_as(
+        "SELECT uuid, instance_id, lseq, at, actor, action, summary, prev_hash, hash
+         FROM activity WHERE engagement_id = ? ORDER BY instance_id, lseq",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let activity = activity_rows
+        .into_iter()
+        .map(
+            |(uuid, instance_id, lseq, at, actor, action, summary, prev_hash, hash)| ActivityData {
+                uuid,
+                instance_id,
+                lseq,
+                at,
+                actor,
+                action,
+                summary,
+                prev_hash,
+                hash,
+            },
+        )
+        .collect();
+
+    // The finding library goes to field instances with the engagement.
+    let library = if kind == Kind::Issue {
+        type TemplateRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        );
+        let rows: Vec<TemplateRow> = sqlx::query_as(
+            "SELECT uuid, title, severity, cvss_vector, description, impact, remediation, refs,
+                    updated_at
+             FROM finding_templates ORDER BY title",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(
+                    uuid,
+                    title,
+                    severity,
+                    cvss_vector,
+                    description,
+                    impact,
+                    remediation,
+                    refs,
+                    updated_at,
+                )| {
+                    FindingTemplateData {
+                        uuid,
+                        title,
+                        severity,
+                        cvss_vector,
+                        description,
+                        impact,
+                        remediation,
+                        refs,
+                        updated_at,
+                    }
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    tx.commit().await?;
+    Ok(Contents {
+        engagement: Some(EngagementData {
+            uuid,
+            name,
+            client,
+            kind: ekind,
+            starts_on,
+            ends_on,
+            status,
+            scope,
+            created_at,
+            members,
+            custom_fields,
+            people: people.into_list(),
+        }),
+        findings,
+        evidence,
+        checklist,
+        oplog,
+        activity,
+        library,
+        blobs,
+    })
+}
+
+/// Collects, signs and encrypts a package of one engagement, and records it
+/// as this instance's next outgoing package for that engagement.
+pub async fn make(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+    passphrase: &str,
+    params: KdfParams,
+) -> Result<Built, PackageError> {
+    if passphrase.chars().count() < super::crypto::MIN_PASSPHRASE {
+        return Err(PackageError::Invalid(format!(
+            "Use a passphrase of at least {} characters.",
+            super::crypto::MIN_PASSPHRASE
+        )));
+    }
+    let managed: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT managed_by FROM engagements WHERE id = ?")
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?;
+    let field_copy = matches!(managed, Some((Some(_),)));
+    if kind == Kind::Issue && field_copy {
+        return Err(PackageError::Invalid(
+            "This is a field copy; only the PM's RFWT issues it.".into(),
+        ));
+    }
+    if kind != Kind::Issue && !field_copy {
+        return Err(PackageError::Invalid(
+            "Return packages are made on a field copy, for the PM's RFWT.".into(),
+        ));
+    }
+    let contents = collect(pool, files_dir, engagement_id, kind).await?;
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let key = signing_key(&mut tx).await?;
+    let instance_id = identity::ensure(&mut tx).await?;
+    let last: Option<(i64, String)> = sqlx::query_as(
+        "SELECT seq, id FROM packages
+         WHERE engagement_id = ? AND signer_instance_id = ? AND direction = 'out'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(engagement_id)
+    .bind(&instance_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (schema_version,): (i64,) =
+        sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations WHERE success = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    let (created_at,): (String,) = sqlx::query_as("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')")
+        .fetch_one(&mut *tx)
+        .await?;
+    let header = Header {
+        kind,
+        seq: last.as_ref().map_or(1, |(s, _)| s + 1),
+        parent_id: last.map(|(_, id)| id),
+        created_at,
+        schema_version,
+    };
+    let built = build(
+        &contents,
+        header,
+        &key,
+        passphrase,
+        params,
+        &Randomness::fresh()?,
+    )?;
+
+    sqlx::query(
+        "INSERT INTO packages (id, engagement_id, direction, kind, signer_instance_id, seq,
+                               parent_id, at)
+         VALUES (?, ?, 'out', ?, ?, ?, ?, ?)",
+    )
+    .bind(&built.id)
+    .bind(engagement_id)
+    .bind(kind.key())
+    .bind(&instance_id)
+    .bind(built.manifest.seq)
+    .bind(&built.manifest.parent_id)
+    .bind(&built.manifest.created_at)
+    .execute(&mut *tx)
+    .await?;
+    for head in &built.manifest.chains {
+        sqlx::query(
+            "INSERT INTO package_chain_heads (package_id, instance_id, lseq, hash)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&built.id)
+        .bind(&head.instance_id)
+        .bind(head.lseq)
+        .bind(&head.hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Issuing opens the handoff; a final return closes the field copy.
+    let state = match kind {
+        Kind::Issue => Some("issued"),
+        Kind::Final => Some("returned"),
+        Kind::Return => None,
+    };
+    if let Some(state) = state {
+        sqlx::query("UPDATE engagements SET handoff_state = ? WHERE id = ?")
+            .bind(state)
+            .bind(engagement_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    crate::backend::activity::append(
+        &mut tx,
+        engagement_id,
+        None,
+        "RFWT",
+        "package.created",
+        &format!(
+            "Made {} package #{} ({})",
+            kind.key(),
+            built.manifest.seq,
+            &built.id[..16]
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(built)
+}

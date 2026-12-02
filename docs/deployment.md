@@ -151,9 +151,144 @@ the same protection.
 - After 5 wrong passwords in 15 minutes an account is locked for 15 minutes.
   An administrator's password reset clears the lock.
 
+## Local workspace (no server)
+
+Some engagements forbid hosting client data on any server. The same binary
+can then run on one person's machine, for example a Kali laptop:
+
+```sh
+rfwt-server init ~/rfwt/acme-2026 --port 3000   # once; creates the folder (mode 700)
+rfwt-server open ~/rfwt/acme-2026                # every day; opens the browser
+```
+
+- Everything lives in that folder: `workspace.toml`, `rfwt.db` and `files/`.
+  The folder can be started from anywhere; paths never depend on the current
+  directory.
+- It listens on `127.0.0.1` only. A non-loopback `LEPTOS_SITE_ADDR` is
+  refused, so the workspace is never reachable from the client network.
+- On first start it asks for your account on the terminal (password hidden);
+  no `RFWT_ADMIN_*` variables are needed.
+- Keep the folder on an encrypted disk (LUKS on Kali). Back it up with the
+  `.backup` command above while it runs, or copy the folder while it is stopped.
+- Two workspaces on the same machine share the browser's cookies for
+  `127.0.0.1` (cookies ignore the port): signing in to one signs you out of
+  the other. Run one at a time, or use separate browser profiles.
+- Chromium accepts the `Secure` session cookie over `http://127.0.0.1`. Check
+  that Kali's Firefox ESR does too before relying on it on an engagement.
+
+### Field workspace (pentester)
+
+When the PM's RFWT cannot be reached from where the testing happens, the PM
+downloads an issue package from the engagement's **Team** page ("Offline
+handoff") and sends it, with the passphrase by a different channel. The
+pentester creates their workspace from it:
+
+```sh
+rfwt-server init ~/rfwt/acme-field --from acme-issue-1.rfwtpkg
+rfwt-server open ~/rfwt/acme-field
+```
+
+`init` asks for the passphrase, shows the fingerprint of the PM's RFWT and
+asks whether it matches what the PM reads out (the PM sees it on the same
+Team page), then asks for the pentester's password. If several pentesters
+are on the team, add `--as <username>`. The field copy has the engagement,
+team, checklist, findings, evidence and finding library; its details and
+team can only be changed by the PM.
+
+Each day the pentester downloads a **return package** from the same Team
+page ("Send to the PM") and sends it; every return holds everything so far,
+so a lost one is replaced by the next. The PM imports it on the Team page
+("Import a return") or with `rfwt-server package import <file>`; the first
+time, the PM confirms the field copy's fingerprint, which the pentester
+reads from their Team page. The PM reviews each finding on its page
+(approved or changes requested, with a note); the next issue package,
+imported on the field copy the same way, carries the review, scope and team
+changes down without touching the pentester's work. Ticking **Final return**
+makes the field copy read-only and closes the handoff on the PM's side; a new
+issue package reopens it. Findings and evidence stay editable only on the
+RFWT where they were written. When the work is with the PM, the pentester
+stops RFWT and runs `rfwt-server wipe ~/rfwt/acme-field`. Step-by-step
+runbooks for both sides are in [field-mode.md](field-mode.md).
+
+### Single-file Linux binary
+
+A local workspace needs the site files; a binary can carry them itself:
+
+```sh
+cargo leptos build --release
+LEPTOS_OUTPUT_NAME=rfwt RFWT_EMBED_SITE=target/site \
+  cargo build -p rfwt-server --release --target x86_64-unknown-linux-musl
+```
+
+CI builds these for `x86_64` and `aarch64` (`local-binaries` job, with SHA-256
+files) on every push to `main`. If `LEPTOS_SITE_ROOT` points at a site folder
+on disk, that folder is served instead, so server deployments are unaffected.
+
+## Closed engagements
+
+Setting an engagement to **closed** makes its findings, evidence, checklists
+and operation log read-only for everyone, in the UI and through the REST API
+and MCP. A PM can still edit the engagement's settings and team, and reopen
+it by changing the status back.
+
 ## Audit trail
 
 Every engagement keeps an append-only activity log (database triggers reject
 updates and deletes), downloadable as CSV from the engagement's Activity page.
+Entries are also hash-chained: each entry's hash covers its content and the
+previous entry's hash. Check every chain without changing anything:
+
+```sh
+RFWT_DATABASE_URL=sqlite:///var/lib/rfwt/rfwt.db rfwt-server verify
+rfwt-server verify ~/rfwt/acme-2026      # a local workspace
+```
+
+It exits with status 1 if any entry was edited, deleted, reordered or never
+chained. Entries from before the upgrade that added chaining are chained on
+the first start after it, so they are only covered from that point. The CSV
+export has Instance, Sequence and Hash columns after the original four.
+
+The database also holds this installation's identity: an Ed25519 key pair
+created on first start (table `instance`), which engagement packages are
+signed with. It is part of the normal database backup; restoring a backup
+restores the same identity.
 Exports, evidence downloads and evidence changes are recorded there.
 Account changes on the Users page are not yet recorded in it.
+
+## Engagement packages
+
+A package is one engagement in a single encrypted, signed file
+(`.rfwtpkg`), for moving work between machines that cannot reach each
+other. PMs make issue packages from the Team page or the command line, and
+pentesters open them with `init --from` (see above) and send return packages
+back; either side imports the other's packages on the Team page or with
+`package import` (see `docs/offline-field-mode-design.md`).
+
+```sh
+# Server mode: same RFWT_DATABASE_URL / RFWT_FILES_DIR as the service
+rfwt-server package make 3 --kind issue -o acme-issue.rfwtpkg
+# Local workspace
+rfwt-server package make 3 --kind return --workspace ~/rfwt/acme-2026
+# Check a package (signature, contents, activity chains); with --workspace,
+# also whether that workspace could accept it. Nothing is imported.
+rfwt-server package inspect acme-issue.rfwtpkg --workspace ~/rfwt/field
+# Import a return (PM) or an update from the PM (field copy)
+rfwt-server package import acme-return-4.rfwtpkg --workspace ~/rfwt/acme-2026
+```
+
+The engagement is given by number or UUID. The passphrase (12+ characters)
+is asked on the terminal, or read as one line from standard input when that
+is not a terminal. `import` asks before trusting a new sender's fingerprint,
+so it needs a terminal the first time. Files are created with mode 0600 and never overwritten.
+
+- Send the passphrase by a different channel than the file.
+- The first time a receiver sees a signer, compare the signer fingerprint
+  printed by `make` and `inspect` by phone or in person.
+- Packages contain findings, evidence including screenshots, checklists, the
+  operation log, the activity log and the names of the people involved. They
+  never contain password hashes, API tokens or sessions.
+- Making a package is recorded in the activity log, and each package lists
+  the previous one, so a missing or replayed package is visible. Importing
+  refuses replays, older packages and rewritten activity history.
+- The import form accepts files up to 512 MiB; behind a reverse proxy, raise
+  its body limit for `/engagements/*/package/import` too.

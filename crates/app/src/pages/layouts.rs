@@ -97,9 +97,29 @@ pub fn EngagementLayout() -> impl IntoView {
                                     <span class="context-role-summary">{role_summary(e.role)}</span>
                                     <RoleTag role=e.role/>
                                 </div>
-                                {e.role.can_manage().then(|| view! { <EngagementMenu dialogs=dialogs/> })}
+                                {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementMenu dialogs=dialogs/> })}
                             </div>
-                            {e.role.can_manage().then(|| view! { <EngagementModals engagement=e.clone() dialogs=dialogs update=update/> })}
+                            {e.managed_by
+                                .as_deref()
+                                .map(|hub| {
+                                    let locked = e.handoff.as_deref() == Some("returned");
+                                    view! {
+                                        <p class="handoff-note" role="note">
+                                            {if locked {
+                                                "Locked: the final return was sent. Nothing can be changed here unless the PM issues the engagement again (RFWT "
+                                            } else {
+                                                "Field copy. Details and team come from the PM's RFWT ("
+                                            }}
+                                            <span class="mono">{super::members::group4(hub)}</span>
+                                            {if locked {
+                                                "). Once the PM confirms the import, remove this copy with rfwt-server wipe."
+                                            } else {
+                                                "); your findings, evidence, checklist and log go back in your return package."
+                                            }}
+                                        </p>
+                                    }
+                                })}
+                            {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementModals engagement=e.clone() dialogs=dialogs update=update/> })}
                         }
                     })
             })}

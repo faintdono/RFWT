@@ -428,6 +428,7 @@ pub async fn get_finding(
         created_at,
         updated_at,
         evidence,
+        handoff: None,
     })
 }
 
@@ -439,6 +440,7 @@ pub async fn create_finding(
 ) -> Result<Finding, AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
     ensure_engagement_exists(pool, engagement_id).await?;
 
     let title = required("Title", &input.title, 300)?;
@@ -495,7 +497,9 @@ pub async fn update_finding(
 ) -> Result<Finding, AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
     let existing = get_finding(pool, token, engagement_id, finding_id).await?;
+    super::auth::ensure_local(pool, super::auth::Owned::Finding, finding_id).await?;
 
     let title = match input.title {
         Some(v) => required("Title", &v, 300)?,
@@ -577,6 +581,7 @@ pub async fn add_text_evidence(
 ) -> Result<Evidence, AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
 
     if files::owner_engagement(pool, owner).await? != engagement_id {
         return Err(AppError::NotFound);
@@ -728,6 +733,7 @@ pub async fn update_checklist_item(
 ) -> Result<(), AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
 
     let (item_ref, current_status, current_note): (String, String, String) = sqlx::query_as(
         "SELECT ref, status, note FROM checklist_items WHERE id = ? AND engagement_id = ?",
@@ -791,6 +797,7 @@ pub async fn add_oplog_entry(
 ) -> Result<i64, AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
     ensure_engagement_exists(pool, engagement_id).await?;
 
     let at = oplog::utc_time(&input.at)?;

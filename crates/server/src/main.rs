@@ -1,70 +1,88 @@
-// The release build of this crate monomorphizes every page's view type together;
-// the deepest ones (finding detail, checklist rows) exceed rustc's default limit
-// of 128 ("queries overflow the depth limit", E0275).
+// The router's page views are monomorphized here too (see lib.rs).
 #![recursion_limit = "256"]
 
-mod api_routes;
-
-use std::path::PathBuf;
-
-use axum::{
-    Router,
-    body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
-};
-use leptos::prelude::*;
-use leptos_axum::{LeptosRoutes, generate_route_list};
-use rfwt_app::{
-    App,
-    backend::{
-        AppError, AppState, activity,
-        auth::{Need, authorize, bootstrap_admin, user_from_headers},
-        checklists, connect,
-        files::{
-            MAX_LOGO_BYTES, MAX_UPLOAD_BYTES, owner_engagement, store_brand_logo, store_screenshot,
-        },
-        report,
-    },
-    model::EvidenceOwner,
-    shell,
+use std::{
+    io::{BufRead, IsTerminal, Write},
+    path::{Path, PathBuf},
 };
 
-/// Router state: Leptos options for rendering plus the app's database and file store.
-#[derive(Clone)]
-pub(crate) struct ServerState {
-    leptos: LeptosOptions,
-    pub(crate) app: AppState,
-}
+use leptos::prelude::get_configuration;
+use rfwt_app::backend::{AppState, auth::bootstrap_admin, connect, connect_file};
+use rfwt_server::workspace::{self, DEFAULT_PORT, Mode, Workspace};
 
-impl axum::extract::FromRef<ServerState> for LeptosOptions {
-    fn from_ref(state: &ServerState) -> Self {
-        state.leptos.clone()
-    }
-}
+const USAGE: &str = "\
+RFWT
+
+Server (shared or cloud deployment; settings from environment variables,
+see docs/deployment.md):
+    rfwt-server                    start the server
+    rfwt-server --seed-example     add the example engagement and exit
+
+Local workspace (one machine, loopback only, everything in one folder):
+    rfwt-server init <dir> [--port N]     create a workspace (PM hub)
+    rfwt-server init <dir> --from <issue.rfwtpkg> [--as <username>] [--port N]
+                                          create a pentester's field workspace
+                                          from the PM's issue package
+    rfwt-server open <dir> [--no-browser] start it and open the browser
+    rfwt-server wipe <dir> [--force]      overwrite and delete a workspace's
+                                          database and evidence when the
+                                          engagement is over (stop it first)
+
+Checks:
+    rfwt-server verify [<dir>]     recompute the activity log hash chains of a
+                                   workspace, or of RFWT_DATABASE_URL (read-only)
+
+Packages (encrypted, signed engagement snapshots to carry between machines):
+    rfwt-server package make <engagement> --kind issue|return|final
+                             [--workspace <dir>] [-o <file>]
+        <engagement> is its number or UUID. Without --workspace, uses
+        RFWT_DATABASE_URL and RFWT_FILES_DIR like the server does.
+    rfwt-server package inspect <file> [--workspace <dir>]
+        check a package's signature and contents; with --workspace, also
+        whether that workspace could accept it (nothing is imported)
+    rfwt-server package import <file> [--workspace <dir>]
+        import a return (on the PM's RFWT) or a newer issue package (on a
+        field workspace); the first package from another RFWT asks you to
+        confirm its fingerprint
+
+    The passphrase is asked on the terminal, or read as one line from
+    standard input when that is not a terminal.
+";
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
-const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#0b1120"/><rect x="9" y="9" width="14" height="14" rx="3" fill="#6aa2ff"/></svg>"##;
-
-async fn favicon() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        FAVICON_SVG,
-    )
-        .into_response()
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help" | "help") => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        Some("init") => exit_on_error(init(&args[1..]).await),
+        Some("open") => exit_on_error(open(&args[1..]).await),
+        Some("verify") => exit_on_error(verify(&args[1..]).await),
+        Some("wipe") => exit_on_error(wipe(&args[1..]).await),
+        Some("package") => exit_on_error(package(&args[1..]).await),
+        _ => serve(&args).await,
+    }
+}
+
+/// Local commands print a plain message instead of `main`'s debug output.
+fn exit_on_error(
+    result: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Server mode: unchanged from before local workspaces existed.
+async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     // Reads [[workspace.metadata.leptos]] from Cargo.toml (or LEPTOS_* env vars in production).
     let conf = get_configuration(None)?;
     let leptos_options = conf.leptos_options;
@@ -81,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("created administrator {username}");
     }
 
-    let seed_only = std::env::args().any(|a| a == "--seed-example");
+    let seed_only = args.iter().any(|a| a == "--seed-example");
     let seed_on_start = matches!(
         std::env::var("RFWT_SEED_EXAMPLE").ok().as_deref(),
         Some("1" | "true" | "yes")
@@ -107,68 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         files_dir: PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
     };
-
-    let routes = generate_route_list(App);
-    let state = ServerState {
-        leptos: leptos_options.clone(),
-        app: app.clone(),
-    };
-
-    let fallback_app = app.clone();
-    let router = Router::new()
-        // Headroom over the file limit for the other form fields and multipart framing.
-        .route(
-            "/upload",
-            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
-        )
-        .route("/files/{id}", get(evidence_file))
-        .route("/files/{id}/download", get(evidence_download))
-        .route("/brand/logo", get(brand_logo_file))
-        .route("/favicon.ico", get(favicon))
-        .route("/favicon.svg", get(favicon))
-        .route(
-            "/admin/brand/logo",
-            post(brand_logo_upload).layer(DefaultBodyLimit::max(MAX_LOGO_BYTES + 64 * 1024)),
-        )
-        .route(
-            "/engagements/{id}/checklist/csv",
-            get(engagement_checklist_csv),
-        )
-        .route("/checklists/{id}/csv", get(template_csv))
-        .route("/engagements/{id}/activity/csv", get(activity_csv))
-        .route("/engagements/{id}/oplog/csv", get(oplog_csv))
-        .route("/engagements/{id}/report.md", get(report_markdown))
-        .route("/engagements/{id}/export.json", get(export_json))
-        .merge(api_routes::router())
-        .leptos_routes_with_context(
-            &state,
-            routes,
-            move || {
-                provide_context(app.clone());
-                // Per-request nonce for the page CSP (see backend::security).
-                leptos::nonce::provide_nonce();
-            },
-            {
-                let leptos_options = leptos_options.clone();
-                move || shell(leptos_options.clone())
-            },
-        )
-        // Unknown URLs render the app's not-found page: same context and nonce.
-        .fallback(leptos_axum::file_and_error_handler_with_context::<
-            ServerState,
-            _,
-        >(
-            {
-                let app = fallback_app;
-                move || {
-                    provide_context(app.clone());
-                    leptos::nonce::provide_nonce();
-                }
-            },
-            shell,
-        ))
-        .layer(axum::middleware::from_fn(security_headers))
-        .with_state(state);
+    let router = rfwt_server::router(leptos_options, app);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("listening on http://{addr}");
@@ -176,630 +133,683 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Baseline security headers on every response. Pages set their own nonce CSP;
-/// anything else (server functions, files, CSV) gets a deny-all policy.
-async fn security_headers(
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let mut response = next.run(request).await;
-    let h = response.headers_mut();
-    for (name, value) in [
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::X_FRAME_OPTIONS, "DENY"),
-        (header::REFERRER_POLICY, "no-referrer"),
-        (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
-        (
-            header::HeaderName::from_static("cross-origin-opener-policy"),
-            "same-origin",
-        ),
-        (
-            header::HeaderName::from_static("permissions-policy"),
-            "camera=(), microphone=(), geolocation=()",
-        ),
-    ] {
-        h.entry(name).or_insert(HeaderValue::from_static(value));
-    }
-    h.entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static(
-            "default-src 'none'; frame-ancestors 'none'",
-        ));
-    response
-}
-
-/// `POST /upload`: multipart screenshot upload from a finding or a checklist item.
-/// Redirects back with `?upload=<code>` so the page can show the outcome.
-async fn upload(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    mut form: Multipart,
-) -> Response {
-    let app = &state.app;
-    let Ok(Some(user)) = user_from_headers(&app.pool, &headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-
-    let (mut finding_id, mut item_id, mut title, mut original_name, mut bytes) =
-        (None, None, String::new(), String::new(), None);
-    loop {
-        match form.next_field().await {
-            Ok(Some(field)) => match field.name() {
-                Some("finding_id") => {
-                    finding_id = field.text().await.ok().and_then(|v| v.parse::<i64>().ok())
-                }
-                Some("checklist_item_id") => {
-                    item_id = field.text().await.ok().and_then(|v| v.parse::<i64>().ok())
-                }
-                Some("title") => title = field.text().await.unwrap_or_default(),
-                Some("file") => {
-                    original_name = field.file_name().unwrap_or_default().to_owned();
-                    match field.bytes().await {
-                        Ok(b) => bytes = Some(b),
-                        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-                    }
-                }
-                // `id` (the engagement) is ignored: it is derived from the owner.
-                _ => {}
-            },
-            Ok(None) => break,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+/// The workspace folder: the first argument that is not a flag (or a flag's value).
+fn dir_arg(args: &[String]) -> Result<&Path, Box<dyn std::error::Error>> {
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+        } else if a == "--port" {
+            skip_next = true;
+        } else if !a.starts_with("--") {
+            return Ok(Path::new(a));
         }
     }
-    let owner = match (finding_id, item_id) {
-        (Some(f), None) => EvidenceOwner::Finding(f),
-        (None, Some(i)) => EvidenceOwner::ChecklistItem(i),
-        _ => return StatusCode::BAD_REQUEST.into_response(),
-    };
+    Err(format!("missing workspace folder\n\n{USAGE}").into())
+}
 
-    // Authorize against the owner's real engagement, never a client-supplied ID.
-    let engagement_id = match owner_engagement(&app.pool, owner).await {
-        Ok(id) => id,
-        Err(e) => return (e.status(), e.to_string()).into_response(),
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// `init <dir> [--port N] [--mode hub]`, or
+/// `init <dir> --from <issue package> [--as <username>] [--port N]`.
+async fn init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = dir_arg(args)?;
+    let port = match flag_value(args, "--port") {
+        Some(p) => p.parse().map_err(|_| format!("invalid port {p}"))?,
+        None => DEFAULT_PORT,
     };
-    let back = |code: &str| {
-        let page = match owner {
-            EvidenceOwner::Finding(f) => {
-                format!("/engagements/{engagement_id}/findings/{f}?upload={code}")
-            }
-            // Reopen the same checklist item on return.
-            EvidenceOwner::ChecklistItem(i) => {
-                format!("/engagements/{engagement_id}/checklist?item={i}&upload={code}")
-            }
-        };
-        Redirect::to(&page).into_response()
-    };
-    match authorize(&app.pool, &user, engagement_id, Need::Contribute).await {
-        Ok(_) => {}
-        Err(AppError::Forbidden) => return back("denied"),
-        Err(e) => return (e.status(), e.to_string()).into_response(),
+    if let Some(file) = flag_value(args, "--from") {
+        return init_field(dir, port, file, flag_value(args, "--as")).await;
     }
-
-    let bytes = bytes.unwrap_or_default();
-    let result = store_screenshot(
-        &app.pool,
-        &app.files_dir,
-        engagement_id,
-        owner,
-        user.id,
-        &title,
-        &original_name,
-        &bytes,
-    )
-    .await;
-    if let Ok(saved) = &result {
-        let owner_label = activity::owner_label(&app.pool, owner)
-            .await
-            .unwrap_or_default();
-        let summary =
-            activity::describe_evidence("screenshot", title.trim(), &owner_label, &saved.sha256);
-        let (action, verb) = if saved.reused {
-            ("evidence.linked", "Linked existing")
-        } else {
-            ("evidence.added", "Uploaded")
-        };
-        let _ = activity::record(
-            &app.pool,
-            engagement_id,
-            &user,
-            action,
-            format!("{verb} {summary}"),
-        )
-        .await;
+    let mode = match flag_value(args, "--mode") {
+        Some(m) => Mode::from_key(m).ok_or_else(|| format!("unknown mode {m}"))?,
+        None => Mode::Hub,
+    };
+    if mode == Mode::Field {
+        return Err("a field workspace is created from the PM's issue package: \
+                    rfwt-server init <dir> --from <file>"
+            .into());
     }
-    back(match result {
-        Ok(saved) if saved.reused => "linked",
-        Ok(_) => "ok",
-        Err(AppError::Invalid(msg)) => match msg.as_str() {
-            m if m.starts_with("Only ") => "type",
-            m if m.starts_with("File is larger") => "size",
-            m if m.starts_with("Choose a file") => "empty",
-            _ => "title",
-        },
-        Err(_) => "error",
-    })
+    let ws = Workspace::init(dir, mode, port)?;
+    println!(
+        "created {} workspace in {}\nstart it with: rfwt-server open {}",
+        ws.mode.key(),
+        ws.dir.display(),
+        ws.dir.display()
+    );
+    Ok(())
 }
 
-/// A CSV download: UTF-8 with a byte order mark so spreadsheets read non-ASCII correctly.
-fn csv_download(file_name: &str, csv: String) -> Response {
-    // The byte-order mark makes spreadsheet apps read the file as UTF-8.
-    download(
-        "text/csv; charset=utf-8",
-        file_name,
-        format!("\u{feff}{csv}"),
-    )
-}
+/// A pentester's workspace from an issue package: checks the package, asks
+/// the tester to confirm the PM's fingerprint, imports it and sets the
+/// account password. The folder is removed again if anything fails.
+async fn init_field(
+    dir: &Path,
+    port: u16,
+    file: &str,
+    username: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use rfwt_app::backend::package;
 
-/// A private, uncached attachment.
-fn download(content_type: &'static str, file_name: &str, body: String) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
-            (
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&attachment_header(0, file_name))
-                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            ),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-        ],
-        body,
-    )
-        .into_response()
-}
+    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let passphrase = read_passphrase(false)?;
+    let pkg = package::open(&bytes, &passphrase)?;
+    print_manifest(&pkg.id, &pkg.manifest);
+    let choices = package::import::pentesters(&pkg);
+    let username = match (username, choices.as_slice()) {
+        (Some(u), _) => u.to_owned(),
+        (None, [only]) => only.clone(),
+        (None, []) => {
+            return Err(
+                "this engagement has no pentester; ask the PM to add you and issue \
+                        it again"
+                    .into(),
+            );
+        }
+        (None, _) => {
+            return Err(format!(
+                "several pentesters are on this engagement; choose with --as ({})",
+                choices.join(", ")
+            )
+            .into());
+        }
+    };
 
-/// Lowercase file-name slug: letters and digits, words joined by hyphens.
-fn slug(name: &str) -> String {
-    let s: String = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let s = s.split_whitespace().collect::<Vec<_>>().join("-");
-    if s.is_empty() {
-        "checklist".to_owned()
+    let interactive = std::io::stdin().is_terminal();
+    let confirmed = if interactive {
+        println!(
+            "\nAsk the PM to read you the fingerprint of their RFWT (shown on the engagement's \
+             Team page). It must be:\n\n    {}\n",
+            group4(&pkg.manifest.signer.instance_id)
+        );
+        let answer = prompt("Does it match? [y/N] ")?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Err("not created: the package may not come from your PM".into());
+        }
+        true
     } else {
-        s
+        eprintln!(
+            "warning: fingerprint not confirmed (no terminal); compare {} with the PM",
+            pkg.manifest.signer.instance_id
+        );
+        false
+    };
+
+    let ws = Workspace::init(dir, Mode::Field, port)?;
+    let result = async {
+        let pool = connect_file(&ws.database_file()).await?;
+        let done =
+            package::import::import_issue(&pool, &ws.files_dir(), &pkg, &username, confirmed)
+                .await?;
+        println!(
+            "Imported \"{}\" for {}.",
+            pkg.manifest.engagement_name, done.username
+        );
+        if interactive {
+            set_field_password(&pool, done.user_id, &done.username).await?;
+        }
+        pool.close().await;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&ws.dir);
+        return Err(e);
+    }
+    println!(
+        "created field workspace in {}\nstart it with: rfwt-server open {}",
+        ws.dir.display(),
+        ws.dir.display()
+    );
+    Ok(())
+}
+
+/// Asks for the field account's password until a valid one is given.
+async fn set_field_password(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    username: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Choose the password for {username} on this machine.");
+    loop {
+        let password = prompt_hidden("Password (12+ characters): ")?;
+        if prompt_hidden("Repeat password: ")? != password {
+            eprintln!("Passwords do not match.");
+            continue;
+        }
+        match rfwt_app::backend::auth::activate_local_account(pool, user_id, password).await {
+            Ok(()) => return Ok(()),
+            Err(rfwt_app::backend::AppError::Invalid(msg)) => eprintln!("{msg}"),
+            Err(e) => return Err(e.to_string().into()),
+        }
     }
 }
 
-/// `GET /engagements/{id}/checklist/csv`: checklist results, for members only.
-async fn engagement_checklist_csv(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    let result = async {
-        let app = &state.app;
-        let user = user_from_headers(&app.pool, &headers)
-            .await?
-            .ok_or(AppError::Unauthorized)?;
-        authorize(&app.pool, &user, id, Need::Read).await?;
-        let (name,): (String,) = sqlx::query_as("SELECT name FROM engagements WHERE id = ?")
-            .bind(id)
-            .fetch_one(&app.pool)
-            .await?;
-        let csv = checklists::engagement_csv(&app.pool, id).await?;
-        activity::record(
-            &app.pool,
-            id,
-            &user,
-            "export.checklist",
-            "Exported the checklist results (CSV)",
+/// `open <dir> [--no-browser]`
+async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let ws = Workspace::load(dir_arg(args)?)?;
+    workspace::check_listen_override(std::env::var("LEPTOS_SITE_ADDR").ok().as_deref())?;
+    if let Some(warning) = ws.permission_warning() {
+        eprintln!("{warning}");
+    }
+
+    let mut leptos_options = get_configuration(None)?.leptos_options;
+    leptos_options.site_addr = ws.listen_addr();
+    let pkg = Path::new(&*leptos_options.site_root).join(&*leptos_options.site_pkg_dir);
+    if !pkg.is_dir() && !rfwt_server::has_embedded_site() {
+        return Err(format!(
+            "site files not found at {}. Use a release binary that embeds them, \
+             or set LEPTOS_SITE_ROOT to the built site folder.",
+            pkg.display()
         )
+        .into());
+    }
+
+    let pool = connect_file(&ws.database_file()).await?;
+    let (users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(&pool)
         .await?;
-        Ok::<_, AppError>(csv_download(&format!("{}-checklist.csv", slug(&name)), csv))
-    }
-    .await;
-    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
-}
-
-/// `GET /engagements/{id}/activity/csv`: the activity log, for members only.
-/// The export itself is logged.
-async fn activity_csv(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    let result = async {
-        let app = &state.app;
-        let user = user_from_headers(&app.pool, &headers)
-            .await?
-            .ok_or(AppError::Unauthorized)?;
-        authorize(&app.pool, &user, id, Need::Read).await?;
-        let (name,): (String,) = sqlx::query_as("SELECT name FROM engagements WHERE id = ?")
-            .bind(id)
-            .fetch_one(&app.pool)
-            .await?;
-        activity::record(
-            &app.pool,
-            id,
-            &user,
-            "export.activity",
-            "Exported the activity log (CSV)",
-        )
-        .await?;
-        let csv = activity::csv(&app.pool, id).await?;
-        Ok::<_, AppError>(csv_download(&format!("{}-activity.csv", slug(&name)), csv))
-    }
-    .await;
-    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
-}
-
-/// `GET /engagements/{id}/report.md`: a Markdown report draft, for members.
-async fn report_markdown(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    export(&state, &headers, id, Export::Markdown).await
-}
-
-/// `GET /engagements/{id}/export.json`: everything a report is built from.
-async fn export_json(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    export(&state, &headers, id, Export::Json).await
-}
-
-enum Export {
-    Json,
-    Markdown,
-}
-
-/// Engagement exports for members. Both include evidence, so both are logged.
-async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Export) -> Response {
-    let result = async {
-        let app = &state.app;
-        let user = user_from_headers(&app.pool, headers)
-            .await?
-            .ok_or(AppError::Unauthorized)?;
-        authorize(&app.pool, &user, id, Need::Read).await?;
-        let data = report::collect(&app.pool, id).await?;
-        let name = slug(&data.engagement.name);
-        let (action, summary, response) = match format {
-            Export::Json => (
-                "export.json",
-                "Exported the engagement (JSON)",
-                download(
-                    "application/json",
-                    &format!("{name}-export.json"),
-                    report::json(&data)?,
-                ),
-            ),
-            Export::Markdown => (
-                "export.report",
-                "Exported a report draft (Markdown)",
-                download(
-                    "text/markdown; charset=utf-8",
-                    &format!("{name}-report.md"),
-                    report::markdown(&data),
-                ),
-            ),
-        };
-        activity::record(&app.pool, id, &user, action, summary).await?;
-        Ok::<_, AppError>(response)
-    }
-    .await;
-    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
-}
-
-/// `GET /engagements/{id}/oplog/csv`: the operation log, for members only.
-async fn oplog_csv(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    let result = async {
-        let app = &state.app;
-        let user = user_from_headers(&app.pool, &headers)
-            .await?
-            .ok_or(AppError::Unauthorized)?;
-        authorize(&app.pool, &user, id, Need::Read).await?;
-        let (name,): (String,) = sqlx::query_as("SELECT name FROM engagements WHERE id = ?")
-            .bind(id)
-            .fetch_one(&app.pool)
-            .await?;
-        activity::record(
-            &app.pool,
-            id,
-            &user,
-            "export.oplog",
-            "Exported the operation log (CSV)",
-        )
-        .await?;
-        let csv = rfwt_app::backend::oplog::csv(&app.pool, id).await?;
-        Ok::<_, AppError>(csv_download(
-            &format!("{}-operation-log.csv", slug(&name)),
-            csv,
-        ))
-    }
-    .await;
-    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
-}
-
-/// `GET /checklists/{id}/csv`: a checklist template, for any signed-in user.
-async fn template_csv(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    let result = async {
-        let app = &state.app;
-        user_from_headers(&app.pool, &headers)
-            .await?
-            .ok_or(AppError::Unauthorized)?;
-        let (name, csv) = checklists::template_csv(&app.pool, id).await?;
-        Ok::<_, AppError>(csv_download(&format!("{}.csv", slug(&name)), csv))
-    }
-    .await;
-    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
-}
-
-/// How a stored file is sent: shown in the browser, or saved under its original name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Disposition {
-    Inline,
-    Download,
-}
-
-/// `GET /brand/logo`: serves the workspace's uploaded company CI logo (if any).
-async fn brand_logo_file(State(state): State<ServerState>) -> Response {
-    serve_brand_logo(&state.app)
+    if users == 0 {
+        create_first_user(&pool).await?;
+    } else if let Some((id, username)) = rfwt_app::backend::auth::account_without_password(&pool)
         .await
-        .unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
-}
-
-async fn serve_brand_logo(app: &AppState) -> Result<Response, AppError> {
-    let row: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT logo_file_name, logo_mime FROM workspace_settings WHERE id = 1")
-            .fetch_optional(&app.pool)
-            .await?;
-    let (Some(file_name), Some(mime)) = row.unwrap_or((None, None)) else {
-        return Err(AppError::NotFound);
-    };
-    if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AppError::NotFound);
-    }
-    let bytes = tokio::fs::read(app.files_dir.join(&file_name)).await?;
-    let mime = HeaderValue::from_str(&mime).map_err(|_| AppError::Internal)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-            (
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("inline; filename=\"brand-logo\""),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
-}
-
-/// `POST /admin/brand/logo`: administrator multipart upload for the company CI logo.
-async fn brand_logo_upload(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    mut multipart: Multipart,
-) -> Response {
-    let app = &state.app;
-    let user = match user_from_headers(&app.pool, &headers).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return Redirect::to("/login").into_response(),
-        Err(e) => return (e.status(), e.to_string()).into_response(),
-    };
-    if !user.is_admin {
-        return Redirect::to("/admin/customization?logo=denied").into_response();
-    }
-    let mut bytes = None;
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) if field.name() == Some("file") => {
-                let data = match field.bytes().await {
-                    Ok(d) => d,
-                    Err(_) => {
-                        return Redirect::to("/admin/customization?logo=size").into_response();
-                    }
-                };
-                if data.len() > MAX_LOGO_BYTES {
-                    return Redirect::to("/admin/customization?logo=size").into_response();
-                }
-                bytes = Some(data.to_vec());
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(_) => return Redirect::to("/admin/customization?logo=error").into_response(),
+        .map_err(|e| e.to_string())?
+    {
+        if !std::io::stdin().is_terminal() {
+            return Err(format!(
+                "{username} has no password yet: run `open` in a terminal once to set it"
+            )
+            .into());
         }
+        set_field_password(&pool, id, &username).await?;
     }
-    let data = bytes.unwrap_or_default();
-    let code = match store_brand_logo(&app.pool, &app.files_dir, &data).await {
-        Ok(()) => "ok",
-        Err(AppError::Invalid(msg)) => {
-            if msg.starts_with("Only ") {
-                "type"
-            } else if msg.starts_with("Logo file is larger") {
-                "size"
-            } else {
-                "empty"
-            }
-        }
-        Err(_) => "error",
+
+    let app = AppState {
+        pool,
+        files_dir: ws.files_dir(),
     };
-    Redirect::to(&format!("/admin/customization?logo={code}")).into_response()
-}
-
-/// `GET /files/{id}`: a stored screenshot, for members of its engagement only.
-async fn evidence_file(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    file_response(&state.app, &headers, id, Disposition::Inline).await
-}
-
-/// `GET /files/{id}/download`: the same file, saved under the uploader's file name.
-async fn evidence_download(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    file_response(&state.app, &headers, id, Disposition::Download).await
-}
-
-async fn file_response(
-    app: &AppState,
-    headers: &HeaderMap,
-    id: i64,
-    disposition: Disposition,
-) -> Response {
-    match serve_file(app, headers, id, disposition).await {
-        Ok(response) => response,
-        Err(e) => (e.status(), e.to_string()).into_response(),
+    let router = rfwt_server::router(leptos_options, app);
+    let listener = tokio::net::TcpListener::bind(ws.listen_addr()).await?;
+    let addr = listener.local_addr()?;
+    // Belt and braces: never serve a local workspace off loopback.
+    if !addr.ip().is_loopback() {
+        return Err(format!("refusing to serve a local workspace on {addr}").into());
     }
-}
-
-/// `Content-Disposition` for a download: an ASCII fallback name plus the
-/// original (already display-safe) name, percent-encoded per RFC 6266 / 5987.
-fn attachment_header(id: i64, original: &str) -> String {
-    let fallback: String = original
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let fallback = if fallback.trim_matches('_').is_empty() {
-        format!("evidence-{id}")
-    } else {
-        fallback
-    };
-    let encoded: String = original
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect();
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
-}
-
-async fn serve_file(
-    app: &AppState,
-    headers: &HeaderMap,
-    id: i64,
-    disposition: Disposition,
-) -> Result<Response, AppError> {
-    let user = user_from_headers(&app.pool, headers)
-        .await?
-        .ok_or(AppError::Unauthorized)?;
-    let (engagement_id, file_name, mime, original): (
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT engagement_id, file_name, mime, original_name FROM evidence WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_one(&app.pool)
-    .await?;
-    authorize(&app.pool, &user, engagement_id, Need::Read).await?;
-
-    let (Some(file_name), Some(mime)) = (file_name, mime) else {
-        return Err(AppError::NotFound);
-    };
-    // Stored names are server-generated hex; anything else is never opened.
-    if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AppError::NotFound);
+    let url = format!("http://{addr}/");
+    println!(
+        "{} workspace {}\nlistening on {url} (this machine only); stop with Ctrl-C",
+        ws.mode.key(),
+        ws.dir.display()
+    );
+    if !args.iter().any(|a| a == "--no-browser") {
+        open_browser(&url);
     }
-    if disposition == Disposition::Download {
-        let label = activity::evidence_label(&app.pool, id).await?;
-        activity::record(
-            &app.pool,
-            engagement_id,
-            &user,
-            "evidence.downloaded",
-            format!("Downloaded {label}"),
+    axum::serve(listener, router.into_make_service()).await?;
+    Ok(())
+}
+
+/// `wipe <dir> [--force]`: overwrite and delete a local workspace once its
+/// work is with the PM. Refuses while the workspace is running, and without
+/// `--force` while an engagement in it has no final return (or for a hub).
+/// Always asks for the folder name on the terminal.
+async fn wipe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let ws = Workspace::load(dir_arg(args)?)?;
+    let force = args.iter().any(|a| a == "--force");
+    if ws.in_use() {
+        return Err(format!(
+            "port {} is in use: stop `rfwt-server open` for this workspace first",
+            ws.port
         )
-        .await?;
+        .into());
     }
-    let bytes = tokio::fs::read(app.files_dir.join(&file_name)).await?;
-    let mime = HeaderValue::from_str(&mime).map_err(|_| AppError::Internal)?;
-    let content_disposition = match disposition {
-        Disposition::Inline => format!("inline; filename=\"evidence-{id}\""),
-        Disposition::Download => attachment_header(id, original.as_deref().unwrap_or_default()),
-    };
-
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-            (
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_str(&content_disposition).map_err(|_| AppError::Internal)?,
-            ),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("default-src 'none'; sandbox"),
-            ),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store"),
-            ),
-        ],
-        Body::from(bytes),
+    let pool = connect_file(&ws.database_file()).await?;
+    let blockers = workspace::wipe_blockers(&pool, ws.mode).await?;
+    let summary: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT e.name,
+                (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = e.id),
+                (SELECT COUNT(*) FROM evidence v WHERE v.engagement_id = e.id)
+         FROM engagements e WHERE e.deleted_at IS NULL ORDER BY e.id",
     )
-        .into_response())
+    .fetch_all(&pool)
+    .await?;
+    pool.close().await;
+
+    println!("{} workspace {}", ws.mode.key(), ws.dir.display());
+    for (name, findings, evidence) in &summary {
+        println!("  \"{name}\": {findings} findings, {evidence} evidence items");
+    }
+    if !blockers.is_empty() {
+        for b in &blockers {
+            eprintln!("  - {b}");
+        }
+        if !force {
+            return Err(
+                "not wiped. Add --force to wipe anyway; the data cannot be recovered".into(),
+            );
+        }
+        eprintln!("--force: wiping anyway.");
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("wipe asks for confirmation, so run it in a terminal".into());
+    }
+    let name = ws
+        .dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    println!(
+        "This overwrites and deletes the database, its backups and every evidence file \
+         in this folder. It cannot be undone."
+    );
+    if prompt(&format!("Type the folder name ({name}) to wipe it: "))?.trim() != name {
+        return Err("not wiped".into());
+    }
+    let dir = ws.dir.clone();
+    let report = ws.wipe()?;
+    println!(
+        "Wiped {} ({} paths removed).",
+        dir.display(),
+        report.removed.len()
+    );
+    if !report.kept.is_empty() {
+        println!("Left in place (not created by RFWT):");
+        for path in &report.kept {
+            println!("  {}", path.display());
+        }
+    }
+    println!(
+        "Overwriting cannot reach every copy on SSDs or journaling file systems; \
+         full-disk encryption is what protects the deleted data. Delete package \
+         files (.rfwtpkg) you made or received separately."
+    );
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::attachment_header;
+/// `verify [<dir>]`: read-only check of every activity hash chain.
+/// Exits with status 1 if any chain is broken.
+async fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::str::FromStr;
 
-    #[test]
-    fn download_names_are_header_safe() {
-        assert_eq!(
-            attachment_header(7, "login page.png"),
-            "attachment; filename=\"login_page.png\"; filename*=UTF-8''login%20page.png"
-        );
-        // Quotes and non-ASCII never reach the plain filename parameter.
-        let h = attachment_header(7, "a\"b ภาพ.png");
-        assert!(
-            h.starts_with("attachment; filename=\"a_b____.png\"; filename*=UTF-8''a%22b%20%E0%B8")
-        );
-        assert!(axum::http::HeaderValue::from_str(&h).is_ok());
-        assert_eq!(
-            attachment_header(7, ""),
-            "attachment; filename=\"evidence-7\"; filename*=UTF-8''"
+    let options = match args.iter().find(|a| !a.starts_with("--")) {
+        Some(dir) => {
+            SqliteConnectOptions::new().filename(Workspace::load(Path::new(dir))?.database_file())
+        }
+        None => SqliteConnectOptions::from_str(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db"))?,
+    }
+    .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await?;
+    let instance: Option<(String,)> = sqlx::query_as("SELECT id FROM instance")
+        .fetch_optional(&pool)
+        .await
+        .map_err(|_| "this database predates hash chains: start RFWT once to upgrade it")?;
+    if let Some((id,)) = instance {
+        println!("this instance: {id}");
+    }
+    let reports = rfwt_app::backend::activity::verify(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut broken = 0;
+    for r in &reports {
+        let head = r
+            .head
+            .as_ref()
+            .map(|(l, h)| format!("head #{l} {}", &h[..16.min(h.len())]))
+            .unwrap_or_default();
+        let instance = if r.instance_id.is_empty() {
+            "(unsealed)"
+        } else {
+            &r.instance_id
+        };
+        match &r.problem {
+            None => println!(
+                "ok      engagement {} \"{}\", instance {instance}: {} entries, {head}",
+                r.engagement_id, r.engagement_name, r.entries
+            ),
+            Some(p) => {
+                broken += 1;
+                println!(
+                    "BROKEN  engagement {} \"{}\", instance {instance}: {p}",
+                    r.engagement_id, r.engagement_name
+                );
+            }
+        }
+    }
+    println!("{} chains checked, {broken} broken", reports.len());
+    if broken > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `package make|inspect`.
+async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use rfwt_app::backend::package::{self, KdfParams, Kind, collect, history};
+
+    let workspace = flag_value(args, "--workspace")
+        .map(|d| Workspace::load(Path::new(d)))
+        .transpose()?;
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut it = args.iter().skip(1);
+        while let Some(a) = it.next() {
+            if matches!(a.as_str(), "--workspace" | "--kind" | "-o") {
+                it.next();
+            } else if !a.starts_with('-') {
+                out.push(a);
+            }
+        }
+        out
+    };
+
+    match args.first().map(String::as_str) {
+        Some("make") => {
+            let [engagement] = positional[..] else {
+                return Err("usage: package make <engagement> --kind issue|return|final".into());
+            };
+            let kind = match flag_value(args, "--kind") {
+                Some("issue") => Kind::Issue,
+                Some("return") => Kind::Return,
+                Some("final") => Kind::Final,
+                _ => return Err("--kind must be issue, return or final".into()),
+            };
+            let (pool, files_dir) = match &workspace {
+                Some(ws) => (connect_file(&ws.database_file()).await?, ws.files_dir()),
+                None => (
+                    connect(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db")).await?,
+                    PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
+                ),
+            };
+            let found: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, name FROM engagements WHERE CAST(id AS TEXT) = ? OR uuid = ?",
+            )
+            .bind(engagement)
+            .bind(engagement)
+            .fetch_optional(&pool)
+            .await?;
+            let Some((engagement_id, name)) = found else {
+                return Err(format!("no engagement {engagement}").into());
+            };
+            println!(
+                "Engagement {engagement_id} \"{name}\", {} package.",
+                kind.key()
+            );
+            let out = match flag_value(args, "-o") {
+                Some(path) => PathBuf::from(path),
+                None => {
+                    let (stamp,): (String,) =
+                        sqlx::query_as("SELECT strftime('%Y%m%d-%H%M%S', 'now')")
+                            .fetch_one(&pool)
+                            .await?;
+                    PathBuf::from(format!(
+                        "rfwt-{engagement_id}-{}-{stamp}.{}",
+                        kind.key(),
+                        package::EXTENSION
+                    ))
+                }
+            };
+            // Claimed before the package is recorded, so a bad path costs nothing.
+            let mut file = create_private(&out)?;
+            let passphrase = read_passphrase(true)?;
+            let built = async {
+                let built = collect::make(
+                    &pool,
+                    &files_dir,
+                    engagement_id,
+                    kind,
+                    &passphrase,
+                    KdfParams::RECOMMENDED,
+                )
+                .await?;
+                file.write_all(&built.file)?;
+                file.sync_all()?;
+                Ok::<_, Box<dyn std::error::Error>>(built)
+            }
+            .await
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&out);
+            })?;
+            println!("Wrote {} ({} bytes).", out.display(), built.file.len());
+            print_manifest(&built.id, &built.manifest);
+            println!(
+                "Send the passphrase separately from the file, and have the receiver \
+                 compare the signer fingerprint with you by phone or in person."
+            );
+            Ok(())
+        }
+        Some("inspect") => {
+            let [file] = positional[..] else {
+                return Err("usage: package inspect <file> [--workspace <dir>]".into());
+            };
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let passphrase = read_passphrase(false)?;
+            let opened = package::open(&bytes, &passphrase)?;
+            print_manifest(&opened.id, &opened.manifest);
+            let c = &opened.contents;
+            println!(
+                "contents:     {} findings, {} evidence ({} files), {} checklist items, \
+                 {} log entries, {} activity entries, {} templates",
+                c.findings.len(),
+                c.evidence.len(),
+                c.blobs.len(),
+                c.checklist.len(),
+                c.oplog.len(),
+                c.activity.len(),
+                c.library.len()
+            );
+            if let Some(ws) = &workspace {
+                // Opened as `open` does (a new workspace gets its database and
+                // identity); the check itself only reads.
+                let pool = connect_file(&ws.database_file()).await?;
+                let mut conn = pool.acquire().await?;
+                let report = history::check(&mut conn, &opened).await?;
+                match &report.signer {
+                    history::SignerStatus::New => println!(
+                        "signer:       NEW to this workspace; confirm the fingerprint with the sender"
+                    ),
+                    history::SignerStatus::Known { label, confirmed } => println!(
+                        "signer:       known as \"{label}\"{}",
+                        if *confirmed {
+                            ", confirmed"
+                        } else {
+                            ", NOT confirmed"
+                        }
+                    ),
+                }
+                match report.engagement_id {
+                    Some(id) => println!("engagement:   {id} in this workspace"),
+                    None => println!("engagement:   not in this workspace yet"),
+                }
+                for w in &report.warnings {
+                    println!("warning:      {w}");
+                }
+                println!("history:      consistent with this workspace");
+            }
+            Ok(())
+        }
+        Some("import") => {
+            let [file] = positional[..] else {
+                return Err("usage: package import <file> [--workspace <dir>]".into());
+            };
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let passphrase = read_passphrase(false)?;
+            let opened = package::open(&bytes, &passphrase)?;
+            print_manifest(&opened.id, &opened.manifest);
+            let (pool, files_dir) = match &workspace {
+                Some(ws) => (connect_file(&ws.database_file()).await?, ws.files_dir()),
+                None => (
+                    connect(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db")).await?,
+                    PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
+                ),
+            };
+            let applied = match package::import::apply(&pool, &files_dir, &opened, false).await {
+                Err(package::PackageError::Unconfirmed(id)) => {
+                    if !std::io::stdin().is_terminal() {
+                        return Err(format!(
+                            "first package from {id}: run this in a terminal to confirm its \
+                             fingerprint"
+                        )
+                        .into());
+                    }
+                    println!(
+                        "\nFirst package from this RFWT. Ask the sender to read you their \
+                         fingerprint (shown on the engagement's Team page). It must be:\n\n    {}\n",
+                        group4(&id)
+                    );
+                    let answer = prompt("Does it match? [y/N] ")?;
+                    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                        return Err("not imported".into());
+                    }
+                    package::import::apply(&pool, &files_dir, &opened, true).await?
+                }
+                other => other?,
+            };
+            println!(
+                "Imported {} package #{} into engagement {}: {}",
+                applied.kind.key(),
+                applied.seq,
+                applied.engagement_id,
+                applied.changes
+            );
+            for w in &applied.changes.warnings {
+                println!("warning: {w}");
+            }
+            Ok(())
+        }
+        _ => Err("usage: package make|inspect|import (see rfwt-server help)".into()),
+    }
+}
+
+fn print_manifest(id: &str, m: &rfwt_app::backend::package::Manifest) {
+    println!("package:      {id}");
+    println!(
+        "engagement:   \"{}\" ({})",
+        m.engagement_name, m.engagement_uuid
+    );
+    println!("kind:         {}, #{}", m.kind.key(), m.seq);
+    if let Some(parent) = &m.parent_id {
+        println!("follows:      {parent}");
+    }
+    println!("signer:       {}", group4(&m.signer.instance_id));
+    println!("created:      {} by RFWT {}", m.created_at, m.app_version);
+}
+
+/// "0a1b2c3d..." as "0a1b 2c3d ...", easier to read aloud.
+fn group4(s: &str) -> String {
+    s.as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Terminal: hidden prompt (twice when choosing one). Otherwise one line of stdin.
+fn read_passphrase(choose: bool) -> Result<String, Box<dyn std::error::Error>> {
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    if !choose {
+        return Ok(prompt_hidden("Passphrase: ")?);
+    }
+    loop {
+        let p = prompt_hidden("Choose a passphrase (12+ characters): ")?;
+        if p.chars().count() < rfwt_app::backend::package::crypto::MIN_PASSPHRASE {
+            eprintln!("Too short.");
+            continue;
+        }
+        if prompt_hidden("Repeat passphrase: ")? == p {
+            return Ok(p);
+        }
+        eprintln!("Passphrases do not match.");
+    }
+}
+
+/// Refuses to overwrite; readable by the owner only.
+fn create_private(path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+/// First start of a workspace: ask for the account on the terminal, so the
+/// password never lands in an environment variable or shell history.
+async fn create_first_user(pool: &sqlx::SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            "this workspace has no account yet: run `open` in a terminal once to create it".into(),
         );
     }
+    println!("New workspace: create your account.");
+    let username = prompt("Username: ")?;
+    loop {
+        let password = prompt_hidden("Password (12+ characters): ")?;
+        if prompt_hidden("Repeat password: ")? != password {
+            eprintln!("Passwords do not match.");
+            continue;
+        }
+        match bootstrap_admin(pool, &username, password).await {
+            Ok(_) => {
+                println!("Account {username} created.");
+                return Ok(());
+            }
+            // Bad username or weak password: say why and ask again.
+            Err(rfwt_app::backend::AppError::Invalid(msg)) => eprintln!("{msg}"),
+            Err(e) => return Err(e.to_string().into()),
+        }
+    }
+}
+
+fn prompt(label: &str) -> std::io::Result<String> {
+    print!("{label}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Reads a line with terminal echo off (via `stty`, present on every Linux
+/// and macOS system), restoring echo afterwards.
+fn prompt_hidden(label: &str) -> std::io::Result<String> {
+    let stty = |arg: &str| {
+        std::process::Command::new("stty")
+            .arg(arg)
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let hidden = cfg!(unix) && stty("-echo");
+    let line = prompt(label);
+    if hidden {
+        stty("echo");
+        println!();
+    }
+    line
+}
+
+/// Best effort; the URL is printed either way.
+fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }

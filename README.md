@@ -26,7 +26,7 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 ### Methodology and records
 - Checklists copied from templates (OWASP WSTG, OWASP API Security Top 10 2023, OWASP MASVS v2, internal network and others), with a status per item (not started, no issue, finding, N/A), notes and comments. Editing a template never changes an engagement that already copied it.
 - Operation log (oplog): UTC time, operator, source, destination, user context, tool, command, output and a linked finding, to rebuild the timeline and deconflict with the client's defenders.
-- Append-only activity log per engagement, enforced by the database, as the chain-of-custody record. Exportable as CSV.
+- Append-only activity log per engagement, enforced by the database and hash-chained (`rfwt-server verify` recomputes the chains), as the chain-of-custody record. Exportable as CSV.
 
 ### Reporting and AI tooling
 - Export an engagement as structured JSON or as a Markdown report draft.
@@ -89,6 +89,8 @@ To populate an example engagement (`OSCP-A (Example)`) with targets, checklists,
 - **On startup:** set `RFWT_SEED_EXAMPLE=1` (idempotent; skips if already present).
 - **One-off CLI:** run `rfwt-server --seed-example` (or `cargo run -p rfwt-server --no-default-features -- --seed-example`).
 
+To run on one machine with no server (for example a Kali laptop), use a local workspace: `rfwt-server init <dir>` once, then `rfwt-server open <dir>`. See [docs/deployment.md](docs/deployment.md#local-workspace-no-server). A PM can hand an engagement to a pentester who works offline: the Team page downloads an encrypted, signed issue package, and `rfwt-server init <dir> --from <file>` turns it into the pentester's workspace. The pentester sends signed return packages back daily, and the PM imports and reviews them on the same page ([details](docs/deployment.md#field-workspace-pentester)).
+
 Checks that CI runs on every pull request:
 
 ```sh
@@ -104,7 +106,9 @@ cargo deny --locked check
 
 ## Documentation
 
-- [docs/deployment.md](docs/deployment.md): building, settings, TLS and backups.
+- [docs/deployment.md](docs/deployment.md): building, settings, TLS, backups, and running as a local workspace with no server.
+- [docs/field-mode.md](docs/field-mode.md): PM and pentester runbooks for engagements with no server, threat model and guarantees.
+- [docs/offline-field-mode-design.md](docs/offline-field-mode-design.md): design for engagements that forbid servers (PM and pentesters on local machines).
 - [docs/adr/](docs/adr/): architecture decision records.
 - [docs/redesign-system-design.md](docs/redesign-system-design.md): UI page anatomy and component contract.
 - [PRODUCT.md](PRODUCT.md) and [DESIGN.md](DESIGN.md): product context and the visual design system.

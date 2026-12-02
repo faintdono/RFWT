@@ -1,5 +1,6 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
+use leptos_router::hooks::use_query_map;
 
 use super::{
     Avatar, ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
@@ -48,7 +49,13 @@ pub fn MembersPage() -> impl IntoView {
                         (Err(err), _) | (_, Err(err)) => return error_view(err),
                     };
                     let eid = e.id;
-                    let manage = e.role.can_manage();
+                    // A field copy's team is managed on the PM's RFWT.
+                    let manage = e.role.can_manage() && e.managed_by.is_none();
+                    // The handoff panel: PMs on the PM's RFWT issue and take
+                    // returns; on a field copy the pentester sends returns.
+                    let field = e.managed_by.is_some();
+                    let handoff_panel = (manage || (field && e.role.can_contribute()))
+                        .then(|| view! { <OfflineHandoff engagement=eid field=field state=e.handoff.clone()/> });
                     let member_total = members.len();
                     view! {
                         <Title text=format!("Team | {} | RFWT", e.name)/>
@@ -184,6 +191,7 @@ pub fn MembersPage() -> impl IntoView {
                                 </tbody>
                             </table>
                         </div>
+                        {handoff_panel}
                     }
                         .into_any()
                 })
@@ -201,6 +209,303 @@ pub fn MembersPage() -> impl IntoView {
             </Suspense>
         </Modal>
     }
+}
+
+/// Outcome of `POST /engagements/{id}/package`, from its `?package=` redirect.
+fn package_message(code: &str) -> Option<&'static str> {
+    match code {
+        "short" => Some("Use a passphrase of at least 12 characters."),
+        "mismatch" => Some("The passphrases do not match."),
+        "no-pentester" => Some("Add a pentester to the team first: the package is opened as them."),
+        "error" => Some("Could not make the package. The server log has details."),
+        _ => None,
+    }
+}
+
+/// Outcome of `POST /engagements/{id}/package/import`, from its `?import=`
+/// redirect: `Ok` for success, `Err` for a problem.
+fn import_message(code: &str) -> Option<Result<&'static str, &'static str>> {
+    Some(match code {
+        "ok" => Ok("Package imported. The history below shows what it changed."),
+        "confirm" => Err(
+            "This is the first package from that RFWT. Check the fingerprint \
+                          below with the sender, then choose the file again and import.",
+        ),
+        "passphrase" => Err("Wrong passphrase, or the file is damaged."),
+        "format" => Err("This is not an RFWT package, or it comes from a newer RFWT."),
+        "tampered" => Err("The package failed its signature or integrity check. \
+                           Do not use it; ask the sender for a new one."),
+        "other-engagement" => Err("This package belongs to a different engagement."),
+        "rejected" => Err(
+            "The package was refused: it was imported already, is older than \
+                           one imported before, comes from an RFWT this engagement does not \
+                           take packages from, or the handoff has finished.",
+        ),
+        "invalid" => Err("The package contents are not valid. The server log has details."),
+        "too-large" => Err("The file is too large to import here."),
+        "no-file" => Err("Choose a package file."),
+        "error" => Err("Could not import the package. The server log has details."),
+        _ => return None,
+    })
+}
+
+/// A fingerprint from the URL, only if it looks like one.
+fn fingerprint_param(fp: &str) -> Option<String> {
+    (fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit())).then(|| fp.to_ascii_lowercase())
+}
+
+/// Offline handoff. On the PM's RFWT (`field` false) a PM issues the
+/// engagement to an offline pentester and imports their returns; on a field
+/// copy the pentester sends returns and imports the PM's updates. The forms
+/// post to the server, which answers with the package file or a redirect.
+#[component]
+fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl IntoView {
+    let query = use_query_map();
+    let fingerprint = Resource::new(|| (), |_| instance_fingerprint());
+    let history = Resource::new(move || engagement, list_packages);
+    let message = move || {
+        query
+            .with(|q| q.get("package"))
+            .and_then(|c| package_message(&c))
+    };
+    let import_status = move || {
+        query
+            .with(|q| q.get("import"))
+            .and_then(|c| import_message(&c))
+            .map(|r| match r {
+                Ok(m) => view! { <p class="form-ok" role="status">{m}</p> }.into_any(),
+                Err(m) => view! { <p class="form-error" role="alert">{m}</p> }.into_any(),
+            })
+    };
+    // Set after "?import=confirm": the sender's fingerprint, sent back with
+    // the next attempt as the user's confirmation.
+    let confirm = move || {
+        query.with(|q| {
+            (q.get("import").as_deref() == Some("confirm"))
+                .then(|| q.get("fp").and_then(|f| fingerprint_param(&f)))
+                .flatten()
+        })
+    };
+    let returned = state.as_deref() == Some("returned");
+    let (intro, send_title, import_title) = if field {
+        (
+            "This is a field copy of an engagement managed on the PM's RFWT. Send your \
+             work back as a return package; each one holds everything so far, so a \
+             missed day is no problem. The PM's updates (review notes, scope, team) \
+             come back as an issue package to import here.",
+            "Send to the PM",
+            "Import an update from the PM",
+        )
+    } else {
+        (
+            "For engagements where testing happens on a machine that cannot reach this \
+             RFWT. The issue package holds this engagement, its team, checklist, \
+             evidence and the finding library, encrypted with the passphrase. The \
+             pentester opens it with rfwt-server init <folder> --from <file>, and sends \
+             their work back as return packages to import here.",
+            "Issue to a pentester",
+            "Import a return",
+        )
+    };
+    let can_send = !(field && returned);
+    let can_import = field || matches!(state.as_deref(), Some("issued" | "in_review"));
+    view! {
+        <section class="section panel-static handoff" aria-labelledby="handoff-heading">
+            <div class="section-head">
+                <div>
+                    <h2 id="handoff-heading">"Offline handoff"</h2>
+                    <p class="muted">{intro}</p>
+                </div>
+            </div>
+            <p class="handoff-fingerprint">
+                "Fingerprint of this RFWT, for the other side to confirm: "
+                <Suspense fallback=|| view! { <span class="muted">"…"</span> }>
+                    {move || Suspend::new(async move {
+                        fingerprint
+                            .await
+                            .map(|f| view! { <span class="mono">{group4(&f)}</span> }.into_any())
+                            .unwrap_or_else(|e| view! { <span class="muted">{err_text(&e)}</span> }.into_any())
+                    })}
+                </Suspense>
+            </p>
+            {(field && returned)
+                .then(|| {
+                    view! {
+                        <p class="handoff-note handoff-state" role="status">
+                            "The final return was sent, so this copy is read-only. If the PM \
+                             reopens the engagement, import their update to carry on. When the \
+                             PM confirms they imported it, stop RFWT and remove this copy with \
+                             rfwt-server wipe <folder>."
+                        </p>
+                    }
+                })}
+            {(!field && returned)
+                .then(|| {
+                    view! {
+                        <p class="handoff-note handoff-state" role="status">
+                            "The pentester sent their final return, and the findings are now \
+                             owned here. Tell them it arrived, so they can wipe their copy. Set \
+                             the engagement to closed when reporting is done to make it \
+                             read-only, or issue a new package to hand it back."
+                        </p>
+                    }
+                })}
+            {can_send
+                .then(|| {
+                    view! {
+                        <h3 class="handoff-title">{send_title}</h3>
+                        {move || message().map(|m| view! { <p class="form-error" role="alert">{m}</p> })}
+                        <form method="post" action=format!("/engagements/{engagement}/package") class="handoff-form">
+                            <div class="form-grid">
+                                <div class="field">
+                                    <label for="handoff-pass">"Passphrase"</label>
+                                    <input
+                                        id="handoff-pass"
+                                        name="passphrase"
+                                        type="password"
+                                        required
+                                        minlength="12"
+                                        autocomplete="new-password"
+                                    />
+                                </div>
+                                <div class="field">
+                                    <label for="handoff-repeat">"Repeat passphrase"</label>
+                                    <input
+                                        id="handoff-repeat"
+                                        name="repeat"
+                                        type="password"
+                                        required
+                                        minlength="12"
+                                        autocomplete="new-password"
+                                    />
+                                </div>
+                            </div>
+                            {field
+                                .then(|| {
+                                    view! {
+                                        <div class="field checkbox">
+                                            <input id="handoff-final" type="checkbox" name="kind" value="final"/>
+                                            <label for="handoff-final">
+                                                "Final return: testing is finished. This copy becomes read-only."
+                                            </label>
+                                        </div>
+                                    }
+                                })}
+                            <p class="muted">
+                                "Send the passphrase by a different channel than the file, and read \
+                                 the fingerprint to the other side when they open it."
+                            </p>
+                            <div class="form-actions">
+                                <button class="btn primary" type="submit">
+                                    {if field { "Download return package" } else { "Download issue package" }}
+                                </button>
+                            </div>
+                        </form>
+                    }
+                })}
+            {can_import
+                .then(|| {
+                    view! {
+                        <h3 class="handoff-title">{import_title}</h3>
+                        {import_status}
+                        {move || {
+                            confirm()
+                                .map(|fp| {
+                                    view! {
+                                        <p class="handoff-fingerprint">
+                                            "Sender's fingerprint: "
+                                            <span class="mono">{group4(&fp)}</span>
+                                        </p>
+                                    }
+                                })
+                        }}
+                        <form
+                            method="post"
+                            action=format!("/engagements/{engagement}/package/import")
+                            enctype="multipart/form-data"
+                            class="handoff-form"
+                        >
+                            {move || confirm().map(|fp| view! { <input type="hidden" name="fingerprint" value=fp/> })}
+                            <div class="form-grid">
+                                <div class="field">
+                                    <label for="import-file">"Package file"</label>
+                                    <input id="import-file" name="file" type="file" accept=".rfwtpkg" required/>
+                                </div>
+                                <div class="field">
+                                    <label for="import-pass">"Passphrase"</label>
+                                    <input
+                                        id="import-pass"
+                                        name="passphrase"
+                                        type="password"
+                                        required
+                                        autocomplete="off"
+                                    />
+                                </div>
+                            </div>
+                            <div class="form-actions">
+                                <button class="btn" type="submit">
+                                    {move || if confirm().is_some() { "Confirm fingerprint and import" } else { "Import package" }}
+                                </button>
+                            </div>
+                        </form>
+                    }
+                })}
+            <Suspense>
+                {move || Suspend::new(async move {
+                    let rows = history.await.unwrap_or_default();
+                    (!rows.is_empty())
+                        .then(|| {
+                            view! {
+                                <h3 class="handoff-title">"Packages"</h3>
+                                <div class="table-wrap" tabindex="0" role="region" aria-label="Packages">
+                                    <table class="data-table">
+                                        <thead>
+                                            <tr>
+                                                <th scope="col">"When"</th>
+                                                <th scope="col">"Package"</th>
+                                                <th scope="col">"From"</th>
+                                                <th scope="col">"Changes"</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {rows
+                                                .into_iter()
+                                                .map(|p| {
+                                                    let what = format!(
+                                                        "{} {} #{}",
+                                                        if p.direction == "out" { "Sent" } else { "Received" },
+                                                        p.kind,
+                                                        p.seq,
+                                                    );
+                                                    let from = p.signer.chars().take(16).collect::<String>();
+                                                    view! {
+                                                        <tr>
+                                                            <td class="mono muted" data-label="When">{p.at.replace('T', " ").replace('Z', "")}</td>
+                                                            <td data-label="Package">{what}</td>
+                                                            <td class="mono muted" data-label="From">{group4(&from)}</td>
+                                                            <td data-label="Changes">{p.note}</td>
+                                                        </tr>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            }
+                        })
+                })}
+            </Suspense>
+        </section>
+    }
+}
+
+/// "0a1b2c3d…" as "0a1b 2c3d …", easier to read aloud.
+pub fn group4(s: &str) -> String {
+    s.as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// PM-only: search for a person or a group, choose a role, add.

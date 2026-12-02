@@ -6,8 +6,10 @@ pub mod checklists;
 pub mod evidence;
 pub mod example;
 pub mod files;
+pub mod identity;
 pub mod mcp;
 pub mod oplog;
+pub mod package;
 pub mod report;
 pub mod rest_api;
 pub mod security;
@@ -30,7 +32,21 @@ pub struct AppState {
 
 /// Opens (creating if needed) the SQLite database and applies migrations.
 pub async fn connect(database_url: &str) -> Result<SqlitePool, Box<dyn std::error::Error>> {
-    let options = SqliteConnectOptions::from_str(database_url)?
+    connect_with(SqliteConnectOptions::from_str(database_url)?).await
+}
+
+/// [`connect`] for a database file path (local workspaces), so the path is
+/// never parsed as a URL.
+pub async fn connect_file(
+    path: &std::path::Path,
+) -> Result<SqlitePool, Box<dyn std::error::Error>> {
+    connect_with(SqliteConnectOptions::new().filename(path)).await
+}
+
+async fn connect_with(
+    options: SqliteConnectOptions,
+) -> Result<SqlitePool, Box<dyn std::error::Error>> {
+    let options = options
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal);
@@ -47,6 +63,19 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, Box<dyn std::erro
         );
     }
     migrator.run(&pool).await?;
+    // Every database is an instance with its own key, and every activity
+    // entry belongs to a hash chain (see backend::identity, backend::activity).
+    let mut conn = pool.acquire().await?;
+    identity::ensure(&mut conn)
+        .await
+        .map_err(|e| format!("could not set up the instance identity: {e}"))?;
+    drop(conn);
+    let sealed = activity::seal_legacy(&pool)
+        .await
+        .map_err(|e| format!("could not chain the activity log: {e}"))?;
+    if sealed > 0 {
+        println!("added {sealed} earlier activity entries to the hash chain");
+    }
     Ok(pool)
 }
 

@@ -263,6 +263,28 @@ pub struct Engagement {
     pub role: Role,
     /// Admin-defined custom fields and their values for this engagement.
     pub custom_fields: Vec<EngagementFieldValue>,
+    /// On a field copy (offline handoff), the fingerprint of the PM's RFWT
+    /// that owns its settings and team. Absent everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
+    /// Where an offline handoff stands ("issued", "in_review", "returned").
+    /// Absent for engagements that were never handed off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
+}
+
+/// One package made or imported for an engagement (offline handoff).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct PackageRecord {
+    /// "out" (made here) or "in" (imported here).
+    pub direction: String,
+    /// "issue", "return" or "final".
+    pub kind: String,
+    pub seq: i64,
+    pub signer: String,
+    pub at: String,
+    /// What an import changed, in one line.
+    pub note: String,
 }
 
 /// Company CI / workspace branding shown in the sidebar and sign-in hero.
@@ -350,6 +372,54 @@ pub struct Finding {
     pub created_at: String,
     pub updated_at: String,
     pub evidence: Vec<Evidence>,
+    /// Review and ownership, only on engagements handed off with packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<FindingHandoff>,
+}
+
+/// The PM's review of a finding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ReviewState {
+    Pending,
+    Approved,
+    ChangesRequested,
+}
+
+impl ReviewState {
+    pub const ALL: [ReviewState; 3] = [
+        ReviewState::Pending,
+        ReviewState::Approved,
+        ReviewState::ChangesRequested,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ReviewState::Pending => "pending",
+            ReviewState::Approved => "approved",
+            ReviewState::ChangesRequested => "changes_requested",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewState::Pending => "Awaiting review",
+            ReviewState::Approved => "Approved",
+            ReviewState::ChangesRequested => "Changes requested",
+        }
+    }
+}
+
+/// A finding on an engagement handed off with packages.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FindingHandoff {
+    pub review: ReviewState,
+    pub review_note: String,
+    /// Written on another RFWT: read-only here, changed by its author there.
+    pub foreign: bool,
 }
 
 /// A reusable finding write-up from the library.

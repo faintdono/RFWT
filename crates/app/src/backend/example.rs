@@ -559,17 +559,14 @@ pub async fn seed_example_engagement(
         .await?;
     }
 
-    sqlx::query(
-        "INSERT INTO activity (engagement_id, user_id, actor, action, summary)
-         VALUES (?, ?, ?, 'engagement.seeded', ?)",
+    super::activity::append(
+        &mut tx,
+        engagement_id,
+        Some(owner_user_id),
+        &operator_name,
+        "engagement.seeded",
+        &format!("Loaded the {EXAMPLE_ENGAGEMENT_NAME} sample engagement"),
     )
-    .bind(engagement_id)
-    .bind(owner_user_id)
-    .bind(&operator_name)
-    .bind(format!(
-        "Loaded the {EXAMPLE_ENGAGEMENT_NAME} sample engagement"
-    ))
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
