@@ -9,6 +9,7 @@ pub mod files;
 pub mod identity;
 pub mod mcp;
 pub mod oplog;
+pub mod package;
 pub mod report;
 pub mod rest_api;
 pub mod security;

@@ -218,8 +218,38 @@ the first start after it, so they are only covered from that point. The CSV
 export has Instance, Sequence and Hash columns after the original four.
 
 The database also holds this installation's identity: an Ed25519 key pair
-created on first start (table `instance`), which future engagement packages
-will be signed with. It is part of the normal database backup; restoring a
-backup restores the same identity.
+created on first start (table `instance`), which engagement packages are
+signed with. It is part of the normal database backup; restoring a backup
+restores the same identity.
 Exports, evidence downloads and evidence changes are recorded there.
 Account changes on the Users page are not yet recorded in it.
+
+## Engagement packages
+
+A package is one engagement in a single encrypted, signed file
+(`.rfwtpkg`), for moving work between machines that cannot reach each
+other. Making one is available today; importing one arrives with the field
+workflow (see `docs/offline-field-mode-design.md`).
+
+```sh
+# Server mode: same RFWT_DATABASE_URL / RFWT_FILES_DIR as the service
+rfwt-server package make 3 --kind issue -o acme-issue.rfwtpkg
+# Local workspace
+rfwt-server package make 3 --kind return --workspace ~/rfwt/acme-2026
+# Check a package (signature, contents, activity chains); with --workspace,
+# also whether that workspace could accept it. Nothing is imported.
+rfwt-server package inspect acme-issue.rfwtpkg --workspace ~/rfwt/field
+```
+
+The engagement is given by number or UUID. The passphrase (12+ characters)
+is asked on the terminal, or read as one line from standard input when that
+is not a terminal. Files are created with mode 0600 and never overwritten.
+
+- Send the passphrase by a different channel than the file.
+- The first time a receiver sees a signer, compare the signer fingerprint
+  printed by `make` and `inspect` by phone or in person.
+- Packages contain findings, evidence including screenshots, checklists, the
+  operation log, the activity log and the names of the people involved. They
+  never contain password hashes, API tokens or sessions.
+- Making a package is recorded in the activity log, and each package lists
+  the previous one, so a missing or replayed package is visible.

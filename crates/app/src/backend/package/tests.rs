@@ -1,0 +1,700 @@
+use std::path::PathBuf;
+
+use sqlx::SqlitePool;
+
+use super::{
+    collect::{make, signing_key},
+    history::{SignerStatus, check, record_incoming},
+    *,
+};
+use crate::{
+    backend::{activity, example, files},
+    model::{CurrentUser, EvidenceOwner},
+};
+
+/// Cheap key derivation so tests stay fast; real packages use RECOMMENDED.
+const FAST: KdfParams = KdfParams {
+    m_cost_kib: 8,
+    t_cost: 1,
+    p_cost: 1,
+};
+const PASS: &str = "correct horse battery";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rfwt-pkg-{label}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn instance() -> SqlitePool {
+    let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash, is_admin)
+         VALUES ('pm', 'Pat PM', '$argon2id$secret-hash', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
+fn pm() -> CurrentUser {
+    CurrentUser {
+        id: 1,
+        username: "pm".into(),
+        display_name: "Pat PM".into(),
+        is_admin: true,
+    }
+}
+
+fn png(tag: u8) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    v.extend_from_slice(&[tag; 32]);
+    v
+}
+
+/// The example engagement plus one screenshot.
+async fn engagement(pool: &SqlitePool, files_dir: &std::path::Path) -> i64 {
+    let id = example::seed_example_engagement(pool, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    files::store_screenshot(
+        pool,
+        files_dir,
+        id,
+        EvidenceOwner::Finding(finding),
+        1,
+        "Login page",
+        "login.png",
+        &png(1),
+    )
+    .await
+    .unwrap();
+    activity::record(pool, id, &pm(), "evidence.added", "Uploaded a screenshot")
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn make_and_open_round_trip() {
+    let dir = TempDir::new("roundtrip");
+    let pool = instance().await;
+    let eid = engagement(&pool, &dir.0).await;
+
+    let first = make(&pool, &dir.0, eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let opened = open(&first.file, PASS).unwrap();
+    assert_eq!(opened.id, first.id);
+    assert_eq!(opened.manifest, first.manifest);
+    assert_eq!(opened.manifest.seq, 1);
+    assert_eq!(opened.manifest.parent_id, None);
+    assert_eq!(opened.manifest.kind, Kind::Issue);
+
+    let c = &opened.contents;
+    let e = c.engagement.as_ref().unwrap();
+    assert_eq!(e.name, "OSCP-A (Example)");
+    assert_eq!(e.members.len(), 1);
+    assert!(!c.findings.is_empty() && !c.checklist.is_empty() && !c.oplog.is_empty());
+    assert!(!c.library.is_empty(), "issue packages carry the library");
+    assert_eq!(c.blobs.len(), 1);
+    assert_eq!(c.blobs.values().next().unwrap(), &png(1));
+    let shot = c.evidence.iter().find(|v| v.kind == "screenshot").unwrap();
+    assert_eq!(shot.links.len(), 1);
+    assert!(shot.links[0].finding_uuid.is_some());
+
+    // Nothing sensitive about accounts leaves the instance.
+    let plain =
+        archive::write(&archive::read(&crypto::decrypt(&first.file, PASS).unwrap()).unwrap())
+            .unwrap();
+    assert!(!plain.windows(7).any(|w| w == b"$argon2"));
+    assert!(!plain.windows(11).any(|w| w == b"password_hash"));
+
+    // The next package from the same instance follows the first.
+    let second = make(&pool, &dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    assert_eq!(second.manifest.seq, 2);
+    assert_eq!(
+        second.manifest.parent_id.as_deref(),
+        Some(first.id.as_str())
+    );
+    assert!(
+        open(&second.file, PASS)
+            .unwrap()
+            .contents
+            .library
+            .is_empty()
+    );
+    // Making the first package was itself logged, and is in the second.
+    let opened2 = open(&second.file, PASS).unwrap();
+    assert!(
+        opened2
+            .contents
+            .activity
+            .iter()
+            .any(|a| a.action == "package.created")
+    );
+    // The local chain is still valid after both.
+    assert!(
+        activity::verify(&pool)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.problem.is_none())
+    );
+}
+
+#[tokio::test]
+async fn refuses_short_passphrases_and_missing_files() {
+    let dir = TempDir::new("refuse");
+    let pool = instance().await;
+    let eid = engagement(&pool, &dir.0).await;
+    assert!(matches!(
+        make(&pool, &dir.0, eid, Kind::Issue, "short", FAST).await,
+        Err(PackageError::Invalid(_))
+    ));
+    for f in std::fs::read_dir(&dir.0).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    let err = make(&pool, &dir.0, eid, Kind::Issue, PASS, FAST)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("missing from the files folder"),
+        "{err}"
+    );
+}
+
+// Tampering ------------------------------------------------------------------
+// The attacker here knows the passphrase (an insider, or a leaked one), so
+// encryption alone does not stop them; signatures and chains must.
+
+fn entries_of(file: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    archive::read(&crypto::decrypt(file, PASS).unwrap())
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+fn repack(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let list: Vec<(String, Vec<u8>)> = entries.clone().into_iter().collect();
+    crypto::encrypt(
+        &archive::write(&list).unwrap(),
+        PASS,
+        FAST,
+        &Randomness::fresh().unwrap(),
+    )
+    .unwrap()
+}
+
+/// Rewrites the manifest's entry hashes to match and signs it with `key`.
+fn resign(entries: &mut BTreeMap<String, Vec<u8>>, key: &SigningKey) {
+    let mut m: Manifest = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    m.entries = entries
+        .iter()
+        .filter(|(n, _)| !n.starts_with("manifest."))
+        .map(|(n, d)| (n.clone(), sha256_hex(d)))
+        .collect();
+    let public = key.verifying_key().to_bytes();
+    m.signer = Signer {
+        instance_id: fingerprint(&public),
+        public_key: hex(&public),
+    };
+    let bytes = serde_json::to_vec_pretty(&m).unwrap();
+    entries.insert("manifest.sig".into(), key.sign(&bytes).to_bytes().to_vec());
+    entries.insert("manifest.json".into(), bytes);
+}
+
+fn edit_json(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    name: &str,
+    f: impl FnOnce(&mut serde_json::Value),
+) {
+    let mut v: serde_json::Value = serde_json::from_slice(&entries[name]).unwrap();
+    f(&mut v);
+    entries.insert(name.into(), serde_json::to_vec_pretty(&v).unwrap());
+}
+
+#[tokio::test]
+async fn tampering_is_detected() {
+    let dir = TempDir::new("tamper");
+    let pool = instance().await;
+    let eid = engagement(&pool, &dir.0).await;
+    let built = make(&pool, &dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let original = entries_of(&built.file);
+    let attacker = SigningKey::from_bytes(&[9u8; 32]);
+    let downgrade_severity = |v: &mut serde_json::Value| v[0]["severity"] = "info".into();
+
+    // Edited content, manifest untouched.
+    let mut e = original.clone();
+    edit_json(&mut e, "findings.json", downgrade_severity);
+    assert_eq!(
+        open(&repack(&e), PASS).unwrap_err(),
+        PackageError::tampered("entry findings.json was changed")
+    );
+
+    // Edited content and manifest hashes, old signature kept.
+    let mut e = original.clone();
+    edit_json(&mut e, "findings.json", downgrade_severity);
+    let sig = e["manifest.sig"].clone();
+    resign(&mut e, &attacker);
+    e.insert("manifest.sig".into(), sig);
+    assert_eq!(
+        open(&repack(&e), PASS).unwrap_err(),
+        PackageError::tampered("the manifest signature is not valid"),
+        "manifest names the attacker's key, signature is the original's"
+    );
+
+    // Signer id that is not the fingerprint of the named key.
+    let mut e = original.clone();
+    let mut m: Manifest = serde_json::from_slice(&e["manifest.json"]).unwrap();
+    m.signer.instance_id = "0".repeat(32);
+    let bytes = serde_json::to_vec_pretty(&m).unwrap();
+    e.insert(
+        "manifest.sig".into(),
+        attacker.sign(&bytes).to_bytes().to_vec(),
+    );
+    e.insert("manifest.json".into(), bytes);
+    assert_eq!(
+        open(&repack(&e), PASS).unwrap_err(),
+        PackageError::tampered("signer id does not match its key")
+    );
+
+    // Signer swapped: the attacker's own, consistent package opens, but is
+    // signed by a different instance (history check reports it as new).
+    let mut e = original.clone();
+    edit_json(&mut e, "findings.json", downgrade_severity);
+    resign(&mut e, &attacker);
+    let forged = open(&repack(&e), PASS).unwrap();
+    assert_ne!(
+        forged.manifest.signer.instance_id,
+        built.manifest.signer.instance_id
+    );
+
+    // Activity entry removed, everything re-signed: the chain gives it away.
+    let mut e = original.clone();
+    edit_json(&mut e, "activity.json", |v| {
+        v.as_array_mut().unwrap().retain(|a| a["lseq"] != 1);
+    });
+    resign(&mut e, &attacker);
+    let err = open(&repack(&e), PASS).unwrap_err();
+    assert!(
+        matches!(err, PackageError::Tampered(ref m) if m.contains("entry 2 found where 1")),
+        "{err}"
+    );
+
+    // Activity summary rewritten.
+    let mut e = original.clone();
+    edit_json(&mut e, "activity.json", |v| {
+        v[0]["summary"] = "nothing".into()
+    });
+    resign(&mut e, &attacker);
+    let err = open(&repack(&e), PASS).unwrap_err();
+    assert!(
+        matches!(err, PackageError::Tampered(ref m) if m.contains("does not match its hash")),
+        "{err}"
+    );
+
+    // Screenshot removed, swapped, or an extra file added.
+    let blob = original
+        .keys()
+        .find(|k| k.starts_with("blobs/"))
+        .unwrap()
+        .clone();
+    let mut e = original.clone();
+    e.remove(&blob);
+    resign(&mut e, &attacker);
+    assert!(
+        matches!(open(&repack(&e), PASS).unwrap_err(), PackageError::Tampered(m) if m.contains("missing"))
+    );
+    let mut e = original.clone();
+    e.insert(blob.clone(), png(2));
+    resign(&mut e, &attacker);
+    assert!(
+        matches!(open(&repack(&e), PASS).unwrap_err(), PackageError::Tampered(m) if m.contains("does not match its name"))
+    );
+    let mut e = original.clone();
+    e.insert("extra.json".into(), b"{}".to_vec());
+    assert_eq!(
+        open(&repack(&e), PASS).unwrap_err(),
+        PackageError::tampered("unlisted entry extra.json")
+    );
+
+    // Chain heads in the manifest must match the chains.
+    let mut e = original.clone();
+    let mut m: Manifest = serde_json::from_slice(&e["manifest.json"]).unwrap();
+    m.chains[0].lseq += 1;
+    e.insert(
+        "manifest.json".into(),
+        serde_json::to_vec_pretty(&m).unwrap(),
+    );
+    resign(&mut e, &attacker);
+    assert_eq!(
+        open(&repack(&e), PASS).unwrap_err(),
+        PackageError::tampered("activity chain heads do not match the manifest")
+    );
+}
+
+// History ----------------------------------------------------------------------
+
+/// Stands in for importing (a later phase): gives `field` the engagement
+/// and the activity of `pkg`, and records `pkg` as accepted.
+async fn accept(field: &SqlitePool, pkg: &Opened) -> i64 {
+    let e = pkg.contents.engagement.as_ref().unwrap();
+    let existing: Option<(i64,)> = sqlx::query_as("SELECT id FROM engagements WHERE uuid = ?")
+        .bind(&e.uuid)
+        .fetch_optional(field)
+        .await
+        .unwrap();
+    let eid = match existing {
+        Some((id,)) => id,
+        None => {
+            sqlx::query_as::<_, (i64,)>(
+                "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status, uuid)
+                 VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            )
+            .bind(&e.name)
+            .bind(&e.client)
+            .bind(&e.kind)
+            .bind(&e.starts_on)
+            .bind(&e.ends_on)
+            .bind(&e.status)
+            .bind(&e.uuid)
+            .fetch_one(field)
+            .await
+            .unwrap()
+            .0
+        }
+    };
+    for a in &pkg.contents.activity {
+        sqlx::query(
+            "INSERT OR IGNORE INTO activity (engagement_id, actor, action, summary, at, uuid,
+                                             instance_id, lseq, prev_hash, hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(eid)
+        .bind(&a.actor)
+        .bind(&a.action)
+        .bind(&a.summary)
+        .bind(&a.at)
+        .bind(&a.uuid)
+        .bind(&a.instance_id)
+        .bind(a.lseq)
+        .bind(&a.prev_hash)
+        .bind(&a.hash)
+        .execute(field)
+        .await
+        .unwrap();
+    }
+    let mut conn = field.acquire().await.unwrap();
+    record_incoming(&mut conn, pkg, eid).await.unwrap();
+    eid
+}
+
+/// Re-signs `contents` as `key` with the given sequence, like a signer that
+/// rewrote its own history before sending.
+fn forge(contents: &Contents, key: &SigningKey, seq: i64, parent: &str) -> Opened {
+    let built = build(
+        contents,
+        Header {
+            kind: Kind::Return,
+            seq,
+            parent_id: Some(parent.into()),
+            created_at: "2026-12-02T00:00:00Z".into(),
+            schema_version: 15,
+        },
+        key,
+        PASS,
+        FAST,
+        &Randomness::fresh().unwrap(),
+    )
+    .unwrap();
+    open(&built.file, PASS).unwrap()
+}
+
+/// Recomputes every chain hash, as someone rewriting history would.
+fn rehash(contents: &mut Contents) {
+    let uuid = contents.engagement.as_ref().unwrap().uuid.clone();
+    contents
+        .activity
+        .sort_by(|a, b| (&a.instance_id, a.lseq).cmp(&(&b.instance_id, b.lseq)));
+    let mut prev: BTreeMap<String, String> = BTreeMap::new();
+    for a in &mut contents.activity {
+        a.prev_hash = prev.get(&a.instance_id).cloned().unwrap_or_default();
+        a.hash = entry_hash(&ChainFields {
+            engagement_uuid: &uuid,
+            uuid: &a.uuid,
+            instance_id: &a.instance_id,
+            lseq: a.lseq,
+            at: &a.at,
+            actor: &a.actor,
+            action: &a.action,
+            summary: &a.summary,
+            prev_hash: &a.prev_hash,
+        });
+        prev.insert(a.instance_id.clone(), a.hash.clone());
+    }
+}
+
+#[tokio::test]
+async fn history_rejects_replays_rollbacks_and_rewrites() {
+    let dir = TempDir::new("history");
+    let tester = instance().await; // the field laptop that makes returns
+    let hub = instance().await; // the PM's copy that receives them
+    let eid = engagement(&tester, &dir.0).await;
+
+    let p1 = open(
+        &make(&tester, &dir.0, eid, Kind::Return, PASS, FAST)
+            .await
+            .unwrap()
+            .file,
+        PASS,
+    )
+    .unwrap();
+    let mut conn = hub.acquire().await.unwrap();
+
+    // Unknown engagement, unknown signer: fine, but flagged as new.
+    let r = check(&mut conn, &p1).await.unwrap();
+    assert_eq!(
+        (r.engagement_id, r.signer.clone()),
+        (None, SignerStatus::New)
+    );
+    drop(conn);
+    let hub_eid = accept(&hub, &p1).await;
+    let mut conn = hub.acquire().await.unwrap();
+
+    // The same package again is a replay.
+    let err = check(&mut conn, &p1).await.unwrap_err();
+    assert!(err.to_string().contains("not newer"), "{err}");
+
+    // Its own package is never imported back.
+    let mut tconn = tester.acquire().await.unwrap();
+    assert!(check(&mut tconn, &p1).await.is_err());
+    drop(tconn);
+
+    // The next real package is accepted.
+    activity::record(&tester, eid, &pm(), "finding.updated", "More work")
+        .await
+        .unwrap();
+    let p2 = open(
+        &make(&tester, &dir.0, eid, Kind::Return, PASS, FAST)
+            .await
+            .unwrap()
+            .file,
+        PASS,
+    )
+    .unwrap();
+    let r = check(&mut conn, &p2).await.unwrap();
+    assert_eq!((r.engagement_id, r.last_seq), (Some(hub_eid), Some(1)));
+
+    // Pinned key: a package claiming the tester's instance id but signed by
+    // another key cannot even be built consistently; a different key is a
+    // different signer.
+    history::pin(&mut conn, &p1, "tester laptop", true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check(&mut conn, &p2).await.unwrap().signer,
+        SignerStatus::Known {
+            confirmed: true,
+            ..
+        }
+    ));
+
+    // The tester rolls its own log back to before what p1 already had.
+    let key = {
+        let mut c = tester.acquire().await.unwrap();
+        signing_key(&mut c).await.unwrap()
+    };
+    let mut short = p2.contents.clone();
+    short.activity.truncate(1);
+    let rolled = forge(&short, &key, 2, &p1.id);
+    let err = check(&mut conn, &rolled).await.unwrap_err();
+    assert!(err.to_string().contains("ends before entry"), "{err}");
+
+    // The tester rewrites an entry p1 already delivered and rehashes it all.
+    let mut rewritten = p2.contents.clone();
+    rewritten.activity[0].summary = "Something else happened".into();
+    rehash(&mut rewritten);
+    let forged = forge(&rewritten, &key, 2, &p1.id);
+    let err = check(&mut conn, &forged).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("differs from the copy already held"),
+        "{err}"
+    );
+
+    // Wrong parent for the next sequence number.
+    let orphan = forge(&p2.contents, &key, 2, "0000");
+    let err = check(&mut conn, &orphan).await.unwrap_err();
+    assert!(err.to_string().contains("does not follow"), "{err}");
+}
+
+// Format stability -------------------------------------------------------------
+
+/// A small, fixed package. Changing anything about the format changes these
+/// bytes; that must be deliberate (bump [`FORMAT`] if older readers break).
+fn golden_contents() -> Contents {
+    let engagement_uuid = "11111111-1111-4111-8111-111111111111";
+    let mut c = Contents {
+        engagement: Some(EngagementData {
+            uuid: engagement_uuid.into(),
+            name: "Golden".into(),
+            client: "Client".into(),
+            kind: "Web".into(),
+            starts_on: "2026-01-01".into(),
+            ends_on: "2026-01-31".into(),
+            status: "active".into(),
+            scope: "app.example.test".into(),
+            created_at: "2026-01-01 09:00".into(),
+            members: vec![Member {
+                user_uuid: "22222222-2222-4222-8222-222222222222".into(),
+                role: "pentester".into(),
+            }],
+            custom_fields: vec![],
+            people: vec![Person {
+                uuid: "22222222-2222-4222-8222-222222222222".into(),
+                username: "tess".into(),
+                display_name: "Tess Tester".into(),
+            }],
+        }),
+        findings: vec![FindingData {
+            uuid: "33333333-3333-4333-8333-333333333333".into(),
+            title: "Reflected XSS".into(),
+            severity: "medium".into(),
+            target: "app.example.test".into(),
+            description: "d".into(),
+            impact: "i".into(),
+            remediation: "r".into(),
+            refs: String::new(),
+            cvss_vector: String::new(),
+            checklist_ref: None,
+            created_by: "22222222-2222-4222-8222-222222222222".into(),
+            created_at: "2026-01-02 10:00".into(),
+            updated_at: "2026-01-02 10:00".into(),
+        }],
+        activity: vec![ActivityData {
+            uuid: "44444444-4444-4444-8444-444444444444".into(),
+            instance_id: "golden-instance".into(),
+            lseq: 1,
+            at: "2026-01-02T10:00:00Z".into(),
+            actor: "Tess Tester".into(),
+            action: "finding.created".into(),
+            summary: "Created finding \"Reflected XSS\"".into(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        }],
+        ..Contents::default()
+    };
+    let shot = png(5);
+    let sha = sha256_hex(&shot);
+    c.evidence.push(EvidenceData {
+        uuid: "55555555-5555-4555-8555-555555555555".into(),
+        kind: "screenshot".into(),
+        title: "Alert box".into(),
+        body: String::new(),
+        body2: String::new(),
+        original_name: Some("alert.png".into()),
+        mime: Some("image/png".into()),
+        sha256: sha.clone(),
+        created_by: "22222222-2222-4222-8222-222222222222".into(),
+        created_at: "2026-01-02 10:01".into(),
+        links: vec![EvidenceLinkData {
+            uuid: "66666666-6666-4666-8666-666666666666".into(),
+            finding_uuid: Some("33333333-3333-4333-8333-333333333333".into()),
+            checklist_item_uuid: None,
+            created_by: Some("22222222-2222-4222-8222-222222222222".into()),
+            created_at: "2026-01-02 10:01".into(),
+        }],
+    });
+    c.blobs.insert(sha, shot);
+    rehash(&mut c);
+    c
+}
+
+fn golden_build() -> Built {
+    build(
+        &golden_contents(),
+        Header {
+            kind: Kind::Return,
+            seq: 1,
+            parent_id: None,
+            created_at: "2026-01-02T18:00:00Z".into(),
+            schema_version: 15,
+        },
+        &SigningKey::from_bytes(&[7u8; 32]),
+        PASS,
+        FAST,
+        &Randomness {
+            salt: [1u8; 16],
+            nonce: [2u8; 24],
+        },
+    )
+    .unwrap()
+}
+
+const GOLDEN_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/golden-v1.rfwtpkg"
+);
+
+#[test]
+fn golden_package_is_stable() {
+    let mut built = golden_build();
+    // The app version is in the manifest; pin it so releases don't churn the fixture.
+    assert_eq!(built.manifest.app_version, env!("CARGO_PKG_VERSION"));
+    if std::env::var_os("RFWT_REGENERATE_GOLDEN").is_some() {
+        std::fs::create_dir_all(std::path::Path::new(GOLDEN_PATH).parent().unwrap()).unwrap();
+        std::fs::write(GOLDEN_PATH, &built.file).unwrap();
+    }
+    let golden = std::fs::read(GOLDEN_PATH)
+        .expect("missing fixture: run with RFWT_REGENERATE_GOLDEN=1 once");
+
+    // Files written by earlier builds must keep opening.
+    let opened = open(&golden, PASS).unwrap();
+    assert_eq!(opened.manifest.format, FORMAT);
+    assert_eq!(opened.manifest.engagement_name, "Golden");
+    assert_eq!(opened.contents.findings[0].title, "Reflected XSS");
+    assert_eq!(opened.contents.blobs.len(), 1);
+
+    // And this build must still write exactly the same bytes, unless the
+    // app version changed (it is part of the signed manifest).
+    if opened.manifest.app_version == built.manifest.app_version {
+        assert!(
+            golden == built.file,
+            "package format changed: if deliberate, bump FORMAT when old readers break, \
+             then regenerate with RFWT_REGENERATE_GOLDEN=1"
+        );
+    }
+    built.file.clear();
+}

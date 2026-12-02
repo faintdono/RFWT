@@ -1,0 +1,640 @@
+//! Engagement packages: one engagement in one signed, encrypted file, for
+//! moving work between RFWT instances without a server
+//! (docs/offline-field-mode-design.md, sections 5.2–5.4).
+//!
+//! Layers, outside in:
+//! 1. [`crypto`]: passphrase encryption of the whole file.
+//! 2. [`archive`]: named entries.
+//! 3. `manifest.json`, signed by the making instance's Ed25519 key in
+//!    `manifest.sig`, listing the SHA-256 of every other entry and the head
+//!    of every activity chain.
+//! 4. JSON entries keyed by UUIDs, and `blobs/<sha256>` for screenshots.
+//!
+//! [`build`] and [`open`] are pure functions; [`collect`] reads an engagement
+//! from the database and [`history`] checks a package against what this
+//! instance already holds.
+
+pub mod archive;
+pub mod collect;
+pub mod crypto;
+pub mod history;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    activity::{ChainFields, entry_hash},
+    hex,
+    identity::fingerprint,
+};
+pub use crypto::{KdfParams, Randomness};
+
+/// Value of [`Manifest::format`]; bumped when entries change meaning.
+pub const FORMAT: &str = "rfwt-package/1";
+/// Conventional file extension.
+pub const EXTENSION: &str = "rfwtpkg";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageError {
+    /// Not a package, or a package this version cannot read.
+    Format(String),
+    /// Authentication failed: the passphrase is wrong or the file was changed.
+    WrongPassphraseOrDamaged,
+    /// Decrypted, but its content does not match its signed manifest.
+    Tampered(String),
+    /// Valid, but conflicts with what this instance already holds.
+    Rejected(String),
+    /// A problem with the request (passphrase too short, unknown engagement).
+    Invalid(String),
+    /// Details are logged.
+    Internal,
+}
+
+impl PackageError {
+    pub fn format(msg: impl Into<String>) -> Self {
+        Self::Format(msg.into())
+    }
+    fn tampered(msg: impl Into<String>) -> Self {
+        Self::Tampered(msg.into())
+    }
+}
+
+impl std::fmt::Display for PackageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Format(m) => write!(f, "Not a usable package: {m}"),
+            Self::WrongPassphraseOrDamaged => {
+                f.write_str("Wrong passphrase, or the file was damaged or altered.")
+            }
+            Self::Tampered(m) => write!(f, "Package content does not match its signature: {m}"),
+            Self::Rejected(m) => write!(f, "Package refused: {m}"),
+            Self::Invalid(m) => f.write_str(m),
+            Self::Internal => f.write_str("Something went wrong. The log has details."),
+        }
+    }
+}
+
+impl std::error::Error for PackageError {}
+
+impl From<sqlx::Error> for PackageError {
+    fn from(e: sqlx::Error) -> Self {
+        eprintln!("database error: {e}");
+        Self::Internal
+    }
+}
+
+impl From<super::AppError> for PackageError {
+    fn from(e: super::AppError) -> Self {
+        match e {
+            super::AppError::Invalid(m) => Self::Invalid(m),
+            super::AppError::NotFound => Self::Invalid("That engagement does not exist.".into()),
+            _ => Self::Internal,
+        }
+    }
+}
+
+// Manifest ------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// PM to pentester: sets up or updates the engagement on a field instance.
+    Issue,
+    /// Pentester to PM: the day's work.
+    Return,
+    /// Pentester to PM: the last return; the field copy locks after it.
+    Final,
+}
+
+impl Kind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Kind::Issue => "issue",
+            Kind::Return => "return",
+            Kind::Final => "final",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Signer {
+    pub instance_id: String,
+    /// Ed25519 public key, hex.
+    pub public_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChainHead {
+    pub instance_id: String,
+    pub lseq: i64,
+    pub hash: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub format: String,
+    pub kind: Kind,
+    pub engagement_uuid: String,
+    pub engagement_name: String,
+    pub signer: Signer,
+    /// 1 for the signer's first package on this engagement, then 2, 3...
+    pub seq: i64,
+    /// The signer's previous package on this engagement.
+    pub parent_id: Option<String>,
+    pub app_version: String,
+    pub schema_version: i64,
+    pub created_at: String,
+    /// SHA-256 (hex) of every entry except the manifest and its signature.
+    pub entries: BTreeMap<String, String>,
+    /// Head of every activity chain in the package, sorted.
+    pub chains: Vec<ChainHead>,
+}
+
+// Content -------------------------------------------------------------------
+// Everything is keyed by UUID; local integer ids never leave the instance.
+// Users appear only as `people`: no password hashes, no admin flags.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub uuid: String,
+    pub username: String,
+    pub display_name: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub user_uuid: String,
+    pub role: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CustomField {
+    pub uuid: String,
+    pub key: String,
+    pub label: String,
+    pub field_type: String,
+    pub required: bool,
+    pub placeholder: String,
+    pub help_text: String,
+    pub sort_order: i64,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EngagementData {
+    pub uuid: String,
+    pub name: String,
+    pub client: String,
+    pub kind: String,
+    pub starts_on: String,
+    pub ends_on: String,
+    pub status: String,
+    pub scope: String,
+    pub created_at: String,
+    pub members: Vec<Member>,
+    pub custom_fields: Vec<CustomField>,
+    pub people: Vec<Person>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FindingData {
+    pub uuid: String,
+    pub title: String,
+    pub severity: String,
+    pub target: String,
+    pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    pub refs: String,
+    pub cvss_vector: String,
+    pub checklist_ref: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceLinkData {
+    pub uuid: String,
+    pub finding_uuid: Option<String>,
+    pub checklist_item_uuid: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceData {
+    pub uuid: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub body2: String,
+    pub original_name: Option<String>,
+    pub mime: Option<String>,
+    /// For screenshots, also the name of the blob entry.
+    pub sha256: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub links: Vec<EvidenceLinkData>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChecklistCommentData {
+    pub uuid: String,
+    pub user_uuid: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChecklistItemData {
+    pub uuid: String,
+    pub position: i64,
+    pub source: String,
+    #[serde(rename = "ref")]
+    pub item_ref: String,
+    pub category: String,
+    pub title: String,
+    pub status: String,
+    pub note: String,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<String>,
+    pub comments: Vec<ChecklistCommentData>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct OplogData {
+    pub uuid: String,
+    pub at: String,
+    pub operator_uuid: Option<String>,
+    pub operator: String,
+    pub source: String,
+    pub destination: String,
+    pub user_context: String,
+    pub tool: String,
+    pub command: String,
+    pub output: String,
+    pub note: String,
+    pub finding_uuid: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ActivityData {
+    pub uuid: String,
+    pub instance_id: String,
+    pub lseq: i64,
+    pub at: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FindingTemplateData {
+    pub uuid: String,
+    pub title: String,
+    pub severity: String,
+    pub cvss_vector: String,
+    pub description: String,
+    pub impact: String,
+    pub remediation: String,
+    pub refs: String,
+    pub updated_at: String,
+}
+
+/// Everything a package carries about one engagement.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Contents {
+    pub engagement: Option<EngagementData>,
+    pub findings: Vec<FindingData>,
+    pub evidence: Vec<EvidenceData>,
+    pub checklist: Vec<ChecklistItemData>,
+    pub oplog: Vec<OplogData>,
+    pub activity: Vec<ActivityData>,
+    /// The finding library; filled in issue packages only.
+    pub library: Vec<FindingTemplateData>,
+    /// Screenshot bytes by SHA-256 (hex).
+    pub blobs: BTreeMap<String, Vec<u8>>,
+}
+
+impl Contents {
+    fn engagement(&self) -> Result<&EngagementData, PackageError> {
+        self.engagement
+            .as_ref()
+            .ok_or_else(|| PackageError::format("no engagement"))
+    }
+}
+
+const JSON_ENTRIES: [&str; 7] = [
+    "engagement.json",
+    "findings.json",
+    "evidence.json",
+    "checklist.json",
+    "oplog.json",
+    "activity.json",
+    "library.json",
+];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<Vec<u8>, PackageError> {
+    serde_json::to_vec_pretty(value).map_err(|e| {
+        eprintln!("package serialization failed: {e}");
+        PackageError::Internal
+    })
+}
+
+fn from_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: &[u8]) -> Result<T, PackageError> {
+    serde_json::from_slice(bytes).map_err(|e| PackageError::format(format!("{name}: {e}")))
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Groups activity by instance, checks each chain from entry 1, and returns
+/// the heads, sorted.
+fn chain_heads(
+    engagement_uuid: &str,
+    activity: &[ActivityData],
+) -> Result<Vec<ChainHead>, PackageError> {
+    let mut by_instance: BTreeMap<&str, Vec<&ActivityData>> = BTreeMap::new();
+    for a in activity {
+        by_instance.entry(&a.instance_id).or_default().push(a);
+    }
+    let mut heads = Vec::new();
+    for (instance, mut entries) in by_instance {
+        entries.sort_by_key(|a| a.lseq);
+        let mut prev = String::new();
+        for (i, a) in entries.iter().enumerate() {
+            let expected = i as i64 + 1;
+            if a.lseq != expected {
+                return Err(PackageError::tampered(format!(
+                    "activity chain of {instance}: entry {} found where {expected} was expected",
+                    a.lseq
+                )));
+            }
+            if a.prev_hash != prev {
+                return Err(PackageError::tampered(format!(
+                    "activity chain of {instance}: entry {expected} does not link to the one before"
+                )));
+            }
+            let hash = entry_hash(&ChainFields {
+                engagement_uuid,
+                uuid: &a.uuid,
+                instance_id: &a.instance_id,
+                lseq: a.lseq,
+                at: &a.at,
+                actor: &a.actor,
+                action: &a.action,
+                summary: &a.summary,
+                prev_hash: &a.prev_hash,
+            });
+            if hash != a.hash {
+                return Err(PackageError::tampered(format!(
+                    "activity chain of {instance}: entry {expected} does not match its hash"
+                )));
+            }
+            prev = hash;
+        }
+        let last = entries.last().expect("non-empty group");
+        heads.push(ChainHead {
+            instance_id: instance.to_owned(),
+            lseq: last.lseq,
+            hash: last.hash.clone(),
+        });
+    }
+    Ok(heads)
+}
+
+/// Checks that every screenshot has exactly its blob, and nothing else does.
+fn check_blobs(contents: &Contents) -> Result<(), PackageError> {
+    let needed: BTreeSet<&str> = contents
+        .evidence
+        .iter()
+        .filter(|e| e.kind == "screenshot")
+        .map(|e| e.sha256.as_str())
+        .collect();
+    for (sha, bytes) in &contents.blobs {
+        if !needed.contains(sha.as_str()) {
+            return Err(PackageError::tampered(format!(
+                "unreferenced file blobs/{sha}"
+            )));
+        }
+        if sha256_hex(bytes) != *sha {
+            return Err(PackageError::tampered(format!(
+                "file blobs/{sha} does not match its name"
+            )));
+        }
+    }
+    if let Some(missing) = needed.iter().find(|s| !contents.blobs.contains_key(**s)) {
+        return Err(PackageError::tampered(format!(
+            "screenshot {missing} is missing"
+        )));
+    }
+    Ok(())
+}
+
+/// What a package says about itself, apart from its contents.
+pub struct Header {
+    pub kind: Kind,
+    pub seq: i64,
+    pub parent_id: Option<String>,
+    pub created_at: String,
+    pub schema_version: i64,
+}
+
+/// A package ready to write: its id, the file bytes and its manifest.
+pub struct Built {
+    /// SHA-256 of the signed manifest.
+    pub id: String,
+    pub file: Vec<u8>,
+    pub manifest: Manifest,
+}
+
+/// Makes a package file from `contents`, signed with `key`.
+pub fn build(
+    contents: &Contents,
+    header: Header,
+    key: &SigningKey,
+    passphrase: &str,
+    params: KdfParams,
+    random: &Randomness,
+) -> Result<Built, PackageError> {
+    let engagement = contents.engagement()?;
+    check_blobs(contents)?;
+    let chains = chain_heads(&engagement.uuid, &contents.activity)?;
+
+    let mut entries: Vec<(String, Vec<u8>)> = vec![
+        ("engagement.json".into(), to_json(engagement)?),
+        ("findings.json".into(), to_json(&contents.findings)?),
+        ("evidence.json".into(), to_json(&contents.evidence)?),
+        ("checklist.json".into(), to_json(&contents.checklist)?),
+        ("oplog.json".into(), to_json(&contents.oplog)?),
+        ("activity.json".into(), to_json(&contents.activity)?),
+        ("library.json".into(), to_json(&contents.library)?),
+    ];
+    for (sha, bytes) in &contents.blobs {
+        entries.push((format!("blobs/{sha}"), bytes.clone()));
+    }
+
+    let public = key.verifying_key().to_bytes();
+    let manifest = Manifest {
+        format: FORMAT.into(),
+        kind: header.kind,
+        engagement_uuid: engagement.uuid.clone(),
+        engagement_name: engagement.name.clone(),
+        signer: Signer {
+            instance_id: fingerprint(&public),
+            public_key: hex(&public),
+        },
+        seq: header.seq,
+        parent_id: header.parent_id,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        schema_version: header.schema_version,
+        created_at: header.created_at,
+        entries: entries
+            .iter()
+            .map(|(n, d)| (n.clone(), sha256_hex(d)))
+            .collect(),
+        chains,
+    };
+    let manifest_bytes = to_json(&manifest)?;
+    let signature = key.sign(&manifest_bytes);
+    let id = sha256_hex(&manifest_bytes);
+
+    let mut all = vec![
+        ("manifest.json".to_owned(), manifest_bytes),
+        ("manifest.sig".to_owned(), signature.to_bytes().to_vec()),
+    ];
+    all.extend(entries);
+    let file = crypto::encrypt(&archive::write(&all)?, passphrase, params, random)?;
+    Ok(Built { id, file, manifest })
+}
+
+/// A package whose signature, entries, files and activity chains all check out.
+#[derive(Debug)]
+pub struct Opened {
+    /// SHA-256 of the signed manifest.
+    pub id: String,
+    pub manifest: Manifest,
+    pub contents: Contents,
+}
+
+/// Decrypts and fully verifies a package file. Nothing is trusted until this
+/// returns; it does not consult the database (see [`history`] for that).
+pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
+    let mut entries: BTreeMap<String, Vec<u8>> =
+        archive::read(&crypto::decrypt(file, passphrase)?)?
+            .into_iter()
+            .collect();
+
+    let manifest_bytes = entries
+        .remove("manifest.json")
+        .ok_or_else(|| PackageError::format("no manifest"))?;
+    let signature = entries
+        .remove("manifest.sig")
+        .ok_or_else(|| PackageError::format("no signature"))?;
+    let manifest: Manifest = from_json("manifest.json", &manifest_bytes)?;
+    if manifest.format != FORMAT {
+        return Err(PackageError::format(format!(
+            "format {} is not supported by this version of RFWT",
+            manifest.format
+        )));
+    }
+
+    // Signature: by the key the manifest names, which must match its id.
+    let public: [u8; 32] = unhex(&manifest.signer.public_key)
+        .and_then(|k| k.try_into().ok())
+        .ok_or_else(|| PackageError::format("bad signer key"))?;
+    if fingerprint(&public) != manifest.signer.instance_id {
+        return Err(PackageError::tampered("signer id does not match its key"));
+    }
+    let key =
+        VerifyingKey::from_bytes(&public).map_err(|_| PackageError::format("bad signer key"))?;
+    let signature =
+        Signature::from_slice(&signature).map_err(|_| PackageError::format("bad signature"))?;
+    key.verify_strict(&manifest_bytes, &signature)
+        .map_err(|_| PackageError::tampered("the manifest signature is not valid"))?;
+
+    // Entries: exactly the ones the manifest lists, unchanged.
+    let listed: BTreeSet<&String> = manifest.entries.keys().collect();
+    let present: BTreeSet<&String> = entries.keys().collect();
+    if let Some(extra) = present.difference(&listed).next() {
+        return Err(PackageError::tampered(format!("unlisted entry {extra}")));
+    }
+    if let Some(missing) = listed.difference(&present).next() {
+        return Err(PackageError::tampered(format!("missing entry {missing}")));
+    }
+    for (name, sha) in &manifest.entries {
+        if sha256_hex(&entries[name]) != *sha {
+            return Err(PackageError::tampered(format!("entry {name} was changed")));
+        }
+    }
+    for name in JSON_ENTRIES {
+        if !entries.contains_key(name) {
+            return Err(PackageError::format(format!("missing {name}")));
+        }
+    }
+
+    let engagement: EngagementData = from_json("engagement.json", &entries["engagement.json"])?;
+    if engagement.uuid != manifest.engagement_uuid {
+        return Err(PackageError::tampered(
+            "engagement does not match the manifest",
+        ));
+    }
+    let mut blobs = BTreeMap::new();
+    for (name, bytes) in &entries {
+        if let Some(sha) = name.strip_prefix("blobs/") {
+            if !is_sha256_hex(sha) {
+                return Err(PackageError::format(format!("bad file name {name}")));
+            }
+            blobs.insert(sha.to_owned(), bytes.clone());
+        } else if !JSON_ENTRIES.contains(&name.as_str()) {
+            return Err(PackageError::format(format!("unknown entry {name}")));
+        }
+    }
+    let contents = Contents {
+        findings: from_json("findings.json", &entries["findings.json"])?,
+        evidence: from_json("evidence.json", &entries["evidence.json"])?,
+        checklist: from_json("checklist.json", &entries["checklist.json"])?,
+        oplog: from_json("oplog.json", &entries["oplog.json"])?,
+        activity: from_json("activity.json", &entries["activity.json"])?,
+        library: from_json("library.json", &entries["library.json"])?,
+        engagement: Some(engagement),
+        blobs,
+    };
+    check_blobs(&contents)?;
+    let heads = chain_heads(&manifest.engagement_uuid, &contents.activity)?;
+    if heads != manifest.chains {
+        return Err(PackageError::tampered(
+            "activity chain heads do not match the manifest",
+        ));
+    }
+    Ok(Opened {
+        id: sha256_hex(&manifest_bytes),
+        manifest,
+        contents,
+    })
+}
+
+#[cfg(test)]
+mod tests;

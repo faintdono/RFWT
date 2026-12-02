@@ -1,6 +1,6 @@
 # Offline field mode: PM → pentester → PM handoff
 
-Status: Phase 0 and Phase 1 implemented (branches `feat/field-mode-phase0`, `feat/field-mode-phase1`); Phases 2–5 proposed · 2026-12-02
+Status: Phases 0–2 implemented (branches `feat/field-mode-phase0`, `feat/field-mode-phase1`, `feat/field-mode-phase2`); Phases 3–5 proposed · 2026-12-02
 
 ## 1. Problem
 
@@ -194,33 +194,82 @@ One binary, local modes chosen at first run of a workspace:
 
 ### 5.2 Engagement package (`.rfwtpkg`)
 
-Outer file: `age` encryption (scrypt passphrase, or X25519 recipient when the
-PM knows the tester's key). Inside, an uncompressed tar:
+*(Built in Phase 2: `crates/app/src/backend/package/`. Differs from the
+first draft, which proposed `age` over a tar; see 6.)*
+
+Outer layer, `package/crypto.rs`:
 
 ```
-manifest.json      format, kind (issue|return), engagement_uuid,
-                   instance_id + public key of the signer, seq,
-                   parent_package_sha256, app_version, schema_version,
-                   created_at, sha256 of every other entry
-manifest.sig       Ed25519 signature over manifest.json bytes
-engagement.json    engagement, scope, custom fields, members (no hashes)
-findings.json      findings with UUIDs, review state, PM comments
-checklists.json    items, status, notes, comments
+"RFWTPKG\0"   magic
+u16 BE 1      format version
+u8     1      KDF: Argon2id v1.3
+u32 BE ×3     m_cost (KiB), t_cost, p_cost   (written: 64 MiB, 3, 1)
+[16] salt, [24] nonce
+...           XChaCha20-Poly1305 ciphertext + 16-byte tag
+```
+
+The whole 63-byte header is the AEAD's associated data, so changing any
+parameter fails decryption. A wrong passphrase and a damaged file give the
+same error. Readers refuse KDF settings above 1 GiB, 16 passes or 8 lanes
+before hashing, so a crafted header cannot exhaust memory. Passphrases must
+be at least 12 characters.
+
+Plaintext, `package/archive.rs`: `"RFWTARC1"`, u32 entry count, then for each
+entry a u16 name length, the name, a u64 data length and the data. Names are
+`[a-z0-9._-/]`, no `..`, no leading `/`; readers reject duplicates, unknown
+or missing entries, truncation and trailing bytes. Nothing is ever written
+to disk from a package name.
+
+```
+manifest.json      format "rfwt-package/1", kind (issue|return|final),
+                   engagement_uuid + name, signer {instance_id, public_key},
+                   seq, parent_id, app_version, schema_version, created_at,
+                   sha256 of every other entry, activity chain heads
+manifest.sig       Ed25519 signature over the manifest.json bytes
+engagement.json    engagement, scope, custom fields, members, and the people
+                   referenced anywhere (uuid, username, display name only:
+                   never password hashes, tokens or sessions)
+findings.json      findings, by UUID
+checklist.json     items, status, notes, comments
 oplog.json
-evidence.json      metadata; blobs referenced by sha256
-activity.jsonl     hash-chained log (see 5.4)
-library.json       finding templates (issue packages only)
+evidence.json      metadata and links; screenshots referenced by sha256
+activity.json      every chained activity entry of the engagement (see 5.4)
+library.json       finding templates (issue packages only, else empty)
 blobs/<sha256>     screenshot bytes
 ```
+
+The package id is the SHA-256 of `manifest.json`, so it names the signed
+content, not the encryption.
+
+Opening (`package::open`) checks, in order: header and decryption; archive
+structure; signature, and that the signer id is the fingerprint of the
+included key; exactly the listed entries, each matching its hash; engagement
+UUID matches the manifest; blobs match their names and every screenshot has
+one; every activity chain is complete from entry 1 and every hash
+recomputes; chain heads equal the signed ones. Any failure is an error;
+there is no partial open.
+
+Checking against local state (`package::history::check`, read-only):
+packages made by this instance are refused; a pinned signer must use the
+same key; `seq` must be newer than the last package accepted from that
+signer, and `seq = last + 1` must name the last one as parent (a gap is a
+warning: snapshots replace what was skipped); every activity entry already
+held here must be present unchanged; and the signer's chains must extend the
+heads of its previous package. Unknown signers are reported as new, for
+fingerprint confirmation.
 
 - **Snapshot, not delta**: each return carries the tester's full state for
   that engagement. Imports become idempotent upserts, a lost package is
   replaced by the next one, and there is no ordering problem. Size is
   dominated by screenshots; a later optimisation can omit blobs whose hash
-  the hub already acknowledged.
-- `seq` + `parent_package_sha256` chain packages per instance, so the PM
-  sees a skipped or replayed package.
-- Built from a `VACUUM INTO` snapshot so a running instance is consistent (R11).
+  the hub already acknowledged. The whole package is held in memory.
+- Contents are read in one SQLite read transaction, a consistent snapshot
+  of a running instance (R11) without `VACUUM INTO`'s temporary copy.
+  Packaging refuses an engagement with unsealed activity or a screenshot
+  missing from, or different on, disk.
+- Making a package records it (`packages`, direction `out`) and appends a
+  `package.created` activity entry, so the next package proves the previous
+  one was made. The output file is claimed before anything is recorded.
 
 ### 5.3 Identity and keys
 
@@ -360,26 +409,34 @@ CREATE TABLE instance (
   private_key BLOB NOT NULL,
   created_at TEXT NOT NULL
 );
--- Phase 2+:
+-- Built in Phase 2 (0015_packages.sql):
 CREATE TABLE peers (               -- pinned keys
   instance_id TEXT PRIMARY KEY,
   public_key BLOB NOT NULL,
-  label TEXT NOT NULL,
-  confirmed_at TEXT                -- null until fingerprint confirmed
+  label TEXT NOT NULL DEFAULT '',
+  confirmed_at TEXT,               -- null until fingerprint confirmed
+  created_at TEXT NOT NULL
 );
 CREATE TABLE packages (
-  sha256 TEXT PRIMARY KEY,
+  id TEXT PRIMARY KEY,             -- sha256 of manifest.json
   engagement_id INTEGER NOT NULL REFERENCES engagements(id),
   direction TEXT NOT NULL CHECK (direction IN ('out','in')),
   kind TEXT NOT NULL CHECK (kind IN ('issue','return','final')),
-  peer_instance_id TEXT NOT NULL,
-  seq INTEGER NOT NULL,
-  chain_head TEXT,
-  status TEXT NOT NULL CHECK (status IN ('created','verified','imported','rejected')),
+  signer_instance_id TEXT NOT NULL,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  parent_id TEXT,
   note TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL,
-  UNIQUE (peer_instance_id, direction, seq)
+  UNIQUE (engagement_id, signer_instance_id, seq)
 );
+CREATE TABLE package_chain_heads ( -- what the signer's next package must extend
+  package_id TEXT NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  lseq INTEGER NOT NULL,
+  hash TEXT NOT NULL,
+  PRIMARY KEY (package_id, instance_id)
+);
+-- Phase 3+:
 ALTER TABLE engagements ADD COLUMN handoff_state TEXT
   CHECK (handoff_state IN ('issued','in_review','returned'));  -- NULL = server use
 ALTER TABLE findings ADD COLUMN review_state TEXT NOT NULL DEFAULT 'pending';
@@ -392,7 +449,8 @@ ALTER TABLE findings ADD COLUMN origin_instance TEXT;
 |---|---|---|---|
 | Transport | Snapshot packages | Deltas | Idempotent, survives lost packages, much simpler; costs size. |
 | Integrity | Ed25519 + hash chain | HMAC with a shared secret | Shared secret lets either side forge the other's packages and must itself be transported. |
-| Encryption | `age` | Custom AES-GCM + Argon2 | Audited format and tooling (`age` CLI can open packages in an emergency); one extra dependency, which `cargo deny` will vet. |
+| Encryption | XChaCha20-Poly1305 + Argon2id, own 63-byte header | `age` over tar | Chosen in Phase 2. Both primitives are RustCrypto crates (Argon2 already used for passwords); one new dependency instead of `age`'s tree, no tar extraction paths, and Argon2id is stronger than `age`'s scrypt for passphrases. Cost: no external tool opens packages, so `package inspect` and the golden fixture document the format. Per-recipient X25519 keys can be added as a second KDF id later. |
+| Archive | Own length-prefixed format | tar | A few dozen lines, nothing written to disk by name, exact-entry checks. |
 | Conflicts | Field ownership | Generic 3-way merge / CRDT | Workflow already separates who edits what; ownership removes conflicts instead of resolving them. |
 | IDs | Add UUID column | Replace integer PKs | Keeps every existing query, URL and FK working. |
 | Packaging | One embedded static binary | Binary + site folder | One file to hash, carry and verify. |
@@ -439,12 +497,20 @@ Each phase is one PR, shippable on its own, with tests in `crates/app`.
    change it records (today they are separate statements, as before). Worth
    doing before packages rely on the log being complete.
 
-**Phase 2 – Package format**
-9. `backend/package.rs`: build (from `VACUUM INTO` snapshot), sign, encrypt;
-   open, decrypt, verify (signature, pinned key, seq, entry hashes, chain
-   prefix). Pure functions with round-trip and tamper tests (flip one byte in
-   each entry, drop an activity line, replay an old package).
-10. Golden test fixture of a package so format changes are deliberate.
+**Phase 2 – Package format** *(done)*
+9. `backend/package/`: `collect` (snapshot in one read transaction), `build`
+   (sign, archive, encrypt), `open` (decrypt, verify signature, entries,
+   blobs, chains), `history::check` (pinned key, seq/parent, no rewritten or
+   rolled-back activity). Migration `0015_packages.sql`. Tests cover the
+   round trip, a wrong passphrase, hostile KDF settings, edited entries with
+   and without re-signing, removed or edited activity, missing, swapped and
+   extra files, forged chain heads, replays, wrong parents, rollbacks and
+   rewritten history.
+10. Golden fixture `crates/app/tests/fixtures/golden-v1.rfwtpkg`: must keep
+    opening, and this build must reproduce it byte for byte (regenerate with
+    `RFWT_REGENERATE_GOLDEN=1` only for a deliberate format change).
+    CLI: `rfwt-server package make|inspect` (nothing is imported yet).
+    Not done: importing (Phase 3/4) and the UI.
 
 **Phase 3 – Issue (PM → pentester)**
 11. Hub: "Issue to pentester" on the engagement (choose member, passphrase or

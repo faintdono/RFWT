@@ -25,6 +25,18 @@ Local workspace (one machine, loopback only, everything in one folder):
 Checks:
     rfwt-server verify [<dir>]     recompute the activity log hash chains of a
                                    workspace, or of RFWT_DATABASE_URL (read-only)
+
+Packages (encrypted, signed engagement snapshots to carry between machines):
+    rfwt-server package make <engagement> --kind issue|return|final
+                             [--workspace <dir>] [-o <file>]
+        <engagement> is its number or UUID. Without --workspace, uses
+        RFWT_DATABASE_URL and RFWT_FILES_DIR like the server does.
+    rfwt-server package inspect <file> [--workspace <dir>]
+        check a package's signature and contents; with --workspace, also
+        whether that workspace could accept it (nothing is imported)
+
+    The passphrase is asked on the terminal, or read as one line from
+    standard input when that is not a terminal.
 ";
 
 fn env_or(name: &str, default: &str) -> String {
@@ -42,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("init") => exit_on_error(init(&args[1..])),
         Some("open") => exit_on_error(open(&args[1..]).await),
         Some("verify") => exit_on_error(verify(&args[1..]).await),
+        Some("package") => exit_on_error(package(&args[1..]).await),
         _ => serve(&args).await,
     }
 }
@@ -259,6 +272,212 @@ async fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// `package make|inspect`.
+async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use rfwt_app::backend::package::{self, KdfParams, Kind, collect, history};
+
+    let workspace = flag_value(args, "--workspace")
+        .map(|d| Workspace::load(Path::new(d)))
+        .transpose()?;
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut it = args.iter().skip(1);
+        while let Some(a) = it.next() {
+            if matches!(a.as_str(), "--workspace" | "--kind" | "-o") {
+                it.next();
+            } else if !a.starts_with('-') {
+                out.push(a);
+            }
+        }
+        out
+    };
+
+    match args.first().map(String::as_str) {
+        Some("make") => {
+            let [engagement] = positional[..] else {
+                return Err("usage: package make <engagement> --kind issue|return|final".into());
+            };
+            let kind = match flag_value(args, "--kind") {
+                Some("issue") => Kind::Issue,
+                Some("return") => Kind::Return,
+                Some("final") => Kind::Final,
+                _ => return Err("--kind must be issue, return or final".into()),
+            };
+            let (pool, files_dir) = match &workspace {
+                Some(ws) => (connect_file(&ws.database_file()).await?, ws.files_dir()),
+                None => (
+                    connect(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db")).await?,
+                    PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
+                ),
+            };
+            let found: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, name FROM engagements WHERE CAST(id AS TEXT) = ? OR uuid = ?",
+            )
+            .bind(engagement)
+            .bind(engagement)
+            .fetch_optional(&pool)
+            .await?;
+            let Some((engagement_id, name)) = found else {
+                return Err(format!("no engagement {engagement}").into());
+            };
+            println!(
+                "Engagement {engagement_id} \"{name}\", {} package.",
+                kind.key()
+            );
+            let out = match flag_value(args, "-o") {
+                Some(path) => PathBuf::from(path),
+                None => {
+                    let (stamp,): (String,) =
+                        sqlx::query_as("SELECT strftime('%Y%m%d-%H%M%S', 'now')")
+                            .fetch_one(&pool)
+                            .await?;
+                    PathBuf::from(format!(
+                        "rfwt-{engagement_id}-{}-{stamp}.{}",
+                        kind.key(),
+                        package::EXTENSION
+                    ))
+                }
+            };
+            // Claimed before the package is recorded, so a bad path costs nothing.
+            let mut file = create_private(&out)?;
+            let passphrase = read_passphrase(true)?;
+            let built = async {
+                let built = collect::make(
+                    &pool,
+                    &files_dir,
+                    engagement_id,
+                    kind,
+                    &passphrase,
+                    KdfParams::RECOMMENDED,
+                )
+                .await?;
+                file.write_all(&built.file)?;
+                file.sync_all()?;
+                Ok::<_, Box<dyn std::error::Error>>(built)
+            }
+            .await
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&out);
+            })?;
+            println!("Wrote {} ({} bytes).", out.display(), built.file.len());
+            print_manifest(&built.id, &built.manifest);
+            println!(
+                "Send the passphrase separately from the file, and have the receiver \
+                 compare the signer fingerprint with you by phone or in person."
+            );
+            Ok(())
+        }
+        Some("inspect") => {
+            let [file] = positional[..] else {
+                return Err("usage: package inspect <file> [--workspace <dir>]".into());
+            };
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let passphrase = read_passphrase(false)?;
+            let opened = package::open(&bytes, &passphrase)?;
+            print_manifest(&opened.id, &opened.manifest);
+            let c = &opened.contents;
+            println!(
+                "contents:     {} findings, {} evidence ({} files), {} checklist items, \
+                 {} log entries, {} activity entries, {} templates",
+                c.findings.len(),
+                c.evidence.len(),
+                c.blobs.len(),
+                c.checklist.len(),
+                c.oplog.len(),
+                c.activity.len(),
+                c.library.len()
+            );
+            if let Some(ws) = &workspace {
+                // Opened as `open` does (a new workspace gets its database and
+                // identity); the check itself only reads.
+                let pool = connect_file(&ws.database_file()).await?;
+                let mut conn = pool.acquire().await?;
+                let report = history::check(&mut conn, &opened).await?;
+                match &report.signer {
+                    history::SignerStatus::New => println!(
+                        "signer:       NEW to this workspace; confirm the fingerprint with the sender"
+                    ),
+                    history::SignerStatus::Known { label, confirmed } => println!(
+                        "signer:       known as \"{label}\"{}",
+                        if *confirmed {
+                            ", confirmed"
+                        } else {
+                            ", NOT confirmed"
+                        }
+                    ),
+                }
+                match report.engagement_id {
+                    Some(id) => println!("engagement:   {id} in this workspace"),
+                    None => println!("engagement:   not in this workspace yet"),
+                }
+                for w in &report.warnings {
+                    println!("warning:      {w}");
+                }
+                println!("history:      consistent with this workspace");
+            }
+            Ok(())
+        }
+        _ => Err("usage: package make|inspect (see rfwt-server help)".into()),
+    }
+}
+
+fn print_manifest(id: &str, m: &rfwt_app::backend::package::Manifest) {
+    println!("package:      {id}");
+    println!(
+        "engagement:   \"{}\" ({})",
+        m.engagement_name, m.engagement_uuid
+    );
+    println!("kind:         {}, #{}", m.kind.key(), m.seq);
+    if let Some(parent) = &m.parent_id {
+        println!("follows:      {parent}");
+    }
+    println!("signer:       {}", group4(&m.signer.instance_id));
+    println!("created:      {} by RFWT {}", m.created_at, m.app_version);
+}
+
+/// "0a1b2c3d..." as "0a1b 2c3d ...", easier to read aloud.
+fn group4(s: &str) -> String {
+    s.as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Terminal: hidden prompt (twice when choosing one). Otherwise one line of stdin.
+fn read_passphrase(choose: bool) -> Result<String, Box<dyn std::error::Error>> {
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    if !choose {
+        return Ok(prompt_hidden("Passphrase: ")?);
+    }
+    loop {
+        let p = prompt_hidden("Choose a passphrase (12+ characters): ")?;
+        if p.chars().count() < rfwt_app::backend::package::crypto::MIN_PASSPHRASE {
+            eprintln!("Too short.");
+            continue;
+        }
+        if prompt_hidden("Repeat passphrase: ")? == p {
+            return Ok(p);
+        }
+        eprintln!("Passphrases do not match.");
+    }
+}
+
+/// Refuses to overwrite; readable by the owner only.
+fn create_private(path: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
 /// First start of a workspace: ask for the account on the terminal, so the
