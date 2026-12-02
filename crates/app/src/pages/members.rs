@@ -333,7 +333,9 @@ fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl I
                     view! {
                         <p class="handoff-note handoff-state" role="status">
                             "The final return was sent, so this copy is read-only. If the PM \
-                             reopens the engagement, import their update to carry on."
+                             reopens the engagement, import their update to carry on. When the \
+                             PM confirms they imported it, stop RFWT and remove this copy with \
+                             rfwt-server wipe <folder>."
                         </p>
                     }
                 })}
@@ -341,8 +343,10 @@ fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl I
                 .then(|| {
                     view! {
                         <p class="handoff-note handoff-state" role="status">
-                            "The pentester sent their final return. Issue a new package to \
-                             hand the engagement back to them."
+                            "The pentester sent their final return, and the findings are now \
+                             owned here. Tell them it arrived, so they can wipe their copy. Set \
+                             the engagement to closed when reporting is done to make it \
+                             read-only, or issue a new package to hand it back."
                         </p>
                     }
                 })}

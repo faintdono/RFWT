@@ -102,11 +102,20 @@ pub fn EngagementLayout() -> impl IntoView {
                             {e.managed_by
                                 .as_deref()
                                 .map(|hub| {
+                                    let locked = e.handoff.as_deref() == Some("returned");
                                     view! {
                                         <p class="handoff-note" role="note">
-                                            "Field copy. Details and team come from the PM's RFWT ("
+                                            {if locked {
+                                                "Locked: the final return was sent. Nothing can be changed here unless the PM issues the engagement again (RFWT "
+                                            } else {
+                                                "Field copy. Details and team come from the PM's RFWT ("
+                                            }}
                                             <span class="mono">{super::members::group4(hub)}</span>
-                                            "); your findings, evidence, checklist and log go back in your return package."
+                                            {if locked {
+                                                "). Once the PM confirms the import, remove this copy with rfwt-server wipe."
+                                            } else {
+                                                "); your findings, evidence, checklist and log go back in your return package."
+                                            }}
                                         </p>
                                     }
                                 })}

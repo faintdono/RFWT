@@ -233,6 +233,127 @@ pub fn check_listen_override(value: Option<&str>) -> Result<(), WorkspaceError> 
     }
 }
 
+/// What `wipe` did: the paths it overwrote and removed, and anything left in
+/// the folder because RFWT did not put it there.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WipeReport {
+    pub removed: Vec<PathBuf>,
+    pub kept: Vec<PathBuf>,
+}
+
+impl Workspace {
+    /// Whether this entry of the workspace folder is one RFWT writes: the
+    /// settings, the database with its WAL, journal and pre-migration
+    /// backups, and the evidence files.
+    fn owns(name: &str) -> bool {
+        name == CONFIG_FILE || name == "files" || name.starts_with("rfwt.db")
+    }
+
+    /// True while something (normally `rfwt-server open`) listens on this
+    /// workspace's port, so its database must not be removed underneath it.
+    pub fn in_use(&self) -> bool {
+        std::net::TcpListener::bind(self.listen_addr()).is_err()
+    }
+
+    /// Overwrites every file RFWT put in the workspace with zeros, removes
+    /// them, and removes the folder if nothing else is left in it. Files
+    /// RFWT did not create are left alone and listed in the report.
+    ///
+    /// Overwriting is best effort: on SSDs and journaling or copy-on-write
+    /// file systems old blocks can survive it. Full-disk encryption is what
+    /// protects them.
+    pub fn wipe(self) -> Result<WipeReport, WorkspaceError> {
+        let io = |what: &str, path: &Path, e: std::io::Error| {
+            WorkspaceError(format!("Cannot {what} {}: {e}", path.display()))
+        };
+        let mut report = WipeReport::default();
+        let entries = std::fs::read_dir(&self.dir).map_err(|e| io("read", &self.dir, e))?;
+        let mut owned = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| io("read", &self.dir, e))?;
+            let path = entry.path();
+            if entry.file_name().to_str().is_some_and(Self::owns) {
+                owned.push(path);
+            } else {
+                report.kept.push(path);
+            }
+        }
+        // The settings last: until they are gone the folder is still
+        // recognisable as a workspace, so an interrupted wipe can be rerun.
+        owned.sort_by_key(|p| p.file_name().is_some_and(|n| n == CONFIG_FILE));
+        for path in owned {
+            shred(&path, &mut report.removed).map_err(|e| io("wipe", &path, e))?;
+        }
+        report.kept.sort();
+        if report.kept.is_empty() {
+            std::fs::remove_dir(&self.dir).map_err(|e| io("remove", &self.dir, e))?;
+            report.removed.push(self.dir);
+        }
+        Ok(report)
+    }
+}
+
+/// Zero-fills and removes a file, or a folder's files depth first. Links
+/// are removed, never followed.
+fn shred(path: &Path, removed: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            shred(&entry?.path(), removed)?;
+        }
+        std::fs::remove_dir(path)?;
+    } else {
+        if meta.is_file() && meta.len() > 0 {
+            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            let zeros = vec![0u8; 1 << 20];
+            let mut left = meta.len();
+            while left > 0 {
+                let n = left.min(zeros.len() as u64) as usize;
+                file.write_all(&zeros[..n])?;
+                left -= n as u64;
+            }
+            file.sync_all()?;
+        }
+        std::fs::remove_file(path)?;
+    }
+    removed.push(path.to_owned());
+    Ok(())
+}
+
+/// Reasons not to wipe this workspace yet, in plain words; empty when it is
+/// safe. A field workspace is safe once every engagement in it sent its
+/// final return. A hub holds the PM's master copy and is never "safe".
+pub async fn wipe_blockers(
+    pool: &sqlx::SqlitePool,
+    mode: Mode,
+) -> Result<Vec<String>, sqlx::Error> {
+    if mode == Mode::Hub {
+        return Ok(vec![
+            "This is a PM workspace (hub): it holds the master copy of its engagements. \
+             Export what you need to keep first."
+                .to_owned(),
+        ]);
+    }
+    let open: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT name, handoff_state FROM engagements
+         WHERE deleted_at IS NULL AND handoff_state IS NOT 'returned'
+         ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(open
+        .into_iter()
+        .map(|(name, _)| {
+            format!(
+                "\"{name}\" has no final return yet. Make one (Team page, \"Final return\") \
+                 and check that the PM imported it."
+            )
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +411,91 @@ mod tests {
                 .0
                 .contains("not an RFWT workspace")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wipe_removes_only_what_rfwt_wrote() {
+        let dir = temp("wipe");
+        let ws = Workspace::init(&dir, Mode::Field, 3002).unwrap();
+        std::fs::write(ws.database_file(), b"client secrets").unwrap();
+        std::fs::write(ws.dir.join("rfwt.db-wal"), b"wal").unwrap();
+        std::fs::write(ws.dir.join("rfwt.db.before-0017.bak"), b"old").unwrap();
+        std::fs::create_dir_all(ws.files_dir().join("ab")).unwrap();
+        std::fs::write(ws.files_dir().join("ab").join("shot"), vec![7u8; 3 << 20]).unwrap();
+        std::fs::write(ws.dir.join("notes.txt"), b"mine").unwrap();
+
+        let report = ws.clone().wipe().unwrap();
+        assert_eq!(report.kept, vec![ws.dir.join("notes.txt")]);
+        assert!(report.removed.contains(&ws.database_file()));
+        assert!(report.removed.contains(&ws.files_dir()));
+        assert_eq!(
+            report.removed.last(),
+            Some(&ws.dir.join(CONFIG_FILE)),
+            "settings go last"
+        );
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("notes.txt")]);
+
+        // Nothing foreign left: the folder goes too.
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
+        let ws = Workspace::init(&dir, Mode::Field, 3002).unwrap();
+        std::fs::write(ws.database_file(), b"x").unwrap();
+        let report = ws.wipe().unwrap();
+        assert!(report.kept.is_empty());
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wipe_does_not_follow_links() {
+        let dir = temp("wipe-link");
+        let outside = temp("wipe-outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"untouched").unwrap();
+        let ws = Workspace::init(&dir, Mode::Field, 3003).unwrap();
+        std::fs::create_dir_all(ws.files_dir()).unwrap();
+        std::os::unix::fs::symlink(outside.join("keep"), ws.files_dir().join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.files_dir().join("dirlink")).unwrap();
+        ws.wipe().unwrap();
+        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"untouched");
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wipe_waits_for_the_final_return() {
+        let dir = temp("wipe-check");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = rfwt_app::backend::connect_file(&dir.join("rfwt.db"))
+            .await
+            .unwrap();
+        assert_eq!(
+            wipe_blockers(&pool, Mode::Field).await.unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(wipe_blockers(&pool, Mode::Hub).await.unwrap().len(), 1);
+        sqlx::query(
+            "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status, managed_by,
+                                      handoff_state)
+             VALUES ('Acme', 'Acme', 'web', '2026-01-01', '2026-01-02', 'active', 'pm',
+                     'issued')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let blockers = wipe_blockers(&pool, Mode::Field).await.unwrap();
+        assert_eq!(blockers.len(), 1);
+        assert!(blockers[0].contains("\"Acme\" has no final return"));
+        sqlx::query("UPDATE engagements SET handoff_state = 'returned'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(wipe_blockers(&pool, Mode::Field).await.unwrap().is_empty());
+        pool.close().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -206,7 +206,9 @@ imported on the field copy the same way, carries the review, scope and team
 changes down without touching the pentester's work. Ticking **Final return**
 makes the field copy read-only and closes the handoff on the PM's side; a new
 issue package reopens it. Findings and evidence stay editable only on the
-RFWT where they were written.
+RFWT where they were written. When the work is with the PM, the pentester
+stops RFWT and runs `rfwt-server wipe ~/rfwt/acme-field`. Step-by-step
+runbooks for both sides are in [field-mode.md](field-mode.md).
 
 ### Single-file Linux binary
 

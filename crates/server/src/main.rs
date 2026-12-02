@@ -24,6 +24,9 @@ Local workspace (one machine, loopback only, everything in one folder):
                                           create a pentester's field workspace
                                           from the PM's issue package
     rfwt-server open <dir> [--no-browser] start it and open the browser
+    rfwt-server wipe <dir> [--force]      overwrite and delete a workspace's
+                                          database and evidence when the
+                                          engagement is over (stop it first)
 
 Checks:
     rfwt-server verify [<dir>]     recompute the activity log hash chains of a
@@ -61,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("init") => exit_on_error(init(&args[1..]).await),
         Some("open") => exit_on_error(open(&args[1..]).await),
         Some("verify") => exit_on_error(verify(&args[1..]).await),
+        Some("wipe") => exit_on_error(wipe(&args[1..]).await),
         Some("package") => exit_on_error(package(&args[1..]).await),
         _ => serve(&args).await,
     }
@@ -346,6 +350,83 @@ async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         open_browser(&url);
     }
     axum::serve(listener, router.into_make_service()).await?;
+    Ok(())
+}
+
+/// `wipe <dir> [--force]`: overwrite and delete a local workspace once its
+/// work is with the PM. Refuses while the workspace is running, and without
+/// `--force` while an engagement in it has no final return (or for a hub).
+/// Always asks for the folder name on the terminal.
+async fn wipe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let ws = Workspace::load(dir_arg(args)?)?;
+    let force = args.iter().any(|a| a == "--force");
+    if ws.in_use() {
+        return Err(format!(
+            "port {} is in use: stop `rfwt-server open` for this workspace first",
+            ws.port
+        )
+        .into());
+    }
+    let pool = connect_file(&ws.database_file()).await?;
+    let blockers = workspace::wipe_blockers(&pool, ws.mode).await?;
+    let summary: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT e.name,
+                (SELECT COUNT(*) FROM findings f WHERE f.engagement_id = e.id),
+                (SELECT COUNT(*) FROM evidence v WHERE v.engagement_id = e.id)
+         FROM engagements e WHERE e.deleted_at IS NULL ORDER BY e.id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    pool.close().await;
+
+    println!("{} workspace {}", ws.mode.key(), ws.dir.display());
+    for (name, findings, evidence) in &summary {
+        println!("  \"{name}\": {findings} findings, {evidence} evidence items");
+    }
+    if !blockers.is_empty() {
+        for b in &blockers {
+            eprintln!("  - {b}");
+        }
+        if !force {
+            return Err(
+                "not wiped. Add --force to wipe anyway; the data cannot be recovered".into(),
+            );
+        }
+        eprintln!("--force: wiping anyway.");
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("wipe asks for confirmation, so run it in a terminal".into());
+    }
+    let name = ws
+        .dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    println!(
+        "This overwrites and deletes the database, its backups and every evidence file \
+         in this folder. It cannot be undone."
+    );
+    if prompt(&format!("Type the folder name ({name}) to wipe it: "))?.trim() != name {
+        return Err("not wiped".into());
+    }
+    let dir = ws.dir.clone();
+    let report = ws.wipe()?;
+    println!(
+        "Wiped {} ({} paths removed).",
+        dir.display(),
+        report.removed.len()
+    );
+    if !report.kept.is_empty() {
+        println!("Left in place (not created by RFWT):");
+        for path in &report.kept {
+            println!("  {}", path.display());
+        }
+    }
+    println!(
+        "Overwriting cannot reach every copy on SSDs or journaling file systems; \
+         full-disk encryption is what protects the deleted data. Delete package \
+         files (.rfwtpkg) you made or received separately."
+    );
     Ok(())
 }
 

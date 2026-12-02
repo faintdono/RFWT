@@ -1,6 +1,6 @@
 # Offline field mode: PM → pentester → PM handoff
 
-Status: Phases 0–3 implemented (branches `feat/field-mode-phase0` … `feat/field-mode-phase3`); Phases 4–5 proposed · 2026-12-02
+Status: Phases 0–5 implemented (branches `feat/field-mode-phase0` … `feat/field-mode-phase4`) · 2026-12-02. Runbooks: [field-mode.md](field-mode.md)
 
 ## 1. Problem
 
@@ -575,10 +575,19 @@ Each phase is one PR, shippable on its own, with tests in `crates/app`.
     Not done: a "changes since last return" diff view (the per-import
     summary stands in for it); key derivation runs on the request task.
 
-**Phase 5 – Wrap-up**
-16. Locked state after final acceptance; "Wipe local workspace".
-17. `docs/field-mode.md`: PM and pentester runbooks, threat model and the
-    stated guarantee from 5.4, emergency fallback (option A) steps.
+**Phase 5 – Wrap-up** *(done)*
+18. Locked state: after the final return the field copy refuses changes
+    (Phase 4) and its engagement banner says so; the PM's Team page points
+    to closing the engagement. `rfwt-server wipe <dir> [--force]`
+    (`workspace::Workspace::wipe`) refuses while the workspace's port is in
+    use, and without `--force` for a hub or while an engagement has no final
+    return; it asks for the folder name on a terminal, zero-fills and removes
+    the files RFWT wrote (settings last, links never followed), and leaves
+    anything else in place. The signing key is in the database, so it goes
+    with it. A UI button was left out: the running server would be deleting
+    its own database.
+19. `docs/field-mode.md`: PM and pentester runbooks, threat model and the
+    guarantee from 5.4, and the folder handover fallback (option A).
 
 Suggested order of value: Phase 0 + 1 make option A safer immediately;
 Phases 2–4 deliver the real workflow; Phase 5 is polish.

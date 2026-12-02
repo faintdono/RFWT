@@ -107,6 +107,7 @@ cargo deny --locked check
 ## Documentation
 
 - [docs/deployment.md](docs/deployment.md): building, settings, TLS, backups, and running as a local workspace with no server.
+- [docs/field-mode.md](docs/field-mode.md): PM and pentester runbooks for engagements with no server, threat model and guarantees.
 - [docs/offline-field-mode-design.md](docs/offline-field-mode-design.md): design for engagements that forbid servers (PM and pentesters on local machines).
 - [docs/adr/](docs/adr/): architecture decision records.
 - [docs/redesign-system-design.md](docs/redesign-system-design.md): UI page anatomy and component contract.
