@@ -537,6 +537,14 @@ async fn server_issues_packages_for_offline_pentesters() {
     // The package is opened as a pentester, so one must be on the team.
     let r = send(&router, post(GOOD)).await;
     assert_eq!(redirect(&r), "no-pentester");
+    // The page it redirects to renders the explanation, with its handoff data
+    // in the page's own Suspense (nested resources there broke hydration).
+    let back = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let page = send(&router, get(&back, Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("Add a pentester to the team first"), "{back}");
+    assert!(html.contains("Fingerprint of this RFWT"));
     sqlx::query(
         "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
     )

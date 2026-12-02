@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     api::*,
-    model::{CurrentUser, Role, SearchHit, people_count},
+    model::{CurrentUser, PackageRecord, Role, SearchHit, people_count},
 };
 
 #[component]
@@ -35,6 +35,11 @@ pub fn MembersPage() -> impl IntoView {
         },
         |(id, ..)| with_id(id, list_members),
     );
+    // The handoff panel's data, created here at the top of the page and read
+    // in the same Suspense as the rest: resources created inside an
+    // already-suspended view do not hydrate, and crashed the page.
+    let fingerprint = Resource::new(|| (), |_| instance_fingerprint());
+    let packages = Resource::new(move || id.get(), |id| with_id(id, list_packages));
     // Outside the list's Suspense: adding someone reloads the list but leaves
     // the dialog open, so several people can be added in a row.
     let add_open = RwSignal::new(false);
@@ -54,8 +59,21 @@ pub fn MembersPage() -> impl IntoView {
                     // The handoff panel: PMs on the PM's RFWT issue and take
                     // returns; on a field copy the pentester sends returns.
                     let field = e.managed_by.is_some();
-                    let handoff_panel = (manage || (field && e.role.can_contribute()))
-                        .then(|| view! { <OfflineHandoff engagement=eid field=field state=e.handoff.clone()/> });
+                    let handoff_panel = if manage || (field && e.role.can_contribute()) {
+                        let fingerprint = fingerprint.await.map_err(|e| err_text(&e));
+                        let packages = packages.await.unwrap_or_default();
+                        Some(view! {
+                            <OfflineHandoff
+                                engagement=eid
+                                field=field
+                                state=e.handoff.clone()
+                                fingerprint=fingerprint
+                                packages=packages
+                            />
+                        })
+                    } else {
+                        None
+                    };
                     let member_total = members.len();
                     view! {
                         <Title text=format!("Team | {} | RFWT", e.name)/>
@@ -259,10 +277,15 @@ fn fingerprint_param(fp: &str) -> Option<String> {
 /// copy the pentester sends returns and imports the PM's updates. The forms
 /// post to the server, which answers with the package file or a redirect.
 #[component]
-fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl IntoView {
+fn OfflineHandoff(
+    engagement: i64,
+    field: bool,
+    state: Option<String>,
+    /// This RFWT's fingerprint, or why it could not be read.
+    fingerprint: Result<String, String>,
+    packages: Vec<PackageRecord>,
+) -> impl IntoView {
     let query = use_query_map();
-    let fingerprint = Resource::new(|| (), |_| instance_fingerprint());
-    let history = Resource::new(move || engagement, list_packages);
     let message = move || {
         query
             .with(|q| q.get("package"))
@@ -323,14 +346,10 @@ fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl I
             </div>
             <p class="handoff-fingerprint">
                 "Fingerprint of this RFWT, for the other side to confirm: "
-                <Suspense fallback=|| view! { <span class="muted">"…"</span> }>
-                    {move || Suspend::new(async move {
-                        fingerprint
-                            .await
-                            .map(|f| view! { <span class="mono">{group4(&f)}</span> }.into_any())
-                            .unwrap_or_else(|e| view! { <span class="muted">{err_text(&e)}</span> }.into_any())
-                    })}
-                </Suspense>
+                {match fingerprint {
+                    Ok(f) => view! { <span class="mono">{group4(&f)}</span> }.into_any(),
+                    Err(e) => view! { <span class="muted">{e}</span> }.into_any(),
+                }}
             </p>
             {(field && returned)
                 .then(|| {
@@ -454,51 +473,49 @@ fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl I
                     </form>
                 }
             }
-            <Suspense>
-                {move || Suspend::new(async move {
-                    let rows = history.await.unwrap_or_default();
-                    (!rows.is_empty())
-                        .then(|| {
-                            view! {
-                                <h3 class="handoff-title">"Packages"</h3>
-                                <div class="table-wrap" tabindex="0" role="region" aria-label="Packages">
-                                    <table class="data-table">
-                                        <thead>
-                                            <tr>
-                                                <th scope="col">"When"</th>
-                                                <th scope="col">"Package"</th>
-                                                <th scope="col">"From"</th>
-                                                <th scope="col">"Changes"</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {rows
-                                                .into_iter()
-                                                .map(|p| {
-                                                    let what = format!(
-                                                        "{} {} #{}",
-                                                        if p.direction == "out" { "Sent" } else { "Received" },
-                                                        p.kind,
-                                                        p.seq,
-                                                    );
-                                                    let from = p.signer.chars().take(16).collect::<String>();
-                                                    view! {
-                                                        <tr>
-                                                            <td class="mono muted" data-label="When">{p.at.replace('T', " ").replace('Z', "")}</td>
-                                                            <td data-label="Package">{what}</td>
-                                                            <td class="mono muted" data-label="From">{group4(&from)}</td>
-                                                            <td data-label="Changes">{p.note}</td>
-                                                        </tr>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            }
-                        })
-                })}
-            </Suspense>
+            {
+                let rows = packages;
+                (!rows.is_empty())
+                    .then(|| {
+                        view! {
+                            <h3 class="handoff-title">"Packages"</h3>
+                            <div class="table-wrap" tabindex="0" role="region" aria-label="Packages">
+                                <table class="data-table">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">"When"</th>
+                                            <th scope="col">"Package"</th>
+                                            <th scope="col">"From"</th>
+                                            <th scope="col">"Changes"</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {rows
+                                            .into_iter()
+                                            .map(|p| {
+                                                let what = format!(
+                                                    "{} {} #{}",
+                                                    if p.direction == "out" { "Sent" } else { "Received" },
+                                                    p.kind,
+                                                    p.seq,
+                                                );
+                                                let from = p.signer.chars().take(16).collect::<String>();
+                                                view! {
+                                                    <tr>
+                                                        <td class="mono muted" data-label="When">{p.at.replace('T', " ").replace('Z', "")}</td>
+                                                        <td data-label="Package">{what}</td>
+                                                        <td class="mono muted" data-label="From">{group4(&from)}</td>
+                                                        <td data-label="Changes">{p.note}</td>
+                                                    </tr>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </tbody>
+                                </table>
+                            </div>
+                        }
+                    })
+            }
         </section>
     }
 }
