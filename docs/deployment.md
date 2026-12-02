@@ -224,6 +224,37 @@ CI builds these for `x86_64` and `aarch64` (`local-binaries` job, with SHA-256
 files) on every push to `main`. If `LEPTOS_SITE_ROOT` points at a site folder
 on disk, that folder is served instead, so server deployments are unaffected.
 
+### Windows
+
+The same commands work on Windows 10 and 11 with `rfwt-server.exe`, for a PM
+or a pentester whose machine runs Windows. CI builds a standalone
+`rfwt-server-x86_64-pc-windows-msvc.exe` (site embedded, no Visual C++
+runtime needed; `windows` job, with a SHA-256 file) on every push to `main`.
+To build it yourself on Windows:
+
+```powershell
+cargo leptos build --release
+$env:LEPTOS_OUTPUT_NAME = "rfwt"; $env:RFWT_EMBED_SITE = "target/site"
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo build -p rfwt-server --release --target x86_64-pc-windows-msvc
+```
+
+Then, in PowerShell or Windows Terminal:
+
+```powershell
+.\rfwt-server.exe init $HOME\rfwt\acme
+.\rfwt-server.exe open $HOME\rfwt\acme
+```
+
+- Passwords and passphrases are hidden as you type in the console.
+- `chmod 700` has no Windows equivalent here: keep workspaces under your
+  user folder (`$HOME`), whose permissions already exclude other users, and
+  turn on BitLocker for the disk.
+- It listens on `127.0.0.1` only, so Windows Firewall does not ask to open a
+  port. Edge and Chrome keep you signed in over `http://127.0.0.1`.
+- `wipe` works the same way; stop `open` first, because Windows cannot delete
+  a database that is still open.
+
 ## Closed engagements
 
 Setting an engagement to **closed** makes its findings, evidence, checklists

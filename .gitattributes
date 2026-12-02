@@ -1,0 +1,7 @@
+# Keep LF on every platform. Migrations matter most: sqlx checksums them, so a
+# CRLF checkout on Windows would make an existing database refuse to start.
+* text=auto eol=lf
+*.rfwtpkg binary
+*.png binary
+*.ico binary
+*.woff2 binary

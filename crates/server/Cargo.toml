@@ -16,6 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 sqlx.workspace = true
+# Hidden password and passphrase prompts on Linux, macOS and Windows consoles.
+rpassword = "7.5.5"
 
 [dev-dependencies]
 # Integration tests drive the real router in-process (both already in the tree through axum).
