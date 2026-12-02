@@ -542,12 +542,38 @@ Each phase is one PR, shippable on its own, with tests in `crates/app`.
     Not done: re-issuing to an existing field copy (Phase 4, with review
     feedback), per-recipient keys.
 
-**Phase 4 – Return and review (pentester → PM)**
-13. Field: "Send to PM" (daily) and "Final return"; tombstones for deletes.
-14. Hub: import with verification report, first-key fingerprint confirmation,
-    UUID upsert per ownership table, review states, "changes since last
-    return" view.
-15. Re-issue carries review feedback down; field shows it read-only.
+**Phase 4 – Return and review (pentester → PM)** *(done)*
+13. Migration `0017_review.sql`: `origin_instance` on findings, evidence,
+    evidence links, checklist comments and oplog entries (NULL = owned
+    here), and `review_state` / `review_note` on findings. Package format
+    stays `rfwt-package/1`: the new fields have serde defaults, and the
+    old golden fixture (`golden-v1-no-owners.rfwtpkg`) must keep opening.
+14. Field: the Team page sends a return package (daily) or the final
+    return (checkbox); `package make --kind return|final` on the command
+    line. Returns are made only on a field copy, issues only on the PM's
+    RFWT. Packages are full snapshots, so no tombstones: a row the signer
+    owns that is missing from its newer package is deleted on import.
+15. Import (`backend::package::import::apply`, Team page form
+    `POST /engagements/{id}/package/import`, `rfwt-server package import`):
+    verification as before, then the first package from an unknown signer
+    stops with its fingerprint until the user confirms it. Rows are matched
+    by UUID and applied only if the signer owns them; rows this RFWT owns
+    are never touched by a package. PM-owned data (engagement details,
+    team, custom fields, library, checklist structure, review state and
+    note) travel only from the managing RFWT. Checklist results and notes:
+    last writer by `updated_at` wins, the return on a tie. A finding a
+    return changes goes back to "Awaiting review". The import's summary
+    (`findings +1 ~0 -0, …`) is stored on the package row and listed on the
+    Team page.
+16. Review: PMs set "Approved" / "Changes requested" and a note on the
+    finding page (`review_finding`); a re-issue to the existing field copy
+    carries them down, where they are shown read-only. Findings from the
+    other side are read-only on both sides (`auth::ensure_local`).
+17. Final return: the PM's RFWT sets `handoff_state = 'returned'`, takes
+    ownership of the returned rows and refuses later returns; the field
+    copy refuses `Contribute` until the PM re-issues (MSG_FINAL).
+    Not done: a "changes since last return" diff view (the per-import
+    summary stands in for it); key derivation runs on the request task.
 
 **Phase 5 – Wrap-up**
 16. Locked state after final acceptance; "Wipe local workspace".

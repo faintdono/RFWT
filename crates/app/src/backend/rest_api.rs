@@ -428,6 +428,7 @@ pub async fn get_finding(
         created_at,
         updated_at,
         evidence,
+        handoff: None,
     })
 }
 
@@ -498,6 +499,7 @@ pub async fn update_finding(
     token.require_write()?;
     super::auth::ensure_open(pool, engagement_id).await?;
     let existing = get_finding(pool, token, engagement_id, finding_id).await?;
+    super::auth::ensure_local(pool, super::auth::Owned::Finding, finding_id).await?;
 
     let title = match input.title {
         Some(v) => required("Title", &v, 300)?,

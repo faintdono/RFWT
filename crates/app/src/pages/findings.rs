@@ -12,7 +12,7 @@ use crate::{
     api::*,
     model::{
         ChecklistEntry, CurrentUser, Evidence, EvidenceKind, EvidenceOwner, Finding,
-        FindingSummary, FindingTemplate, Severity,
+        FindingSummary, FindingTemplate, ReviewState, Severity,
     },
 };
 
@@ -1830,6 +1830,7 @@ pub fn FindingPage() -> impl IntoView {
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
     let links = super::evidence::LinkActions::provide();
     let to_library = ServerAction::<AddFindingToLibrary>::new();
+    let review = ServerAction::<ReviewFinding>::new();
     let is_admin = expect_context::<CurrentUser>().is_admin;
     let adding = RwSignal::new(use_query_map().with_untracked(|q| q.get("upload").is_some()));
     // The edit panel at the top of the main column, opened from the aside.
@@ -1877,6 +1878,7 @@ pub fn FindingPage() -> impl IntoView {
                 add_text.version().get(),
                 remove_evidence.version().get(),
                 links.version(),
+                review.version().get(),
             )
         },
         |(id, fid, ..)| async move {
@@ -1894,6 +1896,12 @@ pub fn FindingPage() -> impl IntoView {
                 let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
                 let eid = e.id;
                 let role = e.role;
+                // Offline handoff: a finding written on the other RFWT is
+                // read-only here; its author changes it there.
+                let field = e.managed_by.is_some();
+                let foreign = f.handoff.as_ref().is_some_and(|h| h.foreign);
+                let can_edit = role.can_contribute() && !foreign;
+                let handoff = f.handoff.clone();
                 // Copies for the form closures below, which take ownership of what they use.
                 let finding_id = f.id;
                 let editable = StoredValue::new(f.clone());
@@ -1927,12 +1935,11 @@ pub fn FindingPage() -> impl IntoView {
                                 }}
                             </p>
                         </div>
-                        {(role.can_contribute() || is_admin)
-                            .then(|| {
+                        {(can_edit || is_admin)
+                                            .then(|| {
                                 view! {
                                     <div class="page-actions">
-                                        {role
-                                            .can_contribute()
+                                        {can_edit
                                             .then(|| {
                                                 view! {
                                                     <button
@@ -1970,6 +1977,19 @@ pub fn FindingPage() -> impl IntoView {
                             })}
                     </header>
                     }.into_any()}
+                    {foreign
+                        .then(|| {
+                            view! {
+                                <p class="handoff-note handoff-state" role="status">
+                                    {if field {
+                                        "Written on the PM's RFWT, so it is read-only here."
+                                    } else {
+                                        "Reported from a field copy. The pentester changes it there; \
+                                         review it here and the note goes back with the next issue package."
+                                    }}
+                                </p>
+                            }
+                        })}
                     {move || {
                         matches!(update.value().get(), Some(Ok(_)))
                             .then(|| view! { <p class="form-ok finding-saved-banner" role="status">"Finding saved."</p> })
@@ -1977,8 +1997,7 @@ pub fn FindingPage() -> impl IntoView {
                     <div class="detail-layout">
                         {view! {
                         <div class="detail-main">
-                            {role
-                                .can_contribute()
+                            {can_edit
                                 .then(|| {
                                     view! {
                                         <Show when=move || editing.get()>
@@ -2030,12 +2049,12 @@ pub fn FindingPage() -> impl IntoView {
                                     view! { <div class="description">{f.description.clone()}</div> }.into_any()
                                 }}
                             </section>
-                            <WriteUp heading="Impact" id="impact-h" text=f.impact.clone() editable=role.can_contribute()/>
+                            <WriteUp heading="Impact" id="impact-h" text=f.impact.clone() editable=can_edit/>
                             <WriteUp
                                 heading="Remediation"
                                 id="remediation-h"
                                 text=f.remediation.clone()
-                                editable=role.can_contribute()
+                                editable=can_edit
                             />
                             <References refs=f.refs.clone()/>
                             <section class="section finding-evidence" aria-labelledby="evidence-h">
@@ -2069,10 +2088,10 @@ pub fn FindingPage() -> impl IntoView {
                                                         <EvidenceBlock
                                                             evidence=ev
                                                             engagement=eid
-                                                            removable=role.can_manage()
+                                                            removable=role.can_manage() && !foreign
                                                             remove=remove_evidence
                                                             owner=EvidenceOwner::Finding(finding_id)
-                                                            unlinkable=role.can_contribute()
+                                                            unlinkable=can_edit
                                                         />
                                                     }
                                                 })
@@ -2196,9 +2215,69 @@ pub fn FindingPage() -> impl IntoView {
                                     <dt>"Updated"</dt>
                                     <dd class="mono">{f.updated_at.clone()}</dd>
                                 </div>
+                                {handoff
+                                    .clone()
+                                    .map(|h| {
+                                        let chip = match h.review {
+                                            ReviewState::Approved => "chip ok",
+                                            ReviewState::ChangesRequested => "chip warn",
+                                            ReviewState::Pending => "chip neutral",
+                                        };
+                                        view! {
+                                            <div>
+                                                <dt>"Review"</dt>
+                                                <dd>
+                                                    <span class=chip>{h.review.label()}</span>
+                                                    {(!h.review_note.is_empty())
+                                                        .then(|| view! { <p class="review-note">{h.review_note.clone()}</p> })}
+                                                </dd>
+                                            </div>
+                                        }
+                                    })}
                             </dl>
-                            {role
-                                .can_manage()
+                            {(role.can_manage() && !field)
+                                .then(|| handoff.clone())
+                                .flatten()
+                                .map(|h| {
+                                    view! {
+                                        <section class="section panel-static finding-review" aria-labelledby="review-h">
+                                            <h2 id="review-h">"Review"</h2>
+                                            <ActionForm action=review>
+                                                <input type="hidden" name="id" value=eid/>
+                                                <input type="hidden" name="finding_id" value=finding_id/>
+                                                <div class="field">
+                                                    <label for="review-state">"Decision"</label>
+                                                    <select id="review-state" name="state">
+                                                        {ReviewState::ALL
+                                                            .iter()
+                                                            .map(|r| {
+                                                                view! {
+                                                                    <option value=r.key() selected=*r == h.review>
+                                                                        {r.label()}
+                                                                    </option>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </select>
+                                                </div>
+                                                <div class="field">
+                                                    <label for="review-note">"Note for the pentester"</label>
+                                                    <textarea id="review-note" name="note" rows="4">{h.review_note.clone()}</textarea>
+                                                </div>
+                                                {form_status(review.value(), Some("Review saved."))}
+                                                <button
+                                                    class="btn"
+                                                    type="submit"
+                                                    disabled=move || review.pending().get()
+                                                    aria-busy=move || review.pending().get().to_string()
+                                                >
+                                                    {move || if review.pending().get() { "Saving…" } else { "Save review" }}
+                                                </button>
+                                            </ActionForm>
+                                        </section>
+                                    }
+                                })}
+                            {(role.can_manage() && !foreign)
                                 .then(|| {
                                     view! {
                                         <section class="danger-zone finding-delete" aria-labelledby="danger-h">

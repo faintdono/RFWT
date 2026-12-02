@@ -193,8 +193,20 @@ asks whether it matches what the PM reads out (the PM sees it on the same
 Team page), then asks for the pentester's password. If several pentesters
 are on the team, add `--as <username>`. The field copy has the engagement,
 team, checklist, findings, evidence and finding library; its details and
-team can only be changed by the PM. Sending work back to the PM arrives in a
-later release.
+team can only be changed by the PM.
+
+Each day the pentester downloads a **return package** from the same Team
+page ("Send to the PM") and sends it; every return holds everything so far,
+so a lost one is replaced by the next. The PM imports it on the Team page
+("Import a return") or with `rfwt-server package import <file>`; the first
+time, the PM confirms the field copy's fingerprint, which the pentester
+reads from their Team page. The PM reviews each finding on its page
+(approved or changes requested, with a note); the next issue package,
+imported on the field copy the same way, carries the review, scope and team
+changes down without touching the pentester's work. Ticking **Final return**
+makes the field copy read-only and closes the handoff on the PM's side; a new
+issue package reopens it. Findings and evidence stay editable only on the
+RFWT where they were written.
 
 ### Single-file Linux binary
 
@@ -246,8 +258,9 @@ Account changes on the Users page are not yet recorded in it.
 A package is one engagement in a single encrypted, signed file
 (`.rfwtpkg`), for moving work between machines that cannot reach each
 other. PMs make issue packages from the Team page or the command line, and
-pentesters open them with `init --from` (see above). Returning work to the
-PM arrives later (see `docs/offline-field-mode-design.md`).
+pentesters open them with `init --from` (see above) and send return packages
+back; either side imports the other's packages on the Team page or with
+`package import` (see `docs/offline-field-mode-design.md`).
 
 ```sh
 # Server mode: same RFWT_DATABASE_URL / RFWT_FILES_DIR as the service
@@ -257,11 +270,14 @@ rfwt-server package make 3 --kind return --workspace ~/rfwt/acme-2026
 # Check a package (signature, contents, activity chains); with --workspace,
 # also whether that workspace could accept it. Nothing is imported.
 rfwt-server package inspect acme-issue.rfwtpkg --workspace ~/rfwt/field
+# Import a return (PM) or an update from the PM (field copy)
+rfwt-server package import acme-return-4.rfwtpkg --workspace ~/rfwt/acme-2026
 ```
 
 The engagement is given by number or UUID. The passphrase (12+ characters)
 is asked on the terminal, or read as one line from standard input when that
-is not a terminal. Files are created with mode 0600 and never overwritten.
+is not a terminal. `import` asks before trusting a new sender's fingerprint,
+so it needs a terminal the first time. Files are created with mode 0600 and never overwritten.
 
 - Send the passphrase by a different channel than the file.
 - The first time a receiver sees a signer, compare the signer fingerprint
@@ -270,4 +286,7 @@ is not a terminal. Files are created with mode 0600 and never overwritten.
   operation log, the activity log and the names of the people involved. They
   never contain password hashes, API tokens or sessions.
 - Making a package is recorded in the activity log, and each package lists
-  the previous one, so a missing or replayed package is visible.
+  the previous one, so a missing or replayed package is visible. Importing
+  refuses replays, older packages and rewritten activity history.
+- The import form accepts files up to 512 MiB; behind a reverse proxy, raise
+  its body limit for `/engagements/*/package/import` too.

@@ -597,3 +597,176 @@ async fn server_issues_packages_for_offline_pentesters() {
     .await;
     assert_eq!(r.headers()[header::LOCATION], "/login");
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn server_imports_returns_from_field_copies() {
+    use rfwt_app::backend::package::{self, KdfParams, Kind, collect, import};
+
+    const PASS: &str = "offline handoff 1";
+    // Quick key derivation: the route's own packages are covered above.
+    const FAST: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let _serial = serial();
+    let hub_dir = TempDir::new("hub");
+    let field_dir = TempDir::new("field");
+    let (router, pool, engagement) = start(hub_dir.path()).await;
+    let cookie = sign_in(&router).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess'",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let issue = collect::make(
+        &pool,
+        &hub_dir.path().join("files"),
+        engagement,
+        Kind::Issue,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+
+    // The pentester's field copy, with one new finding.
+    let field = connect(&db_url(field_dir.path())).await.unwrap();
+    let field_files = field_dir.path().join("files");
+    let opened = package::open(&issue.file, PASS).unwrap();
+    let copy = import::import_issue(&field, &field_files, &opened, "tess", true)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Stored XSS in search', 'high', ?)",
+    )
+    .bind(copy.engagement_id)
+    .bind(copy.user_id)
+    .execute(&field)
+    .await
+    .unwrap();
+    let ret = collect::make(
+        &field,
+        &field_files,
+        copy.engagement_id,
+        Kind::Return,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+    let field_id = package::open(&ret.file, PASS)
+        .unwrap()
+        .manifest
+        .signer
+        .instance_id;
+
+    let upload = |file: &[u8], fields: &[(&str, &str)]| {
+        let (content_type, body) = multipart(fields, file);
+        Request::post(format!("/engagements/{engagement}/package/import"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let location = |r: Response<Body>| {
+        let l = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+        l.split_once('?').map(|(_, q)| q.to_owned()).unwrap_or(l)
+    };
+    let findings = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM findings WHERE engagement_id = ?")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        n
+    };
+    let before = findings().await;
+
+    // Problems come back as codes, and change nothing.
+    let r = send(
+        &router,
+        upload(&ret.file, &[("passphrase", "not the passphrase")]),
+    )
+    .await;
+    assert_eq!(location(r), "import=passphrase");
+    let r = send(
+        &router,
+        upload(b"not a package at all", &[("passphrase", PASS)]),
+    )
+    .await;
+    assert!(
+        ["import=format", "import=passphrase"].contains(&location(r).as_str()),
+        "garbage is refused"
+    );
+    let r = send(&router, upload(&issue.file, &[("passphrase", PASS)])).await;
+    assert_eq!(
+        location(r),
+        "import=rejected",
+        "the hub's own issue package"
+    );
+
+    // A new sender's fingerprint is confirmed by the user first.
+    let r = send(&router, upload(&ret.file, &[("passphrase", PASS)])).await;
+    assert_eq!(location(r), format!("import=confirm&fp={field_id}"));
+    assert_eq!(findings().await, before);
+    let r = send(
+        &router,
+        upload(
+            &ret.file,
+            &[("passphrase", PASS), ("fingerprint", &field_id)],
+        ),
+    )
+    .await;
+    assert_eq!(location(r), "import=ok");
+    assert_eq!(findings().await, before + 1);
+    let (state, origin, logged): (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT handoff_state,
+                (SELECT origin_instance FROM findings
+                 WHERE engagement_id = e.id AND title = 'Stored XSS in search'),
+                (SELECT COUNT(*) FROM activity
+                 WHERE engagement_id = e.id AND action = 'package.imported')
+         FROM engagements e WHERE id = ?",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state.as_deref(), Some("in_review"));
+    assert_eq!(origin.as_deref(), Some(field_id.as_str()));
+    assert!(logged >= 1);
+
+    // The same package twice is a replay.
+    let r = send(
+        &router,
+        upload(
+            &ret.file,
+            &[("passphrase", PASS), ("fingerprint", &field_id)],
+        ),
+    )
+    .await;
+    assert_eq!(location(r), "import=rejected");
+
+    // Without a session nothing is imported.
+    let (content_type, body) = multipart(&[("passphrase", PASS)], &ret.file);
+    let r = send(
+        &router,
+        Request::post(format!("/engagements/{engagement}/package/import"))
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+}

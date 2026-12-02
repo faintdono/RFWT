@@ -113,7 +113,11 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
         .route("/engagements/{id}/oplog/csv", get(oplog_csv))
         .route("/engagements/{id}/report.md", get(report_markdown))
         .route("/engagements/{id}/export.json", get(export_json))
-        .route("/engagements/{id}/package", post(issue_package))
+        .route("/engagements/{id}/package", post(make_package))
+        .route(
+            "/engagements/{id}/package/import",
+            post(import_package).layer(DefaultBodyLimit::max(MAX_PACKAGE_BYTES)),
+        )
         .merge(api_routes::router())
         .leptos_routes_with_context(
             &state,
@@ -495,20 +499,28 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
     result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
 }
 
+/// Largest package accepted for import (it is held in memory).
+const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
+
 #[derive(serde::Deserialize)]
-struct IssueForm {
+struct PackageForm {
     passphrase: String,
     repeat: String,
+    /// "final" on a field copy for the last return; anything else is a
+    /// daily return there, and an issue package on the PM's RFWT.
+    #[serde(default)]
+    kind: String,
 }
 
-/// `POST /engagements/{id}/package`: the PM downloads an issue package for a
-/// pentester who works offline. Problems redirect back to the Team page with
-/// `?package=<code>`.
-async fn issue_package(
+/// `POST /engagements/{id}/package`: on the PM's RFWT, a PM downloads an
+/// issue package for a pentester who works offline; on a field copy, the
+/// pentester downloads a return (or the final return) for the PM. Problems
+/// redirect back to the Team page with `?package=<code>`.
+async fn make_package(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-    Form(form): Form<IssueForm>,
+    Form(form): Form<PackageForm>,
 ) -> Response {
     use rfwt_app::backend::package::{self, KdfParams, Kind, crypto::MIN_PASSPHRASE};
 
@@ -517,37 +529,57 @@ async fn issue_package(
         Ok(Some(u)) => u,
         _ => return Redirect::to("/login").into_response(),
     };
-    if let Err(e) = authorize(&app.pool, &user, id, Need::ManageEngagement).await {
-        return (e.status(), e.to_string()).into_response();
-    }
     let back = |code: &str| {
         Redirect::to(&format!("/engagements/{id}/members?package={code}")).into_response()
     };
+    let field_copy: Result<Option<(bool,)>, _> =
+        sqlx::query_as("SELECT managed_by IS NOT NULL FROM engagements WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&app.pool)
+            .await;
+    let field_copy = match field_copy {
+        Ok(Some((f,))) => f,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
+        Err(e) => {
+            eprintln!("package: {e}");
+            return back("error");
+        }
+    };
+    let (kind, need) = match (field_copy, form.kind.as_str()) {
+        (false, _) => (Kind::Issue, Need::ManageEngagement),
+        (true, "final") => (Kind::Final, Need::Contribute),
+        (true, _) => (Kind::Return, Need::Contribute),
+    };
+    if let Err(e) = authorize(&app.pool, &user, id, need).await {
+        return (e.status(), e.to_string()).into_response();
+    }
     if form.passphrase.chars().count() < MIN_PASSPHRASE {
         return back("short");
     }
     if form.passphrase != form.repeat {
         return back("mismatch");
     }
-    let pentesters: Result<(i64,), _> = sqlx::query_as(
-        "SELECT COUNT(*) FROM members WHERE engagement_id = ? AND role = 'pentester'",
-    )
-    .bind(id)
-    .fetch_one(&app.pool)
-    .await;
-    match pentesters {
-        Ok((0,)) => return back("no-pentester"),
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("issue package: {e}");
-            return back("error");
+    if kind == Kind::Issue {
+        let pentesters: Result<(i64,), _> = sqlx::query_as(
+            "SELECT COUNT(*) FROM members WHERE engagement_id = ? AND role = 'pentester'",
+        )
+        .bind(id)
+        .fetch_one(&app.pool)
+        .await;
+        match pentesters {
+            Ok((0,)) => return back("no-pentester"),
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("package: {e}");
+                return back("error");
+            }
         }
     }
     let built = match package::collect::make(
         &app.pool,
         &app.files_dir,
         id,
-        Kind::Issue,
+        kind,
         &form.passphrase,
         KdfParams::RECOMMENDED,
     )
@@ -555,25 +587,31 @@ async fn issue_package(
     {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("issue package for engagement {id}: {e}");
+            eprintln!("{} package for engagement {id}: {e}", kind.key());
             return back("error");
         }
+    };
+    let (action, what) = match kind {
+        Kind::Issue => ("package.issued", "issue package"),
+        Kind::Return => ("package.returned", "return package"),
+        Kind::Final => ("package.returned", "final return package"),
     };
     let _ = activity::record(
         &app.pool,
         id,
         &user,
-        "package.issued",
+        action,
         &format!(
-            "Downloaded issue package #{} ({})",
+            "Downloaded {what} #{} ({})",
             built.manifest.seq,
             &built.id[..16]
         ),
     )
     .await;
     let name = format!(
-        "{}-issue-{}.{}",
+        "{}-{}-{}.{}",
         slug(&built.manifest.engagement_name),
+        kind.key(),
         built.manifest.seq,
         package::EXTENSION
     );
@@ -596,6 +634,118 @@ async fn issue_package(
         built.file,
     )
         .into_response()
+}
+
+/// `POST /engagements/{id}/package/import`: a return from a field copy (PMs,
+/// on the PM's RFWT) or a newer issue package from the PM (the pentester, on
+/// a field copy). Multipart: `file`, `passphrase`, and `fingerprint` once the
+/// user confirmed a new sender's fingerprint. Redirects back to the Team
+/// page with `?import=<code>` (and `&fp=<fingerprint>` to confirm one).
+async fn import_package(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    mut form: Multipart,
+) -> Response {
+    use rfwt_app::backend::package::{self, PackageError, import};
+
+    let app = &state.app;
+    let user = match user_from_headers(&app.pool, &headers).await {
+        Ok(Some(u)) => u,
+        _ => return Redirect::to("/login").into_response(),
+    };
+    let back = |code: &str| {
+        Redirect::to(&format!("/engagements/{id}/members?import={code}")).into_response()
+    };
+    let local: Result<Option<(String, bool)>, _> = sqlx::query_as(
+        "SELECT uuid, managed_by IS NOT NULL FROM engagements WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&app.pool)
+    .await;
+    let (uuid, field_copy) = match local {
+        Ok(Some(row)) => row,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Not found").into_response(),
+        Err(e) => {
+            eprintln!("import: {e}");
+            return back("error");
+        }
+    };
+    // PMs import returns; on a field copy the pentester imports the PM's
+    // update (allowed after the final return too: that is how it reopens).
+    let allowed = match authorize(&app.pool, &user, id, Need::Read).await {
+        Ok(role) if field_copy => role.can_contribute(),
+        Ok(_) => authorize(&app.pool, &user, id, Need::ManageEngagement)
+            .await
+            .is_ok(),
+        Err(e) => return (e.status(), e.to_string()).into_response(),
+    };
+    if !allowed {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+
+    let (mut bytes, mut passphrase, mut fingerprint) = (None, String::new(), String::new());
+    loop {
+        match form.next_field().await {
+            Ok(Some(field)) => match field.name() {
+                Some("file") => match field.bytes().await {
+                    Ok(b) => bytes = Some(b),
+                    Err(_) => return back("too-large"),
+                },
+                Some("passphrase") => passphrase = field.text().await.unwrap_or_default(),
+                Some("fingerprint") => fingerprint = field.text().await.unwrap_or_default(),
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(_) => return back("too-large"),
+        }
+    }
+    let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
+        return back("no-file");
+    };
+    let opened = match package::open(&bytes, &passphrase) {
+        Ok(o) => o,
+        Err(PackageError::WrongPassphraseOrDamaged) => return back("passphrase"),
+        Err(PackageError::Format(_)) => return back("format"),
+        Err(e) => {
+            eprintln!("import into engagement {id}: {e}");
+            return back("tampered");
+        }
+    };
+    if opened.manifest.engagement_uuid != uuid {
+        return back("other-engagement");
+    }
+    let confirmed = fingerprint.trim() == opened.manifest.signer.instance_id;
+    match import::apply(&app.pool, &app.files_dir, &opened, confirmed).await {
+        Ok(applied) => {
+            let _ = activity::record(
+                &app.pool,
+                id,
+                &user,
+                "package.imported",
+                &format!(
+                    "Imported {} package #{}: {}",
+                    applied.kind.key(),
+                    applied.seq,
+                    applied.changes
+                ),
+            )
+            .await;
+            back("ok")
+        }
+        Err(PackageError::Unconfirmed(fp)) => {
+            Redirect::to(&format!("/engagements/{id}/members?import=confirm&fp={fp}"))
+                .into_response()
+        }
+        Err(e) => {
+            eprintln!("import into engagement {id}: {e}");
+            back(match e {
+                PackageError::Rejected(_) => "rejected",
+                PackageError::Invalid(_) => "invalid",
+                _ => "error",
+            })
+        }
+    }
 }
 
 /// `GET /engagements/{id}/oplog/csv`: the operation log, for members only.

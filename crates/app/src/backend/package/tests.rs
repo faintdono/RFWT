@@ -101,6 +101,15 @@ async fn engagement(pool: &SqlitePool, files_dir: &std::path::Path) -> i64 {
     id
 }
 
+/// Marks an engagement as a field copy, which is where returns are made.
+async fn as_field_copy(pool: &SqlitePool, eid: i64) {
+    sqlx::query("UPDATE engagements SET managed_by = 'pm-rfwt' WHERE id = ?")
+        .bind(eid)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn make_and_open_round_trip() {
     let dir = TempDir::new("roundtrip");
@@ -137,6 +146,7 @@ async fn make_and_open_round_trip() {
     assert!(!plain.windows(11).any(|w| w == b"password_hash"));
 
     // The next package from the same instance follows the first.
+    as_field_copy(&pool, eid).await;
     let second = make(&pool, &dir.0, eid, Kind::Return, PASS, FAST)
         .await
         .unwrap();
@@ -248,6 +258,7 @@ async fn tampering_is_detected() {
     let dir = TempDir::new("tamper");
     let pool = instance().await;
     let eid = engagement(&pool, &dir.0).await;
+    as_field_copy(&pool, eid).await;
     let built = make(&pool, &dir.0, eid, Kind::Return, PASS, FAST)
         .await
         .unwrap();
@@ -472,6 +483,7 @@ async fn history_rejects_replays_rollbacks_and_rewrites() {
     let tester = instance().await; // the field laptop that makes returns
     let hub = instance().await; // the PM's copy that receives them
     let eid = engagement(&tester, &dir.0).await;
+    as_field_copy(&tester, eid).await;
 
     let p1 = open(
         &make(&tester, &dir.0, eid, Kind::Return, PASS, FAST)
@@ -602,6 +614,9 @@ fn golden_contents() -> Contents {
             created_by: "22222222-2222-4222-8222-222222222222".into(),
             created_at: "2026-01-02 10:00".into(),
             updated_at: "2026-01-02 10:00".into(),
+            origin: String::new(),
+            review_state: "changes_requested".into(),
+            review_note: "Add the payload.".into(),
         }],
         activity: vec![ActivityData {
             uuid: "44444444-4444-4444-8444-444444444444".into(),
@@ -635,7 +650,9 @@ fn golden_contents() -> Contents {
             checklist_item_uuid: None,
             created_by: Some("22222222-2222-4222-8222-222222222222".into()),
             created_at: "2026-01-02 10:01".into(),
+            origin: String::new(),
         }],
+        origin: String::new(),
     });
     c.blobs.insert(sha, shot);
     rehash(&mut c);
@@ -697,6 +714,24 @@ fn golden_package_is_stable() {
         );
     }
     built.file.clear();
+}
+
+/// Packages written before rows carried owners and reviews still open, with
+/// the defaults the importer expects (owner: the signer; review: pending).
+#[test]
+fn packages_without_owners_still_open() {
+    let old = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/golden-v1-no-owners.rfwtpkg"
+    ))
+    .unwrap();
+    let opened = open(&old, PASS).unwrap();
+    let f = &opened.contents.findings[0];
+    assert_eq!(
+        (f.origin.as_str(), f.review_state.as_str()),
+        ("", "pending")
+    );
+    assert_eq!(opened.contents.evidence[0].origin, "");
 }
 
 // Import (Phase 3) ---------------------------------------------------------------
@@ -899,6 +934,7 @@ async fn issue_package_creates_a_field_copy() {
 async fn only_issue_packages_create_field_copies() {
     let dir = TempDir::new("issue-kind");
     let (hub, eid) = hub_with_tester(&dir.0).await;
+    as_field_copy(&hub, eid).await;
     let ret = make(&hub, &dir.0, eid, Kind::Return, PASS, FAST)
         .await
         .unwrap();
@@ -919,4 +955,363 @@ async fn only_issue_packages_create_field_copies() {
         .unwrap();
     assert_eq!(n, 0);
     assert_eq!(std::fs::read_dir(&field_dir.0).unwrap().count(), 0);
+}
+
+// Returns and review (Phase 4) ----------------------------------------------------
+
+async fn one(pool: &SqlitePool, sql: &'static str, id: i64) -> i64 {
+    sqlx::query_as::<_, (i64,)>(sql)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn text(pool: &SqlitePool, sql: &'static str, id: i64) -> Option<String> {
+    sqlx::query_as::<_, (Option<String>,)>(sql)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn returns_reviews_and_reissues_round_the_loop() {
+    use crate::backend::{
+        AppError,
+        auth::{self, MSG_FINAL, MSG_FOREIGN, Need, Owned},
+    };
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("loop-hub");
+    let field_dir = TempDir::new("loop-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let field = empty_instance().await;
+    let issued = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let done = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&issued.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap();
+    let (eid, tess) = (done.engagement_id, user(done.user_id, "tess"));
+
+    // The PM's findings are read-only on the field.
+    let pm_finding = one(
+        &field,
+        "SELECT MIN(id) FROM findings WHERE engagement_id = ?",
+        eid,
+    )
+    .await;
+    assert_eq!(
+        auth::ensure_local(&field, Owned::Finding, pm_finding).await,
+        Err(AppError::invalid(MSG_FOREIGN))
+    );
+
+    // Day one on the field: a finding with a screenshot, a log entry, a
+    // checklist result and a comment.
+    let (finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by, updated_at)
+         VALUES (?, 'Stored XSS', 'high', ?, '2099-01-01 10:00') RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess.id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    files::store_screenshot(
+        &field,
+        &field_dir.0,
+        eid,
+        EvidenceOwner::Finding(finding),
+        tess.id,
+        "Payload fires",
+        "xss.png",
+        &png(7),
+    )
+    .await
+    .unwrap();
+    let (entry,): (i64,) = sqlx::query_as(
+        "INSERT INTO oplog_entries (engagement_id, at, operator_id, operator, command)
+         VALUES (?, '2099-01-01T10:05:00Z', ?, 'Tess', 'curl -X POST /comment') RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess.id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let item = one(
+        &field,
+        "SELECT MIN(id) FROM checklist_items WHERE engagement_id = ?",
+        eid,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE checklist_items SET status = 'finding', note = 'see XSS', updated_by = ?,
+                updated_at = '2099-01-01 10:10' WHERE id = ?",
+    )
+    .bind(tess.id)
+    .bind(item)
+    .execute(&field)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO checklist_comments (item_id, user_id, body) VALUES (?, ?, 'needs retest')",
+    )
+    .bind(item)
+    .bind(tess.id)
+    .execute(&field)
+    .await
+    .unwrap();
+    activity::record(&field, eid, &tess, "finding.created", "Day one")
+        .await
+        .unwrap();
+
+    // The return reaches the PM. The field copy's key is new: it needs the
+    // fingerprint confirmed before anything is written.
+    let r1 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let r1 = open(&r1.file, PASS).unwrap();
+    let err = apply(&hub, &hub_dir.0, &r1, false).await.unwrap_err();
+    assert_eq!(
+        err,
+        PackageError::Unconfirmed(r1.manifest.signer.instance_id.clone())
+    );
+    let before = one(
+        &hub,
+        "SELECT COUNT(*) FROM findings WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let a = apply(&hub, &hub_dir.0, &r1, true).await.unwrap();
+    let c = &a.changes;
+    assert_eq!(a.engagement_id, hub_eid);
+    assert_eq!(
+        (c.findings.added, c.evidence.added, c.oplog.added),
+        (1, 1, 1)
+    );
+    assert_eq!((c.checklist.changed, c.comments.added), (1, 1));
+    assert_eq!(c.findings.changed + c.findings.removed, 0, "{c}");
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM findings WHERE engagement_id = ?",
+            hub_eid
+        )
+        .await,
+        before + 1
+    );
+    let hub_finding = one(
+        &hub,
+        "SELECT id FROM findings WHERE title = 'Stored XSS' AND ?",
+        1,
+    )
+    .await;
+    assert_eq!(
+        text(
+            &hub,
+            "SELECT origin_instance FROM findings WHERE id = ?",
+            hub_finding
+        )
+        .await,
+        Some(r1.manifest.signer.instance_id.clone())
+    );
+    assert_eq!(
+        text(
+            &hub,
+            "SELECT handoff_state FROM engagements WHERE id = ?",
+            hub_eid
+        )
+        .await
+        .as_deref(),
+        Some("in_review")
+    );
+    // The screenshot arrived intact, and the PM cannot edit the tester's work.
+    let (file, sha): (String, String) =
+        sqlx::query_as("SELECT file_name, sha256 FROM evidence WHERE title = 'Payload fires'")
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert_eq!(
+        sha256_hex(&std::fs::read(hub_dir.0.join(file)).unwrap()),
+        sha
+    );
+    assert_eq!(
+        auth::ensure_local(&hub, Owned::Finding, hub_finding).await,
+        Err(AppError::invalid(MSG_FOREIGN))
+    );
+    // A replay changes nothing.
+    assert!(matches!(
+        apply(&hub, &hub_dir.0, &r1, true).await,
+        Err(PackageError::Rejected(_))
+    ));
+
+    // The PM approves; day two the tester changes the finding and removes
+    // the log entry, and the approval goes back to pending.
+    sqlx::query("UPDATE findings SET review_state = 'approved' WHERE id = ?")
+        .bind(hub_finding)
+        .execute(&hub)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE findings SET description = 'Fires for every visitor', updated_at = '2099-01-02 09:00'
+         WHERE id = ?",
+    )
+    .bind(finding)
+    .execute(&field)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM oplog_entries WHERE id = ?")
+        .bind(entry)
+        .execute(&field)
+        .await
+        .unwrap();
+    let r2 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let c = apply(&hub, &hub_dir.0, &open(&r2.file, PASS).unwrap(), false)
+        .await
+        .unwrap()
+        .changes;
+    assert_eq!(
+        (c.findings.changed, c.oplog.removed, c.evidence.added),
+        (1, 1, 0),
+        "{c}"
+    );
+    assert_eq!(
+        text(
+            &hub,
+            "SELECT review_state FROM findings WHERE id = ?",
+            hub_finding
+        )
+        .await
+        .as_deref(),
+        Some("pending")
+    );
+
+    // The PM asks for changes and widens the scope, then issues again: the
+    // field copy gets both, and keeps the tester's own text.
+    sqlx::query(
+        "UPDATE findings SET review_state = 'changes_requested', review_note = 'Add the payload'
+         WHERE id = ?",
+    )
+    .bind(hub_finding)
+    .execute(&hub)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE engagements SET scope = 'app.example.test\napi.example.test' WHERE id = ?")
+        .bind(hub_eid)
+        .execute(&hub)
+        .await
+        .unwrap();
+    let reissue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let a = apply(
+        &field,
+        &field_dir.0,
+        &open(&reissue.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.changes.reviews, 1, "{}", a.changes);
+    assert_eq!(
+        a.changes.findings.added + a.changes.findings.changed,
+        0,
+        "{}",
+        a.changes
+    );
+    assert_eq!(
+        text(
+            &field,
+            "SELECT review_note FROM findings WHERE id = ?",
+            finding
+        )
+        .await
+        .as_deref(),
+        Some("Add the payload")
+    );
+    assert_eq!(
+        text(
+            &field,
+            "SELECT description FROM findings WHERE id = ?",
+            finding
+        )
+        .await
+        .as_deref(),
+        Some("Fires for every visitor")
+    );
+    assert!(
+        text(&field, "SELECT scope FROM engagements WHERE id = ?", eid)
+            .await
+            .unwrap()
+            .contains("api.example.test")
+    );
+    // Only the PM's RFWT sends issue packages to this copy, and only returns
+    // go to the PM.
+    assert!(
+        apply(&hub, &hub_dir.0, &open(&reissue.file, PASS).unwrap(), true)
+            .await
+            .is_err()
+    );
+
+    // Final return: the field copy locks, the PM's RFWT takes the work over.
+    let fin = make(&field, &field_dir.0, eid, Kind::Final, PASS, FAST)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth::authorize(&field, &tess, eid, Need::Contribute).await,
+        Err(AppError::invalid(MSG_FINAL))
+    );
+    auth::authorize(&field, &tess, eid, Need::Read)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&fin.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        text(
+            &hub,
+            "SELECT handoff_state FROM engagements WHERE id = ?",
+            hub_eid
+        )
+        .await
+        .as_deref(),
+        Some("returned")
+    );
+    auth::ensure_local(&hub, Owned::Finding, hub_finding)
+        .await
+        .unwrap();
+    // Nothing more is accepted until the PM issues again.
+    activity::record(&field, eid, &tess, "finding.updated", "After final")
+        .await
+        .unwrap();
+    let late = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(matches!(
+        apply(&hub, &hub_dir.0, &open(&late.file, PASS).unwrap(), false).await,
+        Err(PackageError::Rejected(m)) if m.contains("final return")
+    ));
+
+    // Both sides still hold intact activity chains, including each other's.
+    for (pool, id) in [(&hub, hub_eid), (&field, eid)] {
+        let reports = activity::verify(pool).await.unwrap();
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        let chains = reports.iter().filter(|r| r.engagement_id == id).count();
+        assert_eq!(
+            chains, 2,
+            "the PM's chain and the field copy's: {reports:?}"
+        );
+    }
 }

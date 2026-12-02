@@ -683,7 +683,7 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         let role = auth::authorize(&state.pool, &user, id, Need::Read).await?;
-        let (name, client, kind, starts_on, ends_on, status, scope, managed_by): (
+        let (name, client, kind, starts_on, ends_on, status, scope, managed_by, handoff): (
             String,
             String,
             String,
@@ -692,8 +692,10 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
             String,
             String,
             Option<String>,
+            Option<String>,
         ) = sqlx::query_as(
-            "SELECT name, client, kind, starts_on, ends_on, status, scope, managed_by
+            "SELECT name, client, kind, starts_on, ends_on, status, scope, managed_by,
+                    handoff_state
              FROM engagements WHERE id = ?",
         )
         .bind(id)
@@ -712,7 +714,38 @@ pub async fn get_engagement(id: i64) -> Result<Engagement, ServerFnError> {
             role,
             custom_fields,
             managed_by,
+            handoff,
         })
+    })
+    .await
+}
+
+/// Packages made and imported for an engagement, newest first. PMs on the
+/// PM's RFWT and the team on a field copy see them.
+#[server]
+pub async fn list_packages(id: i64) -> Result<Vec<PackageRecord>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        let rows: Vec<(String, String, i64, String, String, String)> = sqlx::query_as(
+            "SELECT direction, kind, seq, signer_instance_id, at, note
+             FROM packages WHERE engagement_id = ?
+             ORDER BY at DESC, rowid DESC LIMIT 200",
+        )
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(direction, kind, seq, signer, at, note)| PackageRecord {
+                direction,
+                kind,
+                seq,
+                signer,
+                at,
+                note,
+            })
+            .collect())
     })
     .await
 }
@@ -1269,6 +1302,22 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             .map(evidence_from_row)
             .collect::<Result<Vec<_>, AppError>>()?;
         attach_links(&state.pool, &mut evidence).await?;
+        let handoff: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT f.review_state, f.review_note, f.origin_instance IS NOT NULL
+             FROM findings f JOIN engagements e ON e.id = f.engagement_id
+             WHERE f.id = ? AND e.handoff_state IS NOT NULL",
+        )
+        .bind(finding_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        let handoff = match handoff {
+            Some((state, review_note, foreign)) => Some(FindingHandoff {
+                review: parse("review state", &state, ReviewState::from_key)?,
+                review_note,
+                foreign,
+            }),
+            None => None,
+        };
         Ok(Finding {
             id: finding_id,
             title,
@@ -1285,7 +1334,51 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             created_at,
             updated_at,
             evidence,
+            handoff,
         })
+    })
+    .await
+}
+
+/// The PM's review of a finding on a handed-off engagement. Travels to the
+/// field copy in the next issue package; a returned change resets it.
+#[server]
+pub async fn review_finding(
+    id: i64,
+    finding_id: i64,
+    state: String,
+    note: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (app, user) = auth::require_user().await?;
+        auth::authorize(&app.pool, &user, id, Need::Manage).await?;
+        let review = parse("review state", &state, ReviewState::from_key)?;
+        let note = limit("Review note", note.trim(), 10_000)?;
+        let done = sqlx::query(
+            "UPDATE findings SET review_state = ?, review_note = ?
+             WHERE id = ? AND engagement_id = ?
+               AND (SELECT handoff_state FROM engagements WHERE id = ?) IS NOT NULL",
+        )
+        .bind(review.key())
+        .bind(&note)
+        .bind(finding_id)
+        .bind(id)
+        .bind(id)
+        .execute(&app.pool)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::NotFound);
+        }
+        let title = backend::activity::finding_title(&app.pool, finding_id).await?;
+        backend::activity::record(
+            &app.pool,
+            id,
+            &user,
+            "finding.reviewed",
+            format!("Review of \"{title}\": {}", review.label()),
+        )
+        .await?;
+        Ok(())
     })
     .await
 }
@@ -1370,6 +1463,7 @@ pub async fn update_finding(
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        auth::ensure_local(&state.pool, auth::Owned::Finding, finding_id).await?;
         let done = sqlx::query(
             "UPDATE findings SET title = ?, severity = ?, target = ?, description = ?, impact = ?,
                     remediation = ?, refs = ?, cvss_vector = ?, checklist_ref = ?,
@@ -1410,6 +1504,7 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        auth::ensure_local(&state.pool, auth::Owned::Finding, finding_id).await?;
         let label = backend::activity::finding_title(&state.pool, finding_id).await?;
         let mut tx = state.pool.begin().await?;
         let done = sqlx::query("DELETE FROM findings WHERE id = ? AND engagement_id = ?")
@@ -1873,6 +1968,7 @@ pub async fn delete_checklist_comment(id: i64, comment_id: i64) -> Result<(), Se
         if author != user.id && !role.can_manage() {
             return Err(AppError::Forbidden);
         }
+        auth::ensure_local(&state.pool, auth::Owned::Comment, comment_id).await?;
         sqlx::query("DELETE FROM checklist_comments WHERE id = ?")
             .bind(comment_id)
             .execute(&state.pool)
@@ -2111,6 +2207,7 @@ pub async fn delete_oplog_entry(id: i64, entry_id: i64) -> Result<(), ServerFnEr
         if operator_id != Some(user.id) && !role.can_manage() {
             return Err(AppError::Forbidden);
         }
+        auth::ensure_local(&state.pool, auth::Owned::Oplog, entry_id).await?;
         sqlx::query("DELETE FROM oplog_entries WHERE id = ?")
             .bind(entry_id)
             .execute(&state.pool)

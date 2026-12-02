@@ -28,8 +28,16 @@ type EngagementRow = (
     String,
     String,
 );
-/// evidence_id, uuid, finding_id, checklist_item_id, created_by, created_at
-type LinkRow = (i64, String, Option<i64>, Option<i64>, Option<i64>, String);
+/// evidence_id, uuid, finding_id, checklist_item_id, created_by, created_at, origin
+type LinkRow = (
+    i64,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    String,
+);
 
 /// This instance's signing key.
 pub async fn signing_key(conn: &mut SqliteConnection) -> Result<SigningKey, PackageError> {
@@ -220,10 +228,24 @@ pub async fn collect(
     .bind(engagement_id)
     .fetch_all(&mut *conn)
     .await?;
+    let mut review: HashMap<i64, (String, String, String)> =
+        sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT id, COALESCE(origin_instance, (SELECT id FROM instance)), review_state,
+                review_note
+         FROM findings WHERE engagement_id = ?",
+        )
+        .bind(engagement_id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, o, s, n)| (id, (o, s, n)))
+        .collect();
     let mut finding_uuid = HashMap::new();
     let mut findings = Vec::new();
     for r in finding_rows {
         finding_uuid.insert(r.0, r.1.clone());
+        let (origin, review_state, review_note) =
+            review.remove(&r.0).ok_or(PackageError::Internal)?;
         findings.push(FindingData {
             uuid: r.1,
             title: r.2,
@@ -238,6 +260,9 @@ pub async fn collect(
             created_by: people.uuid(r.11)?,
             created_at: r.12,
             updated_at: r.13,
+            origin,
+            review_state,
+            review_note,
         });
     }
 
@@ -263,8 +288,9 @@ pub async fn collect(
     .bind(engagement_id)
     .fetch_all(&mut *conn)
     .await?;
-    let comment_rows: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
-        "SELECT c.item_id, c.uuid, c.user_id, c.body, c.created_at
+    let comment_rows: Vec<(i64, String, i64, String, String, String)> = sqlx::query_as(
+        "SELECT c.item_id, c.uuid, c.user_id, c.body, c.created_at,
+                COALESCE(c.origin_instance, (SELECT id FROM instance))
          FROM checklist_comments c JOIN checklist_items i ON i.id = c.item_id
          WHERE i.engagement_id = ? ORDER BY c.id",
     )
@@ -272,7 +298,7 @@ pub async fn collect(
     .fetch_all(&mut *conn)
     .await?;
     let mut comments: HashMap<i64, Vec<ChecklistCommentData>> = HashMap::new();
-    for (item_id, uuid, user_id, body, created_at) in comment_rows {
+    for (item_id, uuid, user_id, body, created_at, origin) in comment_rows {
         comments
             .entry(item_id)
             .or_default()
@@ -281,6 +307,7 @@ pub async fn collect(
                 user_uuid: people.uuid(user_id)?,
                 body,
                 created_at,
+                origin,
             });
     }
     let mut item_uuid = HashMap::new();
@@ -316,10 +343,11 @@ pub async fn collect(
         String,
         i64,
         String,
+        String,
     );
     let evidence_rows: Vec<EvidenceRow> = sqlx::query_as(
         "SELECT id, uuid, kind, title, body, body2, file_name, original_name, mime, sha256,
-                created_by, created_at
+                created_by, created_at, COALESCE(origin_instance, (SELECT id FROM instance))
          FROM evidence WHERE engagement_id = ? ORDER BY id",
     )
     .bind(engagement_id)
@@ -327,7 +355,7 @@ pub async fn collect(
     .await?;
     let link_rows: Vec<LinkRow> = sqlx::query_as(
         "SELECT l.evidence_id, l.uuid, l.finding_id, l.checklist_item_id, l.created_by,
-                    l.created_at
+                    l.created_at, COALESCE(l.origin_instance, (SELECT id FROM instance))
              FROM evidence_links l JOIN evidence v ON v.id = l.evidence_id
              WHERE v.engagement_id = ? ORDER BY l.id",
     )
@@ -335,7 +363,7 @@ pub async fn collect(
     .fetch_all(&mut *conn)
     .await?;
     let mut links: HashMap<i64, Vec<EvidenceLinkData>> = HashMap::new();
-    for (evidence_id, uuid, finding_id, item_id, created_by, created_at) in link_rows {
+    for (evidence_id, uuid, finding_id, item_id, created_by, created_at, origin) in link_rows {
         links
             .entry(evidence_id)
             .or_default()
@@ -345,6 +373,7 @@ pub async fn collect(
                 checklist_item_uuid: item_id.and_then(|i| item_uuid.get(&i).cloned()),
                 created_by: people.opt(created_by)?,
                 created_at,
+                origin,
             });
     }
     let mut evidence = Vec::new();
@@ -384,6 +413,7 @@ pub async fn collect(
             created_by: people.uuid(r.10)?,
             created_at: r.11,
             links: links.remove(&r.0).unwrap_or_default(),
+            origin: r.12,
         });
     }
 
@@ -402,10 +432,11 @@ pub async fn collect(
         String,
         Option<i64>,
         String,
+        String,
     );
     let oplog_rows: Vec<OplogRow> = sqlx::query_as(
         "SELECT uuid, at, operator_id, operator, source, destination, user_context, tool,
-                command, output, note, finding_id, created_at
+                command, output, note, finding_id, created_at, COALESCE(origin_instance, (SELECT id FROM instance))
          FROM oplog_entries WHERE engagement_id = ? ORDER BY id",
     )
     .bind(engagement_id)
@@ -427,6 +458,7 @@ pub async fn collect(
             note: r.10,
             finding_uuid: r.11.and_then(|f| finding_uuid.get(&f).cloned()),
             created_at: r.12,
+            origin: r.13,
         });
     }
 
@@ -564,9 +596,15 @@ pub async fn make(
             .bind(engagement_id)
             .fetch_optional(pool)
             .await?;
-    if kind == Kind::Issue && matches!(managed, Some((Some(_),))) {
+    let field_copy = matches!(managed, Some((Some(_),)));
+    if kind == Kind::Issue && field_copy {
         return Err(PackageError::Invalid(
             "This is a field copy; only the PM's RFWT issues it.".into(),
+        ));
+    }
+    if kind != Kind::Issue && !field_copy {
+        return Err(PackageError::Invalid(
+            "Return packages are made on a field copy, for the PM's RFWT.".into(),
         ));
     }
     let contents = collect(pool, files_dir, engagement_id, kind).await?;
@@ -632,8 +670,15 @@ pub async fn make(
         .execute(&mut *tx)
         .await?;
     }
-    if kind == Kind::Issue {
-        sqlx::query("UPDATE engagements SET handoff_state = 'issued' WHERE id = ?")
+    // Issuing opens the handoff; a final return closes the field copy.
+    let state = match kind {
+        Kind::Issue => Some("issued"),
+        Kind::Final => Some("returned"),
+        Kind::Return => None,
+    };
+    if let Some(state) = state {
+        sqlx::query("UPDATE engagements SET handoff_state = ? WHERE id = ?")
+            .bind(state)
             .bind(engagement_id)
             .execute(&mut *tx)
             .await?;

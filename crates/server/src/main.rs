@@ -37,6 +37,10 @@ Packages (encrypted, signed engagement snapshots to carry between machines):
     rfwt-server package inspect <file> [--workspace <dir>]
         check a package's signature and contents; with --workspace, also
         whether that workspace could accept it (nothing is imported)
+    rfwt-server package import <file> [--workspace <dir>]
+        import a return (on the PM's RFWT) or a newer issue package (on a
+        field workspace); the first package from another RFWT asks you to
+        confirm its fingerprint
 
     The passphrase is asked on the terminal, or read as one line from
     standard input when that is not a terminal.
@@ -547,7 +551,56 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        _ => Err("usage: package make|inspect (see rfwt-server help)".into()),
+        Some("import") => {
+            let [file] = positional[..] else {
+                return Err("usage: package import <file> [--workspace <dir>]".into());
+            };
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let passphrase = read_passphrase(false)?;
+            let opened = package::open(&bytes, &passphrase)?;
+            print_manifest(&opened.id, &opened.manifest);
+            let (pool, files_dir) = match &workspace {
+                Some(ws) => (connect_file(&ws.database_file()).await?, ws.files_dir()),
+                None => (
+                    connect(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db")).await?,
+                    PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
+                ),
+            };
+            let applied = match package::import::apply(&pool, &files_dir, &opened, false).await {
+                Err(package::PackageError::Unconfirmed(id)) => {
+                    if !std::io::stdin().is_terminal() {
+                        return Err(format!(
+                            "first package from {id}: run this in a terminal to confirm its \
+                             fingerprint"
+                        )
+                        .into());
+                    }
+                    println!(
+                        "\nFirst package from this RFWT. Ask the sender to read you their \
+                         fingerprint (shown on the engagement's Team page). It must be:\n\n    {}\n",
+                        group4(&id)
+                    );
+                    let answer = prompt("Does it match? [y/N] ")?;
+                    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                        return Err("not imported".into());
+                    }
+                    package::import::apply(&pool, &files_dir, &opened, true).await?
+                }
+                other => other?,
+            };
+            println!(
+                "Imported {} package #{} into engagement {}: {}",
+                applied.kind.key(),
+                applied.seq,
+                applied.engagement_id,
+                applied.changes
+            );
+            for w in &applied.changes.warnings {
+                println!("warning: {w}");
+            }
+            Ok(())
+        }
+        _ => Err("usage: package make|inspect|import (see rfwt-server help)".into()),
     }
 }
 

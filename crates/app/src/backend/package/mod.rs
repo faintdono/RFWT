@@ -50,6 +50,9 @@ pub enum PackageError {
     Rejected(String),
     /// A problem with the request (passphrase too short, unknown engagement).
     Invalid(String),
+    /// Valid, but signed by an RFWT seen for the first time: a person must
+    /// compare this fingerprint (its instance id) with the sender first.
+    Unconfirmed(String),
     /// Details are logged.
     Internal,
 }
@@ -73,6 +76,11 @@ impl std::fmt::Display for PackageError {
             Self::Tampered(m) => write!(f, "Package content does not match its signature: {m}"),
             Self::Rejected(m) => write!(f, "Package refused: {m}"),
             Self::Invalid(m) => f.write_str(m),
+            Self::Unconfirmed(id) => write!(
+                f,
+                "First package from the RFWT with fingerprint {id}. Confirm the fingerprint with \
+                 the sender, then import again."
+            ),
             Self::Internal => f.write_str("Something went wrong. The log has details."),
         }
     }
@@ -215,6 +223,19 @@ pub struct FindingData {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Instance that owns this row (only it changes or deletes it). Empty in
+    /// packages from before owners were recorded: the signer.
+    #[serde(default)]
+    pub origin: String,
+    /// The PM's review: pending, approved or changes_requested.
+    #[serde(default = "pending")]
+    pub review_state: String,
+    #[serde(default)]
+    pub review_note: String,
+}
+
+fn pending() -> String {
+    "pending".into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -224,6 +245,10 @@ pub struct EvidenceLinkData {
     pub checklist_item_uuid: Option<String>,
     pub created_by: Option<String>,
     pub created_at: String,
+    /// Instance that owns this row (only it changes or deletes it). Empty in
+    /// packages from before owners were recorded: the signer.
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -240,6 +265,10 @@ pub struct EvidenceData {
     pub created_by: String,
     pub created_at: String,
     pub links: Vec<EvidenceLinkData>,
+    /// Instance that owns this row (only it changes or deletes it). Empty in
+    /// packages from before owners were recorded: the signer.
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -248,6 +277,10 @@ pub struct ChecklistCommentData {
     pub user_uuid: String,
     pub body: String,
     pub created_at: String,
+    /// Instance that owns this row (only it changes or deletes it). Empty in
+    /// packages from before owners were recorded: the signer.
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -281,6 +314,10 @@ pub struct OplogData {
     pub note: String,
     pub finding_uuid: Option<String>,
     pub created_at: String,
+    /// Instance that owns this row (only it changes or deletes it). Empty in
+    /// packages from before owners were recorded: the signer.
+    #[serde(default)]
+    pub origin: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

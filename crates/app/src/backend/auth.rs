@@ -241,6 +241,38 @@ pub enum Need {
 /// Shown when a write is attempted on a closed engagement.
 pub const MSG_CLOSED: &str = "This engagement is closed. A PM can reopen it to make changes.";
 
+/// Shown on a field copy after its final return was made.
+pub const MSG_FINAL: &str = "The final return was sent to the PM, so this field copy is \
+     read-only. It opens again if the PM issues the engagement again.";
+
+/// Shown when changing something another RFWT wrote (offline handoff).
+pub const MSG_FOREIGN: &str = "This was written on another RFWT. Only its author can change \
+     it; changes arrive with their next package.";
+
+/// Rows that can belong to another RFWT (see `backend::package::import`).
+#[derive(Clone, Copy, Debug)]
+pub enum Owned {
+    Finding,
+    Evidence,
+    Comment,
+    Oplog,
+}
+
+/// Refuses changes to a row written on another RFWT.
+pub async fn ensure_local(pool: &SqlitePool, what: Owned, id: i64) -> Result<(), AppError> {
+    let sql = match what {
+        Owned::Finding => "SELECT origin_instance IS NOT NULL FROM findings WHERE id = ?",
+        Owned::Evidence => "SELECT origin_instance IS NOT NULL FROM evidence WHERE id = ?",
+        Owned::Comment => "SELECT origin_instance IS NOT NULL FROM checklist_comments WHERE id = ?",
+        Owned::Oplog => "SELECT origin_instance IS NOT NULL FROM oplog_entries WHERE id = ?",
+    };
+    let foreign: Option<(bool,)> = sqlx::query_as(sql).bind(id).fetch_optional(pool).await?;
+    match foreign {
+        Some((true,)) => Err(AppError::invalid(MSG_FOREIGN)),
+        _ => Ok(()),
+    }
+}
+
 /// Shown on a field copy when its settings, team or structure would change.
 pub const MSG_MANAGED: &str = "This is a field copy. Its settings and team are managed by the PM \
      and arrive with the next package from them.";
@@ -253,8 +285,8 @@ pub async fn authorize(
     engagement_id: i64,
     need: Need,
 ) -> Result<Role, AppError> {
-    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT m.role, e.status, e.managed_by
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT m.role, e.status, e.managed_by, e.handoff_state
          FROM members m JOIN engagements e ON e.id = m.engagement_id
          WHERE m.engagement_id = ? AND m.user_id = ?",
     )
@@ -262,7 +294,7 @@ pub async fn authorize(
     .bind(user.id)
     .fetch_optional(pool)
     .await?;
-    let (role, status, managed_by) = row.ok_or(AppError::NotFound)?;
+    let (role, status, managed_by, handoff) = row.ok_or(AppError::NotFound)?;
     let role = Role::from_key(&role).ok_or(AppError::NotFound)?;
     let allowed = match need {
         Need::Read => true,
@@ -276,6 +308,9 @@ pub async fn authorize(
     if matches!(need, Need::Manage | Need::ManageEngagement) && managed_by.is_some() {
         return Err(AppError::invalid(MSG_MANAGED));
     }
+    if need == Need::Contribute && managed_by.is_some() && handoff.as_deref() == Some("returned") {
+        return Err(AppError::invalid(MSG_FINAL));
+    }
     if matches!(need, Need::Contribute | Need::Manage) && status == "closed" {
         return Err(AppError::invalid(MSG_CLOSED));
     }
@@ -285,14 +320,17 @@ pub async fn authorize(
 /// For writes that are not tied to a member's role (API tokens): refuses
 /// them while the engagement is closed.
 pub async fn ensure_open(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {
-    let status: Option<(String,)> =
-        sqlx::query_as("SELECT status FROM engagements WHERE id = ? AND deleted_at IS NULL")
-            .bind(engagement_id)
-            .fetch_optional(pool)
-            .await?;
+    let status: Option<(String, bool)> = sqlx::query_as(
+        "SELECT status, managed_by IS NOT NULL AND handoff_state IS 'returned'
+         FROM engagements WHERE id = ? AND deleted_at IS NULL",
+    )
+    .bind(engagement_id)
+    .fetch_optional(pool)
+    .await?;
     match status {
         None => Err(AppError::NotFound),
-        Some((s,)) if s == "closed" => Err(AppError::invalid(MSG_CLOSED)),
+        Some((s, _)) if s == "closed" => Err(AppError::invalid(MSG_CLOSED)),
+        Some((_, true)) => Err(AppError::invalid(MSG_FINAL)),
         Some(_) => Ok(()),
     }
 }
