@@ -48,6 +48,56 @@ jobs:
       - run: cargo test -p rfwt-server --locked
       - run: cargo leptos build --release
 
+  # Windows: the same lint and tests on a Windows runner, then a standalone
+  # rfwt-server.exe (site embedded, C runtime linked in) smoke-tested like the
+  # Linux binaries. Published as an artifact on main and on demand.
+  windows:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-leptos@0.3.12
+      # .gitattributes keeps LF; a CRLF checkout would change migration checksums.
+      - name: Checkout has LF line endings
+        run: "! git ls-files --eol | grep -E '^i/lf +w/crlf'"
+      - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
+      - run: cargo test -p rfwt-app --features ssr --locked
+      - run: cargo test -p rfwt-server --locked
+      - run: cargo leptos build --release
+      - name: Build standalone rfwt-server.exe with the site embedded
+        env:
+          LEPTOS_OUTPUT_NAME: rfwt
+          RFWT_EMBED_SITE: target/site
+          # No Visual C++ redistributable needed on the pentester's machine.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build -p rfwt-server --release --locked --target x86_64-pc-windows-msvc
+      - name: Smoke test and checksum
+        run: |
+          bin=target/x86_64-pc-windows-msvc/release/rfwt-server.exe
+          "$bin" --help
+          "$bin" init "$RUNNER_TEMP/ws"
+          test -f "$RUNNER_TEMP/ws/workspace.toml"
+          mkdir -p dist
+          cp "$bin" dist/rfwt-server-x86_64-pc-windows-msvc.exe
+          cd dist && sha256sum rfwt-server-x86_64-pc-windows-msvc.exe > rfwt-server-x86_64-pc-windows-msvc.exe.sha256
+      - if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rfwt-server-x86_64-pc-windows-msvc
+          path: dist/
+          if-no-files-found: error
+
   # Single-file Linux binaries (site embedded) for local workspaces on
   # Kali/Debian, built on main and on demand. Server deployments keep using
   # the `build` job's output unchanged.

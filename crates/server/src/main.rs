@@ -778,31 +778,23 @@ fn prompt(label: &str) -> std::io::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-/// Reads a line with terminal echo off (via `stty`, present on every Linux
-/// and macOS system), restoring echo afterwards.
+/// Reads a line with echo off on a terminal (Linux, macOS and the Windows
+/// console), or a plain line when input is piped.
 fn prompt_hidden(label: &str) -> std::io::Result<String> {
-    let stty = |arg: &str| {
-        std::process::Command::new("stty")
-            .arg(arg)
-            .stdin(std::process::Stdio::inherit())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let hidden = cfg!(unix) && stty("-echo");
-    let line = prompt(label);
-    if hidden {
-        stty("echo");
-        println!();
+    if !std::io::stdin().is_terminal() {
+        return prompt(label);
     }
-    line
+    rpassword::prompt_password(label)
 }
 
 /// Best effort; the URL is printed either way.
 fn open_browser(url: &str) {
+    // Windows: `explorer <url>` opens the default browser without a console
+    // window and without `cmd`'s quoting rules.
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(windows) {
-        "explorer"
+        "explorer.exe"
     } else {
         "xdg-open"
     };

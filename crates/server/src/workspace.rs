@@ -149,7 +149,22 @@ impl Workspace {
 
 fn canonical(dir: &Path) -> Result<PathBuf, WorkspaceError> {
     dir.canonicalize()
+        .map(plain)
         .map_err(|e| WorkspaceError(format!("Cannot open {}: {e}", dir.display())))
+}
+
+/// On Windows, `canonicalize` returns verbatim paths (`\\?\C:\...`). They work,
+/// but read badly in messages and some tools reject them, so a drive-letter
+/// path drops the prefix. UNC shares and long paths keep it.
+fn plain(path: PathBuf) -> PathBuf {
+    if cfg!(windows)
+        && let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+        && rest.len() < 260
+    {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 fn restrict_permissions(dir: &Path) -> Result<(), WorkspaceError> {
