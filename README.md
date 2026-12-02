@@ -26,7 +26,7 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 ### Methodology and records
 - Checklists copied from templates (OWASP WSTG, OWASP API Security Top 10 2023, OWASP MASVS v2, internal network and others), with a status per item (not started, no issue, finding, N/A), notes and comments. Editing a template never changes an engagement that already copied it.
 - Operation log (oplog): UTC time, operator, source, destination, user context, tool, command, output and a linked finding, to rebuild the timeline and deconflict with the client's defenders.
-- Append-only activity log per engagement, enforced by the database, as the chain-of-custody record. Exportable as CSV.
+- Append-only activity log per engagement, enforced by the database and hash-chained (`rfwt-server verify` recomputes the chains), as the chain-of-custody record. Exportable as CSV.
 
 ### Reporting and AI tooling
 - Export an engagement as structured JSON or as a Markdown report draft.

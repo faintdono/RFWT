@@ -19,6 +19,7 @@ argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 # Browser-only: reading a picked CSV file.
 web-sys = { workspace = true, optional = true }
@@ -39,6 +40,7 @@ ssr = [
     "dep:sha2",
     "dep:serde_json",
     "dep:getrandom",
+    "dep:ed25519-dalek",
     "dep:tokio",
 ]
 

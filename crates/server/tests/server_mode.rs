@@ -366,10 +366,21 @@ async fn released_database_upgrades_in_place() {
         bootstrap_admin(&pool, ADMIN, PASSWORD.to_owned())
             .await
             .unwrap();
-        example::seed_example_for_first_admin(&pool)
-            .await
-            .unwrap()
-            .unwrap();
+        // Plain SQL only: current application code may expect newer columns.
+        // This is what the released binary wrote for an engagement in use.
+        sqlx::raw_sql(
+            "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+                 VALUES ('Released', 'Client', 'Web', '2026-01-01', '2026-01-31', 'active');
+             INSERT INTO members (engagement_id, user_id, role) VALUES (1, 1, 'pm');
+             INSERT INTO findings (engagement_id, title, severity, created_by)
+                 VALUES (1, 'Old finding', 'high', 1);
+             INSERT INTO activity (engagement_id, user_id, actor, action, summary)
+                 VALUES (1, 1, 'admin', 'finding.created', 'Created finding \"Old finding\"'),
+                        (1, 1, 'admin', 'export.json', 'Exported the engagement (JSON)');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
     }
 
@@ -388,6 +399,22 @@ async fn released_database_upgrades_in_place() {
         ));
         assert!(backup.exists(), "missing {}", backup.display());
     }
+
+    // Identity (schema 14): every row has a UUID, the instance has a key,
+    // and the released activity entries were sealed into a valid chain.
+    for sql in [
+        "SELECT COUNT(*) FROM users WHERE uuid IS NULL",
+        "SELECT COUNT(*) FROM engagements WHERE uuid IS NULL",
+        "SELECT COUNT(*) FROM findings WHERE uuid IS NULL",
+        "SELECT COUNT(*) FROM activity WHERE uuid IS NULL",
+    ] {
+        let (missing,): (i64,) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
+        assert_eq!(missing, 0, "{sql}");
+    }
+    let chains = rfwt_app::backend::activity::verify(&pool).await.unwrap();
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].problem, None);
+    assert_eq!(chains[0].entries, 2);
 
     let (engagement,): (i64,) = sqlx::query_as("SELECT id FROM engagements LIMIT 1")
         .fetch_one(&pool)

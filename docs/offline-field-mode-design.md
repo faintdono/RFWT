@@ -1,6 +1,6 @@
 # Offline field mode: PM → pentester → PM handoff
 
-Status: Phase 0 implemented (branch `feat/field-mode-phase0`); Phases 1–5 proposed · 2026-12-01
+Status: Phase 0 and Phase 1 implemented (branches `feat/field-mode-phase0`, `feat/field-mode-phase1`); Phases 2–5 proposed · 2026-12-02
 
 ## 1. Problem
 
@@ -224,8 +224,14 @@ blobs/<sha256>     screenshot bytes
 
 ### 5.3 Identity and keys
 
-- Every workspace generates an Ed25519 key at creation; `instance_id` is its
-  fingerprint.
+- Every database (server, hub or field) creates an Ed25519 key pair on first
+  start; `instance_id` is the first 128 bits of SHA-256 of the public key,
+  hex. *(Built in Phase 1.)*
+- The key pair is stored in the database (`instance` table), not in a
+  separate file. A server keeps its "database + files folder" backup model,
+  and a restored backup keeps its identity. Anyone who can read the database
+  can already read and change everything the key would sign, so a separate
+  file adds no protection there.
 - Issue packages carry the hub's public key; the field instance pins it.
 - The first return from a field instance shows its fingerprint to the PM,
   who confirms it with the pentester out of band (read it over the phone,
@@ -237,13 +243,33 @@ blobs/<sha256>     screenshot bytes
 
 ### 5.4 Tamper-evident activity log (fixes R1, R10)
 
-Add to `activity`: `uuid`, `instance_id`, `lseq` (per-instance counter),
-`prev_hash`, `hash` where
+*(Chain built in Phase 1; anchoring in packages is Phase 2+.)*
+
+`activity` gains `uuid`, `instance_id`, `lseq`, `prev_hash`, `hash`. Each
+instance keeps **one chain per engagement**: `lseq` counts 1, 2, 3… for that
+(engagement, instance) pair, so a package carries only its engagement's
+chains, and a hub that merges several pentesters holds one chain per tester.
 
 ```
-hash = SHA-256(prev_hash || canonical_json(row without hash))
+hash = SHA-256("rfwt-activity-v1\0" ||
+               for each of [engagement uuid, entry uuid, instance id, lseq,
+                            at, actor, action, summary, prev_hash]:
+                   u64 big-endian length || UTF-8 bytes)
 ```
 
+- Genesis `prev_hash` is the empty string.
+- New entries take the write lock first (`BEGIN IMMEDIATE`), so concurrent
+  writers can never fork a chain; a unique index on
+  (engagement, instance, lseq) backs this up.
+- Entries written before the upgrade are **sealed** on the next start, in
+  their original order. The append-only trigger allows exactly that one
+  update (chain columns filled while `hash` is still empty) and nothing else.
+  Pre-upgrade history is therefore only covered from the moment of sealing.
+- `rfwt-server verify [<dir>]` recomputes every chain read-only and exits 1
+  on any edit, deletion, reorder or unsealed entry.
+- A chain on its own only proves internal consistency: someone with the
+  database file can rewrite and rehash it. It becomes tamper-evident once
+  its head is recorded elsewhere, which packages do (below).
 - Evidence rows record their blob `sha256` in the activity entry that added
   them, so evidence is covered by the same chain.
 - Every return package includes the chain head (`lseq`, `hash`) in its signed
@@ -261,11 +287,15 @@ clients.
 
 ### 5.5 Stable IDs (fixes R2)
 
-Migration adds `uuid TEXT NOT NULL UNIQUE` (UUIDv7) to engagements, findings,
-evidence, evidence_links, checklist_items, checklist comments, oplog,
-activity, finding_templates and users. Integer IDs stay as local primary keys
-so existing queries, URLs and foreign keys keep working; packages and imports
-use UUIDs only. Backfill existing rows in the migration.
+*(Built in Phase 1, migration `0014_identity.sql`.)* A `uuid` column with a
+unique index on users, engagements, findings, evidence, evidence_links,
+checklist_items, checklist_comments, oplog_entries, finding_templates,
+engagement_field_defs and activity. Random version-4 UUIDs: existing rows are
+backfilled in the migration, and an `AFTER INSERT` trigger fills new rows, so
+no existing insert statement changed. (UUIDv7 was dropped: ordering comes
+from `lseq`, and v4 can be generated in SQL.) Integer IDs stay as local
+primary keys, so queries, URLs and foreign keys keep working; packages and
+imports use UUIDs only.
 
 ### 5.6 Merge rules (field-level ownership)
 
@@ -321,12 +351,16 @@ handoff_state:  NULL (server use) | issued ⇄ in_review ──final accepted─
 ### 5.9 New tables (hub and field)
 
 ```sql
-CREATE TABLE instance (            -- exactly one row
-  id TEXT PRIMARY KEY,             -- key fingerprint
-  mode TEXT NOT NULL CHECK (mode IN ('hub','field')),
+-- Built in Phase 1 (0014_identity.sql). Mode lives in workspace.toml,
+-- not here: a server has no workspace and the same database can move.
+CREATE TABLE instance (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  id TEXT NOT NULL,                -- key fingerprint
   public_key BLOB NOT NULL,
+  private_key BLOB NOT NULL,
   created_at TEXT NOT NULL
 );
+-- Phase 2+:
 CREATE TABLE peers (               -- pinned keys
   instance_id TEXT PRIMARY KEY,
   public_key BLOB NOT NULL,
@@ -393,13 +427,17 @@ Each phase is one PR, shippable on its own, with tests in `crates/app`.
 5. Enforce `closed` as read-only in `authorize` (R4). Only intended
    server-visible behaviour change in the whole plan; note it in release notes.
 
-**Phase 1 – Stable identity**
-6. Migration `0014_uuids.sql`: UUIDv7 columns + backfill.
-7. Migration `0015_instance.sql`: `instance`, `peers`, `packages`; key
-   generation at `init`.
-8. Activity hash chain (`lseq`, `prev_hash`, `hash`), computed in
-   `activity::record` inside the same transaction as the change it records;
-   backfill the chain for existing rows; `rfwt verify <dir>` CLI.
+**Phase 1 – Stable identity** *(done)*
+6. Migration `0014_identity.sql`: UUID columns, backfill and insert triggers;
+   `instance` table; activity chain columns and the sealing-aware trigger.
+7. Key pair created on first start of any database (`backend::identity`).
+   `peers` and `packages` tables moved to Phase 2, where they are used.
+8. Activity hash chain in `activity::record`/`append`, legacy sealing on
+   start, `rfwt-server verify [<dir>]`. Activity CSV gains Instance, Sequence
+   and Hash columns at the end.
+   Not done: writing the activity entry in the *same* transaction as the
+   change it records (today they are separate statements, as before). Worth
+   doing before packages rely on the log being complete.
 
 **Phase 2 – Package format**
 9. `backend/package.rs`: build (from `VACUUM INTO` snapshot), sign, encrypt;

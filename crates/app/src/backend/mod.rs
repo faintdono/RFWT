@@ -6,6 +6,7 @@ pub mod checklists;
 pub mod evidence;
 pub mod example;
 pub mod files;
+pub mod identity;
 pub mod mcp;
 pub mod oplog;
 pub mod report;
@@ -61,6 +62,19 @@ async fn connect_with(
         );
     }
     migrator.run(&pool).await?;
+    // Every database is an instance with its own key, and every activity
+    // entry belongs to a hash chain (see backend::identity, backend::activity).
+    let mut conn = pool.acquire().await?;
+    identity::ensure(&mut conn)
+        .await
+        .map_err(|e| format!("could not set up the instance identity: {e}"))?;
+    drop(conn);
+    let sealed = activity::seal_legacy(&pool)
+        .await
+        .map_err(|e| format!("could not chain the activity log: {e}"))?;
+    if sealed > 0 {
+        println!("added {sealed} earlier activity entries to the hash chain");
+    }
     Ok(pool)
 }
 

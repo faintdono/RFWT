@@ -204,5 +204,22 @@ it by changing the status back.
 
 Every engagement keeps an append-only activity log (database triggers reject
 updates and deletes), downloadable as CSV from the engagement's Activity page.
+Entries are also hash-chained: each entry's hash covers its content and the
+previous entry's hash. Check every chain without changing anything:
+
+```sh
+RFWT_DATABASE_URL=sqlite:///var/lib/rfwt/rfwt.db rfwt-server verify
+rfwt-server verify ~/rfwt/acme-2026      # a local workspace
+```
+
+It exits with status 1 if any entry was edited, deleted, reordered or never
+chained. Entries from before the upgrade that added chaining are chained on
+the first start after it, so they are only covered from that point. The CSV
+export has Instance, Sequence and Hash columns after the original four.
+
+The database also holds this installation's identity: an Ed25519 key pair
+created on first start (table `instance`), which future engagement packages
+will be signed with. It is part of the normal database backup; restoring a
+backup restores the same identity.
 Exports, evidence downloads and evidence changes are recorded there.
 Account changes on the Users page are not yet recorded in it.

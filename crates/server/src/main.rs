@@ -21,6 +21,10 @@ see docs/deployment.md):
 Local workspace (one machine, loopback only, everything in one folder):
     rfwt-server init <dir> [--port N]     create a workspace (PM hub)
     rfwt-server open <dir> [--no-browser] start it and open the browser
+
+Checks:
+    rfwt-server verify [<dir>]     recompute the activity log hash chains of a
+                                   workspace, or of RFWT_DATABASE_URL (read-only)
 ";
 
 fn env_or(name: &str, default: &str) -> String {
@@ -37,6 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("init") => exit_on_error(init(&args[1..])),
         Some("open") => exit_on_error(open(&args[1..]).await),
+        Some("verify") => exit_on_error(verify(&args[1..]).await),
         _ => serve(&args).await,
     }
 }
@@ -196,6 +201,63 @@ async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         open_browser(&url);
     }
     axum::serve(listener, router.into_make_service()).await?;
+    Ok(())
+}
+
+/// `verify [<dir>]`: read-only check of every activity hash chain.
+/// Exits with status 1 if any chain is broken.
+async fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::str::FromStr;
+
+    let options = match args.iter().find(|a| !a.starts_with("--")) {
+        Some(dir) => {
+            SqliteConnectOptions::new().filename(Workspace::load(Path::new(dir))?.database_file())
+        }
+        None => SqliteConnectOptions::from_str(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db"))?,
+    }
+    .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await?;
+    let instance: Option<(String,)> = sqlx::query_as("SELECT id FROM instance")
+        .fetch_optional(&pool)
+        .await
+        .map_err(|_| "this database predates hash chains: start RFWT once to upgrade it")?;
+    if let Some((id,)) = instance {
+        println!("this instance: {id}");
+    }
+    let reports = rfwt_app::backend::activity::verify(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut broken = 0;
+    for r in &reports {
+        let head = r
+            .head
+            .as_ref()
+            .map(|(l, h)| format!("head #{l} {}", &h[..16.min(h.len())]))
+            .unwrap_or_default();
+        let instance = if r.instance_id.is_empty() {
+            "(unsealed)"
+        } else {
+            &r.instance_id
+        };
+        match &r.problem {
+            None => println!(
+                "ok      engagement {} \"{}\", instance {instance}: {} entries, {head}",
+                r.engagement_id, r.engagement_name, r.entries
+            ),
+            Some(p) => {
+                broken += 1;
+                println!(
+                    "BROKEN  engagement {} \"{}\", instance {instance}: {p}",
+                    r.engagement_id, r.engagement_name
+                );
+            }
+        }
+    }
+    println!("{} chains checked, {broken} broken", reports.len());
+    if broken > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
