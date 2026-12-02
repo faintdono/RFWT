@@ -308,7 +308,11 @@ fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl I
         )
     };
     let can_send = !(field && returned);
-    let can_import = field || matches!(state.as_deref(), Some("issued" | "in_review"));
+    // Always offered: issuing downloads a file without reloading the page, so
+    // a form that waited for the handoff state would stay hidden until a
+    // refresh. The server refuses packages that do not fit and says why.
+    let import_hint = (!field && state.is_none())
+        .then_some("Issue the engagement first; the pentester's returns are imported here.");
     view! {
         <section class="section panel-static handoff" aria-labelledby="handoff-heading">
             <div class="section-head">
@@ -403,53 +407,53 @@ fn OfflineHandoff(engagement: i64, field: bool, state: Option<String>) -> impl I
                         </form>
                     }
                 })}
-            {can_import
-                .then(|| {
-                    view! {
-                        <h3 class="handoff-title">{import_title}</h3>
-                        {import_status}
-                        {move || {
-                            confirm()
-                                .map(|fp| {
-                                    view! {
-                                        <p class="handoff-fingerprint">
-                                            "Sender's fingerprint: "
-                                            <span class="mono">{group4(&fp)}</span>
-                                        </p>
-                                    }
-                                })
-                        }}
-                        <form
-                            method="post"
-                            action=format!("/engagements/{engagement}/package/import")
-                            enctype="multipart/form-data"
-                            class="handoff-form"
-                        >
-                            {move || confirm().map(|fp| view! { <input type="hidden" name="fingerprint" value=fp/> })}
-                            <div class="form-grid">
-                                <div class="field">
-                                    <label for="import-file">"Package file"</label>
-                                    <input id="import-file" name="file" type="file" accept=".rfwtpkg" required/>
-                                </div>
-                                <div class="field">
-                                    <label for="import-pass">"Passphrase"</label>
-                                    <input
-                                        id="import-pass"
-                                        name="passphrase"
-                                        type="password"
-                                        required
-                                        autocomplete="off"
-                                    />
-                                </div>
+            {
+                view! {
+                    <h3 class="handoff-title">{import_title}</h3>
+                    {import_hint.map(|h| view! { <p class="muted">{h}</p> })}
+                    {import_status}
+                    {move || {
+                        confirm()
+                            .map(|fp| {
+                                view! {
+                                    <p class="handoff-fingerprint">
+                                        "Sender's fingerprint: "
+                                        <span class="mono">{group4(&fp)}</span>
+                                    </p>
+                                }
+                            })
+                    }}
+                    <form
+                        method="post"
+                        action=format!("/engagements/{engagement}/package/import")
+                        enctype="multipart/form-data"
+                        class="handoff-form"
+                    >
+                        {move || confirm().map(|fp| view! { <input type="hidden" name="fingerprint" value=fp/> })}
+                        <div class="form-grid">
+                            <div class="field">
+                                <label for="import-file">"Package file"</label>
+                                <input id="import-file" name="file" type="file" accept=".rfwtpkg" required/>
                             </div>
-                            <div class="form-actions">
-                                <button class="btn" type="submit">
-                                    {move || if confirm().is_some() { "Confirm fingerprint and import" } else { "Import package" }}
-                                </button>
+                            <div class="field">
+                                <label for="import-pass">"Passphrase"</label>
+                                <input
+                                    id="import-pass"
+                                    name="passphrase"
+                                    type="password"
+                                    required
+                                    autocomplete="off"
+                                />
                             </div>
-                        </form>
-                    }
-                })}
+                        </div>
+                        <div class="form-actions">
+                            <button class="btn" type="submit">
+                                {move || if confirm().is_some() { "Confirm fingerprint and import" } else { "Import package" }}
+                            </button>
+                        </div>
+                    </form>
+                }
+            }
             <Suspense>
                 {move || Suspend::new(async move {
                     let rows = history.await.unwrap_or_default();
