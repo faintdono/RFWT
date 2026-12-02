@@ -1,8 +1,8 @@
 # Field mode: running an engagement with no server
 
 This guide is for engagements where client data may not be hosted on any
-server. The PM and each pentester run RFWT on their own machine (for example
-Kali Linux), and work moves between them as encrypted, signed package files.
+server. The PM and each pentester run RFWT on their own machine (Kali or
+another Linux, macOS, or Windows), and work moves between them as encrypted, signed package files.
 The design and its reasoning are in
 [offline-field-mode-design.md](offline-field-mode-design.md); installation and
 server deployment are in [deployment.md](deployment.md).
@@ -20,7 +20,8 @@ server deployment are in [deployment.md](deployment.md).
 
 Both sides:
 
-- Use a disk with full-disk encryption (LUKS on Kali). Wiping a workspace
+- Use a disk with full-disk encryption (LUKS on Kali, BitLocker on Windows,
+  FileVault on macOS). Wiping a workspace
   cannot remove every copy of deleted data from an SSD; encryption can.
 - Use the same RFWT release, or a newer one on the PM's side. A package from
   a newer RFWT may not open in an older one.
@@ -30,7 +31,9 @@ Both sides:
   package.** A phone call or a message app works; so does a passphrase agreed
   in person for the whole engagement.
 - Check that the browser you will use keeps you signed in over
-  `http://127.0.0.1` (Chromium does; check Firefox ESR on your Kali build).
+  `http://127.0.0.1` (Chromium, Chrome and Edge do; check Firefox ESR on your
+  Kali build). On Windows, use `rfwt-server.exe` with the same commands; see
+  [deployment.md](deployment.md#windows).
 
 ## PM runbook
 
@@ -181,7 +184,8 @@ pentester holds it. Use it only for a single pentester and a fresh workspace:
    `tar -C ~/rfwt -cz acme-handover | gpg --symmetric -o acme-handover.tgz.gpg`.
    Send the passphrase by the other channel.
 3. The pentester decrypts, extracts it to `~/rfwt/acme-handover`, runs
-   `chmod 700` on it and starts it with `rfwt-server open`.
+   `chmod 700` on it (on Windows, keeps it under their user folder) and
+   starts it with `rfwt-server open`.
 4. To hand back, the pentester stops RFWT and sends the folder the same way.
    The PM runs `rfwt-server verify <dir>` on it before use; this checks the
    activity chains, but without packages it cannot show what changed before
