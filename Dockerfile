@@ -12,6 +12,7 @@ RUN cargo leptos build --release \
 FROM debian:bookworm-slim
 RUN useradd --system --uid 10001 rfwt && install -d -o rfwt -g rfwt -m 700 /data
 COPY --from=build /src/target/release/rfwt-server /usr/local/bin/rfwt-server
+COPY --from=build /src/LICENSE /usr/share/doc/rfwt/LICENSE
 USER rfwt
 WORKDIR /data
 ENV RFWT_DATABASE_URL=sqlite:///data/rfwt.db \

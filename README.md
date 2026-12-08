@@ -4,7 +4,7 @@ A self-hosted, collaborative workspace for red team and penetration testing enga
 
 RFWT is where an engagement team collects evidence and tracks methodology while the work is happening. It is not a report writer. It keeps evidence structured and machine-readable, so that a report tool such as [SysReptor](https://github.com/Syslifters/sysreptor), or a local AI model, can turn it into a report later.
 
-> **Status:** in active development. The features below are implemented; the license is still to be decided.
+> **Status:** in active development. The features below are implemented.
 
 ## Why
 
@@ -120,4 +120,4 @@ cargo deny --locked check
 
 ## License
 
-To be decided.
+Apache License 2.0. See [LICENSE](LICENSE).
