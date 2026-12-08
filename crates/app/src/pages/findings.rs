@@ -2601,7 +2601,7 @@ pub fn FindingPage() -> impl IntoView {
                                     view! {
                                         <section class="danger-zone finding-delete" aria-labelledby="danger-h">
                                             <h2 id="danger-h">"Delete finding"</h2>
-                                            <p class="muted">"Removes the finding and all of its evidence, including uploaded files."</p>
+                                            <p class="muted">"Removes the finding and the evidence only on it. A PM can restore them from the Activity page."</p>
                                             <ConfirmDelete
                                                 label="Delete finding"
                                                 aria_label=delete_label.clone()
@@ -2617,7 +2617,7 @@ pub fn FindingPage() -> impl IntoView {
                                                         disabled=move || remove.pending().get()
                                                         aria-busy=move || remove.pending().get().to_string()
                                                     >
-                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete permanently" }}
+                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete finding" }}
                                                     </button>
                                                 </ActionForm>
                                             </ConfirmDelete>

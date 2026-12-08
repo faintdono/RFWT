@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod auth;
 pub mod checklists;
+pub mod cleanup;
 pub mod evidence;
 pub mod example;
 pub mod files;
@@ -15,6 +16,7 @@ pub mod report;
 pub mod rest_api;
 pub mod security;
 pub mod tokens;
+pub mod trash;
 
 use std::{fmt, path::PathBuf, str::FromStr};
 

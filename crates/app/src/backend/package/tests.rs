@@ -1326,6 +1326,35 @@ async fn returns_reviews_and_reissues_round_the_loop() {
             .is_err()
     );
 
+    // The cleanup list travels too, and the PM cannot change the tester's items.
+    let item = crate::backend::cleanup::add(&field, eid, &tess, "account", "dc01", "svc_tmp", "")
+        .await
+        .unwrap();
+    let r_clean = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&r_clean.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    let on_hub = crate::backend::cleanup::list(&hub, hub_eid).await.unwrap();
+    assert_eq!(on_hub.len(), 1);
+    assert!(on_hub[0].foreign);
+    crate::backend::cleanup::set_status(&field, eid, &tess, item, "removed", "")
+        .await
+        .unwrap();
+    let r_done = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&r_done.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::backend::cleanup::list(&hub, hub_eid).await.unwrap()[0]
+            .status
+            .key(),
+        "removed"
+    );
+
     // A general file travels with its bytes, like a screenshot does.
     let (kind, _) = files::store_upload(
         &field,

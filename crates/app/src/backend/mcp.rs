@@ -220,6 +220,17 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
+            "name": "get_cleanup",
+            "description": "Get what testing left on targets and whether it has been removed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "engagement_id": { "type": "integer" } },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
             "name": "get_oplog",
             "description": "Get an engagement's operation log (timeline of operator commands, tools, targets, outputs, and notes).",
             "inputSchema": {
@@ -355,6 +366,39 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
             }),
             json!({
+                "name": "add_cleanup_item",
+                "description": "Record something testing left on a target (account, file, persistence) so it gets removed (requires read-write token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "kind": { "type": "string", "enum": ["account", "file", "persistence", "other"] },
+                        "location": { "type": "string", "description": "Host or system" },
+                        "detail": { "type": "string", "description": "User name, path, task name" },
+                        "note": { "type": "string" }
+                    },
+                    "required": ["engagement_id", "kind", "location", "detail"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
+            }),
+            json!({
+                "name": "update_cleanup_item",
+                "description": "Mark a cleanup item still there, removed, or left for the client (requires read-write token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "item_id": { "type": "integer" },
+                        "status": { "type": "string", "enum": ["present", "removed", "left"] },
+                        "note": { "type": "string" }
+                    },
+                    "required": ["engagement_id", "item_id", "status"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+            }),
+            json!({
                 "name": "add_oplog_entry",
                 "description": "Record a command/action in an engagement's operation log (requires read-write token).",
                 "inputSchema": {
@@ -458,6 +502,10 @@ async fn dispatch_tool(
             let items = rest_api::get_checklist(pool, token, eid).await?;
             to_json(&items)
         }
+        "get_cleanup" => {
+            let eid = req_i64("engagement_id")?;
+            to_json(&rest_api::list_cleanup(pool, token, eid).await?)
+        }
         "get_oplog" => {
             let eid = req_i64("engagement_id")?;
             let entries = rest_api::list_oplog(pool, token, eid).await?;
@@ -528,6 +576,21 @@ async fn dispatch_tool(
                 .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
             rest_api::update_checklist_item(pool, token, eid, iid, input).await?;
             Ok(json!({ "ok": true, "item_id": iid }).to_string())
+        }
+        "add_cleanup_item" => {
+            let eid = req_i64("engagement_id")?;
+            let input: rest_api::AddCleanupInput = serde_json::from_value(args.clone())
+                .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            let item = rest_api::add_cleanup(pool, token, eid, input).await?;
+            Ok(json!({ "ok": true, "id": item }).to_string())
+        }
+        "update_cleanup_item" => {
+            let eid = req_i64("engagement_id")?;
+            let item = req_i64("item_id")?;
+            let input: rest_api::UpdateCleanupInput = serde_json::from_value(args.clone())
+                .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            rest_api::update_cleanup(pool, token, eid, item, input).await?;
+            Ok(json!({ "ok": true }).to_string())
         }
         "add_oplog_entry" => {
             let eid = req_i64("engagement_id")?;

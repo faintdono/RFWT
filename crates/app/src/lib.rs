@@ -21,7 +21,7 @@ use leptos_router::{
 use api::{Login, Logout, get_brand_config, get_current_user};
 use model::{BrandConfig, CurrentUser};
 use pages::{
-    AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage,
+    AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage, CleanupPage,
     CustomizationPage, EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage,
     LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SidebarUser, UsersPage,
 };
@@ -108,6 +108,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("checklist") view=ChecklistPage/>
                         <Route path=path!("members") view=MembersPage/>
                         <Route path=path!("oplog") view=OplogPage/>
+                        <Route path=path!("cleanup") view=CleanupPage/>
                         <Route path=path!("activity") view=ActivityPage/>
                     </ParentRoute>
                     // Admin pages render for administrators only (ADR-0001).
@@ -240,6 +241,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                     <A href=format!("/engagements/{id}/findings")>"Findings"</A>
                                     <A href=format!("/engagements/{id}/checklist")>"Checklist"</A>
                                     <A href=format!("/engagements/{id}/oplog")>"Operation log"</A>
+                                    <A href=format!("/engagements/{id}/cleanup")>"Cleanup"</A>
                                     <A href=format!("/engagements/{id}/members")>"Team"</A>
                                     <A href=format!("/engagements/{id}/activity")>"Activity"</A>
                                 </div>

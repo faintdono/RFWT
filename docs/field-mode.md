@@ -193,4 +193,4 @@ pentester holds it. Use it only for a single pentester and a fresh workspace:
 
 ## Versions
 
-The PM and the field copies must run the same RFWT version once files are attached as evidence: an older version cannot import them. All evidence files together must fit in one package (about 480 MB).
+The PM and the field copies must run the same RFWT version once files are attached as evidence or anything is on the cleanup list: an older version cannot import them. All evidence files together must fit in one package (about 480 MB).

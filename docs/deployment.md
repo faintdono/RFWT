@@ -342,3 +342,10 @@ so it needs a terminal the first time. Files are created with mode 0600 and neve
   refuses replays, older packages and rewritten activity history.
 - The import form accepts files up to 512 MiB; behind a reverse proxy, raise
   its body limit for `/engagements/*/package/import` too.
+
+## Deleted findings and evidence
+
+Deleting a finding or evidence keeps a copy, with its file, that a PM can
+restore or remove for good from the engagement's Activity page. Back it up
+like the rest of the database. The copies stay on this RFWT: they are not part
+of engagement packages. Deleting the engagement removes them.

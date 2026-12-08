@@ -566,8 +566,45 @@ pub async fn collect(
         Vec::new()
     };
 
+    type CleanupRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let cleanup_rows: Vec<CleanupRow> = sqlx::query_as(
+        "SELECT uuid, kind, location, detail, status, note, added_by, created_at, updated_at,
+                COALESCE(origin_instance, (SELECT id FROM instance))
+         FROM cleanup_items WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let cleanup = cleanup_rows
+        .into_iter()
+        .map(|r| super::CleanupData {
+            uuid: r.0,
+            kind: r.1,
+            location: r.2,
+            detail: r.3,
+            status: r.4,
+            note: r.5,
+            added_by: r.6,
+            created_at: r.7,
+            updated_at: r.8,
+            origin: r.9,
+        })
+        .collect();
+
     tx.commit().await?;
     Ok(Contents {
+        cleanup,
         engagement: Some(EngagementData {
             uuid,
             name,

@@ -335,6 +335,20 @@ pub struct OplogData {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CleanupData {
+    pub uuid: String,
+    pub kind: String,
+    pub location: String,
+    pub detail: String,
+    pub status: String,
+    pub note: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub origin: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ActivityData {
     pub uuid: String,
     pub instance_id: String,
@@ -368,6 +382,8 @@ pub struct Contents {
     pub evidence: Vec<EvidenceData>,
     pub checklist: Vec<ChecklistItemData>,
     pub oplog: Vec<OplogData>,
+    /// In `cleanup.json`, written only when there is something to carry.
+    pub cleanup: Vec<CleanupData>,
     pub activity: Vec<ActivityData>,
     /// The finding library; filled in issue packages only.
     pub library: Vec<FindingTemplateData>,
@@ -544,6 +560,9 @@ pub fn build(
         ("activity.json".into(), to_json(&contents.activity)?),
         ("library.json".into(), to_json(&contents.library)?),
     ];
+    if !contents.cleanup.is_empty() {
+        entries.push(("cleanup.json".into(), to_json(&contents.cleanup)?));
+    }
     for (sha, bytes) in &contents.blobs {
         entries.push((format!("blobs/{sha}"), bytes.clone()));
     }
@@ -660,11 +679,16 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
                 return Err(PackageError::format(format!("bad file name {name}")));
             }
             blobs.insert(sha.to_owned(), bytes.clone());
-        } else if !JSON_ENTRIES.contains(&name.as_str()) {
+        } else if !JSON_ENTRIES.contains(&name.as_str()) && name != "cleanup.json" {
             return Err(PackageError::format(format!("unknown entry {name}")));
         }
     }
+    let cleanup = match entries.get("cleanup.json") {
+        Some(bytes) => from_json("cleanup.json", bytes)?,
+        None => Vec::new(),
+    };
     let contents = Contents {
+        cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,
         evidence: from_json("evidence.json", &entries["evidence.json"])?,
         checklist: from_json("checklist.json", &entries["checklist.json"])?,

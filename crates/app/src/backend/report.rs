@@ -17,6 +17,16 @@ pub struct Export {
     pub findings: Vec<Finding>,
     pub checklist: Vec<ChecklistItem>,
     pub oplog: Vec<OplogEntry>,
+    pub cleanup: Vec<Cleanup>,
+}
+
+#[derive(Serialize)]
+pub struct Cleanup {
+    pub kind: String,
+    pub location: String,
+    pub detail: String,
+    pub status: String,
+    pub note: String,
 }
 
 #[derive(Serialize)]
@@ -263,7 +273,20 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         })
         .collect();
 
+    let cleanup = super::cleanup::list(pool, engagement_id)
+        .await?
+        .into_iter()
+        .map(|c| Cleanup {
+            kind: c.kind.key().to_owned(),
+            location: c.location,
+            detail: c.detail,
+            status: c.status.key().to_owned(),
+            note: c.note,
+        })
+        .collect();
+
     Ok(Export {
+        cleanup,
         format: "rfwt-engagement/1",
         exported_at,
         engagement: Engagement {
@@ -484,6 +507,18 @@ pub fn markdown(export: &Export) -> String {
         }
         line("");
     }
+    if !export.cleanup.is_empty() {
+        md.push_str("\n## Cleanup\n\n| Status | Kind | Where | What |\n|---|---|---|---|\n");
+        for c in &export.cleanup {
+            let status = crate::model::CleanupStatus::from_key(&c.status).map_or("", |s| s.label());
+            md.push_str(&format!(
+                "| {status} | {} | {} | {} |\n",
+                c.kind,
+                cell(&c.location),
+                cell(&c.detail)
+            ));
+        }
+    }
     md
 }
 
@@ -556,6 +591,7 @@ mod tests {
             }],
             checklist: vec![],
             oplog: vec![],
+            cleanup: vec![],
         };
         let j = json(&export).unwrap();
         assert!(j.contains("\"fix_status\": \"pending_fix\""), "{j}");
