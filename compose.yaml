@@ -1,0 +1,15 @@
+# Published on loopback only: put a TLS reverse proxy in front.
+services:
+  rfwt:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - rfwt-data:/data
+    environment:
+      # Used only while the database has no users.
+      RFWT_ADMIN_USERNAME: ${RFWT_ADMIN_USERNAME:-}
+      RFWT_ADMIN_PASSWORD: ${RFWT_ADMIN_PASSWORD:-}
+    restart: unless-stopped
+volumes:
+  rfwt-data:

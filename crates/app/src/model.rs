@@ -72,11 +72,40 @@ keyed_enum! {
     }
 }
 
+impl FixStatus {
+    /// The weakness is still there and nobody has signed it off.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            Self::PendingFix | Self::PartiallyFixed | Self::NotFixed
+        )
+    }
+}
+
+keyed_enum! {
+    /// Where the client's fix for a finding stands (retest).
+    FixStatus {
+        PendingFix => "pending_fix", "Pending fix";
+        PartiallyFixed => "partially_fixed", "Partially fixed";
+        NotFixed => "not_fixed", "Not fixed";
+        Fixed => "fixed", "Fixed";
+        RiskAccepted => "risk_accepted", "Risk accepted";
+    }
+}
+
 keyed_enum! {
     EvidenceKind {
         Http => "http", "HTTP";
         Output => "output", "Tool output";
         Screenshot => "screenshot", "Screenshot";
+        File => "file", "File";
+    }
+}
+
+impl EvidenceKind {
+    /// Backed by a stored file rather than text in the database.
+    pub fn has_file(self) -> bool {
+        matches!(self, Self::Screenshot | Self::File)
     }
 }
 
@@ -344,6 +373,7 @@ pub struct FindingSummary {
     pub id: i64,
     pub title: String,
     pub severity: Severity,
+    pub fix_status: FixStatus,
     pub target: String,
     pub checklist_ref: Option<String>,
     pub evidence_count: i64,
@@ -357,6 +387,9 @@ pub struct Finding {
     pub id: i64,
     pub title: String,
     pub severity: Severity,
+    pub fix_status: FixStatus,
+    pub retest_note: String,
+    pub retested_on: Option<String>,
     pub target: String,
     pub description: String,
     pub impact: String,
@@ -767,6 +800,10 @@ mod tests {
         for s in ItemStatus::ALL {
             assert_eq!(ItemStatus::from_key(s.key()), Some(*s));
         }
+        for s in FixStatus::ALL {
+            assert_eq!(FixStatus::from_key(s.key()), Some(*s));
+        }
+        assert_eq!(FixStatus::from_key("nope"), None);
         assert_eq!(Severity::from_key("nope"), None);
     }
 

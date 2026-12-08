@@ -23,7 +23,7 @@ use axum::{
 use http_body_util::BodyExt;
 use leptos::{config::LeptosOptions, server_fn::ServerFn};
 use rfwt_app::{
-    api::Login,
+    api::{CreateEngagementFieldDef, Login},
     backend::{AppState, auth::bootstrap_admin, connect, example, tokens},
     model::TokenScope,
 };
@@ -494,6 +494,26 @@ async fn closed_engagement_is_read_only_over_http() {
     .await;
     assert_eq!(create.status(), StatusCode::BAD_REQUEST);
     assert!(body_string(create).await.contains("closed"));
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? LIMIT 1")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (content_type, body) = multipart(&[("title", "Late")], b"bytes");
+    let upload = send(
+        &router,
+        Request::post(format!(
+            "/api/v1/engagements/{engagement}/findings/{finding}/files"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(upload.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(upload).await.contains("closed"));
 
     // Reads still work.
     let json = send(
@@ -777,4 +797,183 @@ async fn server_imports_returns_from_field_copies() {
     )
     .await;
     assert_eq!(r.headers()[header::LOCATION], "/login");
+}
+
+/// Custom engagement field creation handles both checked and unchecked
+/// `required_field` checkboxes (HTML omits unchecked checkboxes from URL-encoded
+/// form payloads) and rejects unauthenticated callers.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn create_engagement_field_def_handles_unchecked_and_checked_checkboxes() {
+    let _serial = serial();
+    let dir = TempDir::new("field-def");
+    let (router, pool, _engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+
+    let post = |cookie: Option<&str>, body: &'static str| {
+        let mut req = Request::post(CreateEngagementFieldDef::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        req.body(Body::from(body)).unwrap()
+    };
+
+    // Unchecked checkbox: `required_field` omitted completely -> required == 0.
+    let r = send(
+        &router,
+        post(
+            Some(&cookie),
+            "label=Jira+ticket&field_type=text&placeholder=PROJ-1&help_text=",
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let (required,): (i64,) =
+        sqlx::query_as("SELECT required FROM engagement_field_defs WHERE label = 'Jira ticket'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(required, 0);
+
+    // Checked checkbox: `required_field=true` -> required == 1.
+    let r = send(
+        &router,
+        post(
+            Some(&cookie),
+            "label=Engagement+code&field_type=text&required_field=true&placeholder=&help_text=",
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let (required,): (i64,) = sqlx::query_as(
+        "SELECT required FROM engagement_field_defs WHERE label = 'Engagement code'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(required, 1);
+
+    // Explicit `required_field=false` -> required == 0.
+    let r = send(
+        &router,
+        post(
+            Some(&cookie),
+            "label=Slack+channel&field_type=text&required_field=false&placeholder=&help_text=",
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let (required,): (i64,) =
+        sqlx::query_as("SELECT required FROM engagement_field_defs WHERE label = 'Slack channel'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(required, 0);
+
+    let (before_anon,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM engagement_field_defs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Unauthenticated request is rejected and creates no rows.
+    let r = send(
+        &router,
+        post(
+            None,
+            "label=Unauth+field&field_type=text&placeholder=&help_text=",
+        ),
+    )
+    .await;
+    assert_ne!(r.status(), StatusCode::OK);
+    let (after_anon,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM engagement_field_defs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after_anon, before_anon);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn api_file_upload_is_only_ever_a_download() {
+    let _guard = serial();
+    let dir = TempDir::new("files");
+    let (router, pool, _) = start(dir.path()).await;
+    let (engagement, finding): (i64, i64) =
+        sqlx::query_as("SELECT engagement_id, id FROM findings ORDER BY id LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let make = |scope| tokens::create(&pool, admin_id, "ci", scope, None, None);
+    let writer = make(TokenScope::ReadWrite).await.unwrap().token;
+    let reader = make(TokenScope::Read).await.unwrap().token;
+
+    let html = b"<html><script>alert(1)</script>";
+    let upload = |token: &str| {
+        let (content_type, body) = multipart(&[("title", "Capture")], html);
+        Request::post(format!(
+            "/api/v1/engagements/{engagement}/findings/{finding}/files"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap()
+    };
+    assert_eq!(
+        send(&router, upload(&reader)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // A token scoped to another engagement is refused.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'K', '2026-01-01', '2026-01-02', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let scoped = tokens::create(
+        &pool,
+        admin_id,
+        "other",
+        TokenScope::ReadWrite,
+        Some(other),
+        None,
+    )
+    .await
+    .unwrap()
+    .token;
+    assert!(
+        send(&router, upload(&scoped))
+            .await
+            .status()
+            .is_client_error()
+    );
+    let created = send(&router, upload(&writer)).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert!(body_string(created).await.contains("\"kind\":\"file\""));
+
+    let (id,): (i64,) = sqlx::query_as("SELECT id FROM evidence WHERE kind = 'file'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let cookie = sign_in(&router).await;
+    for uri in [format!("/files/{id}"), format!("/files/{id}/download")] {
+        let r = send(&router, get(&uri, Some(&cookie))).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert!(
+            r.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment;")
+        );
+        assert_eq!(body_bytes(r).await, html);
+    }
 }

@@ -3,7 +3,7 @@
 
 use leptos::prelude::*;
 
-use super::{Loading, form_status, modal::Modal};
+use super::{Loading, findings::ok_trigger, form_status, modal::Modal};
 use crate::{
     api::{EvidenceFromOplog, LinkEvidence, UnlinkEvidence, list_engagement_evidence, list_oplog},
     model::{Evidence, EvidenceOwner, OplogEntry},
@@ -17,23 +17,67 @@ pub struct LinkActions {
     pub link: ServerAction<LinkEvidence>,
     pub unlink: ServerAction<UnlinkEvidence>,
     pub from_oplog: ServerAction<EvidenceFromOplog>,
+    ok_link: Memo<usize>,
+    ok_unlink: Memo<usize>,
+    ok_from_oplog: Memo<usize>,
+    panel_open: RwSignal<usize>,
+    committed: RwSignal<usize>,
 }
 
 impl LinkActions {
     /// Creates the actions and provides them to the page.
     pub fn provide() -> Self {
+        let link = ServerAction::new();
+        let unlink = ServerAction::new();
+        let from_oplog = ServerAction::new();
+        let ok_link = ok_trigger(link);
+        let ok_unlink = ok_trigger(unlink);
+        let ok_from_oplog = ok_trigger(from_oplog);
+        let panel_open = RwSignal::new(0_usize);
+        let committed = RwSignal::new(0_usize);
+        Effect::new(move |_| {
+            let modal_v = ok_link.get() + ok_from_oplog.get();
+            if panel_open.get() == 0 && committed.get_untracked() != modal_v {
+                committed.set(modal_v);
+            }
+        });
         let actions = Self {
-            link: ServerAction::new(),
-            unlink: ServerAction::new(),
-            from_oplog: ServerAction::new(),
+            link,
+            unlink,
+            from_oplog,
+            ok_link,
+            ok_unlink,
+            ok_from_oplog,
+            panel_open,
+            committed,
         };
         provide_context(actions);
         actions
     }
 
-    /// Changes whenever one of the actions completes; track it to reload.
+    /// Monotonic count of successful link, unlink and from-log completions.
     pub fn version(&self) -> usize {
-        self.link.version().get() + self.unlink.version().get() + self.from_oplog.version().get()
+        self.ok_link.get() + self.ok_unlink.get() + self.ok_from_oplog.get()
+    }
+
+    /// Like [`Self::version`], but defers `link` and `from_oplog` updates while
+    /// a [`LinkPanel`] dialog is open so outer `<Transition>` blocks do not
+    /// remount mid-session.
+    pub fn page_version(&self) -> usize {
+        self.committed.get() + self.ok_unlink.get()
+    }
+
+    pub fn clear_modal_status(&self) {
+        self.link.clear();
+        self.from_oplog.clear();
+    }
+
+    fn enter_panel(&self) {
+        self.panel_open.update(|n| *n += 1);
+    }
+
+    fn leave_panel(&self) {
+        self.panel_open.update(|n| *n = n.saturating_sub(1));
     }
 }
 
@@ -46,24 +90,68 @@ pub fn join_labels(labels: &[String]) -> String {
     }
 }
 
+/// Modal dialog listing the engagement's other evidence and its operation log
+/// for an external `open` signal (mounted outside `<Transition>`/`<Suspense>`).
+#[component]
+pub fn LinkModal(
+    #[prop(into)] engagement: Signal<Option<i64>>,
+    #[prop(into)] owner: Signal<Option<EvidenceOwner>>,
+    open: RwSignal<bool>,
+) -> impl IntoView {
+    let actions = expect_context::<LinkActions>();
+    Effect::new(move |prev: Option<bool>| {
+        let now = open.get();
+        if prev == Some(true) && !now {
+            actions.clear_modal_status();
+        }
+        now
+    });
+    view! {
+        <Modal open=open title="Link existing evidence" wide=true>
+            // Lists load only while the dialog is open.
+            {move || {
+                open.get()
+                    .then(|| {
+                        engagement.get().zip(owner.get()).map(|(eid, o)| {
+                            view! {
+                                <LinkPanel engagement=eid owner=o/>
+                                <div class="modal-actions">
+                                    <button type="button" class="btn" on:click=move |_| open.set(false)>
+                                        "Done"
+                                    </button>
+                                </div>
+                            }
+                        })
+                    })
+                    .flatten()
+            }}
+        </Modal>
+    }
+}
+
 /// A "Link existing" button that opens a panel listing the engagement's other
 /// evidence and its operation log, each with a one-click action.
 #[component]
 pub fn LinkExisting(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
     let open = RwSignal::new(false);
+    let actions = expect_context::<LinkActions>();
     view! {
         <button
             type="button"
             class="btn add-evidence-toggle"
             aria-haspopup="dialog"
-            on:click=move |_| open.set(true)
+            on:click=move |_| {
+                actions.clear_modal_status();
+                open.set(true);
+            }
         >
             "Link existing"
         </button>
-        <Modal open=open title="Link existing evidence" wide=true>
-            // Lists load only while the dialog is open.
-            {move || open.get().then(|| view! { <LinkPanel engagement=engagement owner=owner/> })}
-        </Modal>
+        <LinkModal
+            engagement=Signal::derive(move || Some(engagement))
+            owner=Signal::derive(move || Some(owner))
+            open=open
+        />
     }
 }
 
@@ -71,6 +159,8 @@ pub fn LinkExisting(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
 fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
     let panel_id = format!("link-{}-{}", owner.field(), owner.id());
     let actions = expect_context::<LinkActions>();
+    actions.enter_panel();
+    on_cleanup(move || actions.leave_panel());
     let filter = RwSignal::new(String::new());
     let evidence = Resource::new(
         move || actions.version(),
@@ -140,7 +230,9 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                                             <span class="chip neutral">{e.kind.label()}</span>
                                             <span class="link-row-text">
                                                 <span class="link-row-title">{e.title.clone()}</span>
-                                                <span class="muted link-row-meta">"On " {join_labels(&places)}</span>
+                                                {(!places.is_empty()).then(|| {
+                                                    view! { <span class="muted link-row-meta">"On " {join_labels(&places)}</span> }
+                                                })}
                                             </span>
                                             <ActionForm action=actions.link>
                                                 <input type="hidden" name="id" value=engagement/>

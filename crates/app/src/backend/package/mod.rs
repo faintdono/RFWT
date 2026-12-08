@@ -38,6 +38,9 @@ pub const FORMAT: &str = "rfwt-package/1";
 /// Conventional file extension.
 pub const EXTENSION: &str = "rfwtpkg";
 
+/// Largest package the web import accepts (it is held in memory).
+pub const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageError {
     /// Not a package, or a package this version cannot read.
@@ -232,10 +235,21 @@ pub struct FindingData {
     pub review_state: String,
     #[serde(default)]
     pub review_note: String,
+    /// Retest status: a `FixStatus` key.
+    #[serde(default = "pending_fix")]
+    pub fix_status: String,
+    #[serde(default)]
+    pub retest_note: String,
+    #[serde(default)]
+    pub retested_on: Option<String>,
 }
 
 fn pending() -> String {
     "pending".into()
+}
+
+fn pending_fix() -> String {
+    "pending_fix".into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -468,7 +482,7 @@ fn check_blobs(contents: &Contents) -> Result<(), PackageError> {
     let needed: BTreeSet<&str> = contents
         .evidence
         .iter()
-        .filter(|e| e.kind == "screenshot")
+        .filter(|e| matches!(e.kind.as_str(), "screenshot" | "file"))
         .map(|e| e.sha256.as_str())
         .collect();
     for (sha, bytes) in &contents.blobs {

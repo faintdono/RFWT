@@ -45,7 +45,8 @@ Current capabilities:
 - Engagements with client, type, dates, status (`active`, `reporting`, `closed`) and scope (one target per line).
 - Per-engagement roles (PM, pentester, viewer) enforced on the server for every request (ADR-0001). User groups only copy their members into an engagement; they never grant access themselves.
 - Findings with severity (`info` to `critical`), target, description, impact, remediation, references and a CVSS 3.x vector. The score is computed from the vector, never stored.
-- Evidence of three kinds: HTTP request/response pairs, command or tool output, and screenshots. Every item gets a SHA-256 hash. Captured HTTP is always rendered as inert text.
+- Findings carry a fix status (`pending_fix`, `partially_fixed`, `not_fixed`, `fixed`, `risk_accepted`) with an optional retest note and date, used to scope retests.
+- Evidence of four kinds: HTTP request/response pairs, command or tool output, screenshots and other files. Every item gets a SHA-256 hash. Captured HTTP is always rendered as inert text.
 - Per-engagement checklist instances copied from templates, with status per item (`not-started`, `no-issue`, `finding`, `n-a`), notes and comments. Editing a template never changes an engagement that already copied it.
 - Finding library of approved write-ups, copied into findings when used.
 - Operation log (oplog): UTC time, operator, source, destination, user context, tool, command, output, note, optional linked finding. Used to rebuild timelines and deconflict with the client's defenders.

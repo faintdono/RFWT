@@ -117,7 +117,7 @@ pub fn EngagementModals(
     let for_edit = engagement.clone();
     view! {
         <Modal open=dialogs.edit title="Edit engagement" wide=true>
-            <EngagementForm engagement=for_edit action=update autofocus=true/>
+            <EngagementForm engagement=for_edit action=update autofocus=true cancel=dialogs.edit/>
         </Modal>
         <Modal open=dialogs.delete title="Delete this engagement?" danger=true>
             <DeleteForm engagement=engagement delete=delete cancel=dialogs.delete/>
@@ -132,6 +132,17 @@ fn DeleteForm(
     cancel: RwSignal<bool>,
 ) -> impl IntoView {
     let typed = RwSignal::new(String::new());
+    let form = NodeRef::<leptos::html::Form>::new();
+    let show_status = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !cancel.get() {
+            if let Some(f) = form.get_untracked() {
+                f.reset();
+            }
+            typed.set(String::new());
+            show_status.set(false);
+        }
+    });
     let name = engagement.name.clone();
     let matches = move || typed.with(|t| t.trim() == name.trim());
 
@@ -144,7 +155,7 @@ fn DeleteForm(
             <a href=format!("/engagements/{}/export.json", engagement.id) download="">"full export (JSON)"</a>
             "."
         </p>
-        <ActionForm action=delete attr:class="bar-delete-form">
+        <ActionForm action=delete node_ref=form on:submit=move |_| show_status.set(true)>
             <input type="hidden" name="id" value=engagement.id/>
             <div class="field">
                 <label for="bar-delete-name">
@@ -160,7 +171,7 @@ fn DeleteForm(
                     on:input=move |ev| typed.set(event_target_value(&ev))
                 />
             </div>
-            {form_status(delete.value(), None)}
+            {move || show_status.get().then(|| form_status(delete.value(), None))}
             <div class="modal-actions">
                 <button type="button" class="btn" on:click=move |_| cancel.set(false)>
                     "Keep engagement"

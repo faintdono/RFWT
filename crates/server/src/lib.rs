@@ -32,7 +32,7 @@ use rfwt_app::{
         auth::{MSG_CLOSED, Need, authorize, user_from_headers},
         checklists,
         files::{
-            MAX_LOGO_BYTES, MAX_UPLOAD_BYTES, owner_engagement, store_brand_logo, store_screenshot,
+            MAX_LOGO_BYTES, max_attachment_bytes, owner_engagement, store_brand_logo, store_upload,
         },
         report,
     },
@@ -93,7 +93,7 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
         // Headroom over the file limit for the other form fields and multipart framing.
         .route(
             "/upload",
-            post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
+            post(upload).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
         .route("/files/{id}", get(evidence_file))
         .route("/files/{id}/download", get(evidence_download))
@@ -116,7 +116,9 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
         .route("/engagements/{id}/package", post(make_package))
         .route(
             "/engagements/{id}/package/import",
-            post(import_package).layer(DefaultBodyLimit::max(MAX_PACKAGE_BYTES)),
+            post(import_package).layer(DefaultBodyLimit::max(
+                rfwt_app::backend::package::MAX_PACKAGE_BYTES,
+            )),
         )
         .merge(api_routes::router())
         .leptos_routes_with_context(
@@ -278,7 +280,7 @@ async fn upload(
     }
 
     let bytes = bytes.unwrap_or_default();
-    let result = store_screenshot(
+    let result = store_upload(
         &app.pool,
         &app.files_dir,
         engagement_id,
@@ -289,12 +291,12 @@ async fn upload(
         &bytes,
     )
     .await;
-    if let Ok(saved) = &result {
+    if let Ok((kind, saved)) = &result {
         let owner_label = activity::owner_label(&app.pool, owner)
             .await
             .unwrap_or_default();
         let summary =
-            activity::describe_evidence("screenshot", title.trim(), &owner_label, &saved.sha256);
+            activity::describe_evidence(kind.key(), title.trim(), &owner_label, &saved.sha256);
         let (action, verb) = if saved.reused {
             ("evidence.linked", "Linked existing")
         } else {
@@ -310,10 +312,9 @@ async fn upload(
         .await;
     }
     back(match result {
-        Ok(saved) if saved.reused => "linked",
+        Ok((_, saved)) if saved.reused => "linked",
         Ok(_) => "ok",
         Err(AppError::Invalid(msg)) => match msg.as_str() {
-            m if m.starts_with("Only ") => "type",
             m if m.starts_with("File is larger") => "size",
             m if m.starts_with("Choose a file") => "empty",
             _ => "title",
@@ -498,9 +499,6 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
     .await;
     result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
 }
-
-/// Largest package accepted for import (it is held in memory).
-const MAX_PACKAGE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(serde::Deserialize)]
 struct PackageForm {
@@ -990,6 +988,17 @@ async fn serve_file(
     if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AppError::NotFound);
     }
+    // Only the four image types are ever shown in the browser. Everything else,
+    // including whatever type an imported package claims, is a plain download.
+    let image = matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    );
+    let (mime, disposition) = if image {
+        (mime, disposition)
+    } else {
+        ("application/octet-stream".to_owned(), Disposition::Download)
+    };
     if disposition == Disposition::Download {
         let label = activity::evidence_label(&app.pool, id).await?;
         activity::record(

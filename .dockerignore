@@ -1,0 +1,17 @@
+# Never send client data or local state into the build context.
+**/*.db
+**/*.db-*
+**/*.bak*
+**/*.rfwtpkg
+!crates/app/tests/fixtures/*.rfwtpkg
+data/
+uploads/
+evidence/
+target/
+.git/
+.claude/
+.impeccable/
+.env
+**/*.pem
+**/*.key
+**/.DS_Store

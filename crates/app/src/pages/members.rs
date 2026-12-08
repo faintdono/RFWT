@@ -3,7 +3,7 @@ use leptos_meta::Title;
 use leptos_router::hooks::use_query_map;
 
 use super::{
-    Avatar, ConfirmDelete, Loading, RoleTag, err_text, error_view, form_status,
+    Avatar, ConfirmDelete, Loading, RoleTag, action_error, err_text, error_view, form_status,
     modal::Modal,
     ok_version,
     picker::{PeoplePicker, SearchScope},
@@ -23,16 +23,17 @@ pub fn MembersPage() -> impl IntoView {
     let remove = ServerAction::<RemoveMember>::new();
     let add_group = ServerAction::<AddGroupToEngagement>::new();
     let engagement = use_engagement();
+    let refresh = RwSignal::new(0usize);
+    let (a_ok, g_ok, r_ok) = (ok_version(add), ok_version(add_group), ok_version(remove));
+    Effect::new(move |prev: Option<(usize, usize, usize)>| {
+        let cur = (a_ok.get(), g_ok.get(), r_ok.get());
+        if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1 || cur.2 > p.2) {
+            refresh.update(|n| *n += 1);
+        }
+        cur
+    });
     let members = Resource::new(
-        move || {
-            (
-                id.get(),
-                add.version().get(),
-                add_group.version().get(),
-                set_role.version().get(),
-                remove.version().get(),
-            )
-        },
+        move || (id.get(), refresh.get(), set_role.version().get()),
         |(id, ..)| with_id(id, list_members),
     );
     // The handoff panel's data, created here at the top of the page and read
@@ -116,7 +117,6 @@ pub fn MembersPage() -> impl IntoView {
                             </div>
                         </dl>
                         {form_status(set_role.value(), None)}
-                        {form_status(remove.value(), None)}
                         <div class="table-wrap" tabindex="0" role="region" aria-label="Team members">
                             <table class="data-table team-table">
                                 <thead>
@@ -156,6 +156,8 @@ pub fn MembersPage() -> impl IntoView {
                                                                 <select
                                                                     id=select_id
                                                                     class="status-select"
+                                                                    prop:value=m.role.key()
+                                                                    disabled=move || set_role.pending().get()
                                                                     on:change=move |ev| {
                                                                         set_role.dispatch(SetMemberRole {
                                                                             id: eid,
@@ -185,7 +187,12 @@ pub fn MembersPage() -> impl IntoView {
                                                         .then(|| {
                                                             view! {
                                                                 <td class="row-actions">
-                                                                    <ConfirmDelete label="Remove" aria_label=remove_label close_on=ok_version(remove)>
+                                                                    <ConfirmDelete
+                                                                        label="Remove"
+                                                                        aria_label=remove_label
+                                                                        close_on=ok_version(remove)
+                                                                        error=action_error(remove)
+                                                                    >
                                                                         <ActionForm action=remove>
                                                                             <input type="hidden" name="id" value=eid/>
                                                                             <input type="hidden" name="user_id" value=m.user_id/>
@@ -222,9 +229,14 @@ pub fn MembersPage() -> impl IntoView {
                         .await
                         .ok()
                         .filter(|e| e.role.can_manage())
-                        .map(|e| view! { <AddMembers engagement=e.id add=add add_group=add_group/> })
+                        .map(|e| view! { <AddMembers engagement=e.id add=add add_group=add_group open=add_open/> })
                 })}
             </Suspense>
+            <div class="modal-actions">
+                <button type="button" class="btn" on:click=move |_| add_open.set(false)>
+                    "Done"
+                </button>
+            </div>
         </Modal>
     }
 }
@@ -286,10 +298,19 @@ fn OfflineHandoff(
     packages: Vec<PackageRecord>,
 ) -> impl IntoView {
     let query = use_query_map();
+    let package_dismissed = RwSignal::new(false);
+    Effect::new(move |_| {
+        query.track();
+        package_dismissed.set(false);
+    });
     let message = move || {
-        query
-            .with(|q| q.get("package"))
-            .and_then(|c| package_message(&c))
+        (!package_dismissed.get())
+            .then(|| {
+                query
+                    .with(|q| q.get("package"))
+                    .and_then(|c| package_message(&c))
+            })
+            .flatten()
     };
     let import_status = move || {
         query
@@ -378,7 +399,12 @@ fn OfflineHandoff(
                     view! {
                         <h3 class="handoff-title">{send_title}</h3>
                         {move || message().map(|m| view! { <p class="form-error" role="alert">{m}</p> })}
-                        <form method="post" action=format!("/engagements/{engagement}/package") class="handoff-form">
+                        <form
+                            method="post"
+                            action=format!("/engagements/{engagement}/package")
+                            class="handoff-form"
+                            on:submit=move |_| package_dismissed.set(true)
+                        >
                             <div class="form-grid">
                                 <div class="field">
                                     <label for="handoff-pass">"Passphrase"</label>
@@ -419,7 +445,7 @@ fn OfflineHandoff(
                                  the fingerprint to the other side when they open it."
                             </p>
                             <div class="form-actions">
-                                <button class="btn primary" type="submit">
+                                <button class="btn" type="submit">
                                     {if field { "Download return package" } else { "Download issue package" }}
                                 </button>
                             </div>
@@ -536,12 +562,19 @@ fn AddMembers(
     engagement: i64,
     add: ServerAction<AddMember>,
     add_group: ServerAction<AddGroupToEngagement>,
+    open: RwSignal<bool>,
 ) -> impl IntoView {
     let eid = engagement;
     let picked = RwSignal::new(None::<SearchHit>);
     let role = RwSignal::new(Role::Pentester);
     // Which action ran last, so only its outcome is shown.
     let last_was_group = RwSignal::new(None::<bool>);
+    Effect::new(move |_| {
+        if !open.get() {
+            last_was_group.set(None);
+            picked.set(None);
+        }
+    });
 
     let submit = move |_| {
         let role = role.get_untracked().key().to_owned();

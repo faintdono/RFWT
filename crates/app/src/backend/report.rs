@@ -6,7 +6,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 
 use super::AppError;
-use crate::model::{ItemStatus, Severity};
+use crate::model::{FixStatus, ItemStatus, Severity};
 
 #[derive(Serialize)]
 pub struct Export {
@@ -37,6 +37,9 @@ pub struct Finding {
     pub title: String,
     #[serde(serialize_with = "severity_key")]
     pub severity: Severity,
+    pub fix_status: String,
+    pub retest_note: String,
+    pub retested_on: Option<String>,
     pub cvss_vector: String,
     pub cvss_score: Option<f64>,
     pub target: String,
@@ -152,7 +155,8 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
                 body: r.3.clone(),
                 body2: r.4.clone(),
                 file_name: r.5.clone(),
-                download: (r.1 == "screenshot").then(|| format!("/files/{}/download", r.0)),
+                download: matches!(r.1.as_str(), "screenshot" | "file")
+                    .then(|| format!("/files/{}/download", r.0)),
                 sha256: r.6.clone(),
                 added_by: r.7.clone(),
                 added_at: r.8.clone(),
@@ -167,6 +171,9 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         String,
         String,
         String,
+        Option<String>,
+        String,
+        String,
         String,
         String,
         String,
@@ -176,7 +183,8 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         String,
         String,
     )> = sqlx::query_as(
-        "SELECT f.id, f.title, f.severity, f.cvss_vector, f.target, f.description, f.impact,
+        "SELECT f.id, f.title, f.severity, f.fix_status, f.retest_note, f.retested_on,
+                f.cvss_vector, f.target, f.description, f.impact,
                 f.remediation, f.refs, f.checklist_ref, u.display_name, f.created_at, f.updated_at
          FROM findings f JOIN users u ON u.id = f.created_by
          WHERE f.engagement_id = ? ORDER BY f.id",
@@ -187,23 +195,27 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
     let mut findings = Vec::with_capacity(rows.len());
     for r in rows {
         let fid = r.0;
+        let fix_status = FixStatus::from_key(&r.3).ok_or(AppError::Internal)?;
         findings.push(Finding {
             id: fid,
             title: r.1,
             severity: Severity::from_key(&r.2).ok_or(AppError::Internal)?,
-            cvss_score: (!r.3.is_empty())
-                .then(|| crate::cvss::parse(&r.3).ok().map(|c| c.score))
+            fix_status: fix_status.key().to_owned(),
+            retest_note: r.4,
+            retested_on: r.5,
+            cvss_score: (!r.6.is_empty())
+                .then(|| crate::cvss::parse(&r.6).ok().map(|c| c.score))
                 .flatten(),
-            cvss_vector: r.3,
-            target: r.4,
-            description: r.5,
-            impact: r.6,
-            remediation: r.7,
-            references: lines(&r.8),
-            checklist_ref: r.9,
-            reported_by: r.10,
-            created_at: r.11,
-            updated_at: r.12,
+            cvss_vector: r.6,
+            target: r.7,
+            description: r.8,
+            impact: r.9,
+            remediation: r.10,
+            references: lines(&r.11),
+            checklist_ref: r.12,
+            reported_by: r.13,
+            created_at: r.14,
+            updated_at: r.15,
             evidence: evidence_for(&|f, _| f == Some(fid)),
         });
     }
@@ -328,19 +340,24 @@ pub fn markdown(export: &Export) -> String {
     if export.findings.is_empty() {
         line("No findings were recorded.");
     } else {
-        line("| # | Finding | Severity | Score |");
-        line("|---|---|---|---|");
+        line("| # | Finding | Severity | Status | Score |");
+        line("|---|---|---|---|---|");
         for (n, f) in export.findings.iter().enumerate() {
+            let status_label = match FixStatus::from_key(&f.fix_status) {
+                Some(s) => s.label(),
+                None => f.fix_status.as_str(),
+            };
             let score_cell = match (f.cvss_score, crate::cvss::parse(&f.cvss_vector).ok()) {
                 (Some(s), Some(p)) => format!("{s:.1} ({})", p.short_label()),
                 (Some(s), None) => format!("{s:.1}"),
                 (None, _) => "–".to_owned(),
             };
             line(&format!(
-                "| {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} |",
                 n + 1,
                 cell(&f.title),
                 f.severity.label(),
+                status_label,
                 score_cell
             ));
         }
@@ -351,6 +368,20 @@ pub fn markdown(export: &Export) -> String {
         line(&format!("## {}. {}", n + 1, f.title));
         line("");
         line(&format!("- **Severity:** {}", f.severity.label()));
+        let status_label = match FixStatus::from_key(&f.fix_status) {
+            Some(s) => s.label(),
+            None => f.fix_status.as_str(),
+        };
+        match &f.retested_on {
+            Some(d) => line(&format!("- **Fix status:** {status_label} (retested {d})")),
+            None => line(&format!("- **Fix status:** {status_label}")),
+        }
+        if !f.retest_note.trim().is_empty() {
+            line(&format!(
+                "- **Retest note:** {}",
+                cell(f.retest_note.trim())
+            ));
+        }
         if let Some(score) = f.cvss_score {
             match crate::cvss::parse(&f.cvss_vector) {
                 Ok(p) if p.owasp.is_some() => {
@@ -413,6 +444,11 @@ pub fn markdown(export: &Export) -> String {
                         "- Screenshot: {} (`{}`, sha256 `{short}…`)",
                         v.title,
                         v.file_name.as_deref().unwrap_or("image")
+                    )),
+                    "file" => line(&format!(
+                        "- File: {} (`{}`, sha256 `{short}…`)",
+                        v.title,
+                        v.file_name.as_deref().unwrap_or("file")
                     )),
                     "http" => {
                         line(&format!("**{}** (sha256 `{short}…`)", v.title));
@@ -481,5 +517,54 @@ mod tests {
     #[test]
     fn table_cells_stay_on_one_row() {
         assert_eq!(cell("a|b\nc"), "a\\|b c");
+    }
+
+    #[test]
+    fn export_includes_fix_status_in_json_and_markdown() {
+        let export = Export {
+            format: "rfwt.export/v1",
+            exported_at: "2026-12-05 00:00".into(),
+            engagement: Engagement {
+                id: 1,
+                name: "Test".into(),
+                client: "Acme".into(),
+                kind: "Web".into(),
+                starts_on: "2026-12-01".into(),
+                ends_on: "2026-12-05".into(),
+                status: "active".into(),
+                scope: vec![],
+            },
+            findings: vec![Finding {
+                id: 1,
+                title: "XSS".into(),
+                severity: Severity::Medium,
+                fix_status: FixStatus::PendingFix.key().to_owned(),
+                retest_note: String::new(),
+                retested_on: None,
+                cvss_vector: String::new(),
+                cvss_score: None,
+                target: "app.example.test".into(),
+                description: String::new(),
+                impact: String::new(),
+                remediation: String::new(),
+                references: vec![],
+                checklist_ref: None,
+                reported_by: "Tester".into(),
+                created_at: "2026-12-01 10:00".into(),
+                updated_at: "2026-12-01 10:00".into(),
+                evidence: vec![],
+            }],
+            checklist: vec![],
+            oplog: vec![],
+        };
+        let j = json(&export).unwrap();
+        assert!(j.contains("\"fix_status\": \"pending_fix\""), "{j}");
+        let md = markdown(&export);
+        assert!(
+            md.contains("| # | Finding | Severity | Status | Score |"),
+            "{md}"
+        );
+        assert!(md.contains("| 1 | XSS | Medium | Pending fix |"), "{md}");
+        assert!(md.contains("- **Fix status:** Pending fix"), "{md}");
     }
 }

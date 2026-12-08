@@ -2,7 +2,7 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::{
-    Avatar, ConfirmDelete, Loading, error_view, form_status,
+    Avatar, ConfirmDelete, Loading, action_error, error_view, form_status,
     modal::Modal,
     ok_version,
     picker::{PeoplePicker, SearchScope},
@@ -18,11 +18,18 @@ pub fn UsersPage() -> impl IntoView {
     let me = expect_context::<CurrentUser>().id;
     let create = ServerAction::<CreateUser>::new();
     let reset = ServerAction::<ResetPassword>::new();
-    let toggle = ServerAction::<SetUserDisabled>::new();
-    let users = Resource::new(
-        move || (create.version().get(), toggle.version().get()),
-        |_| list_users(),
-    );
+    let enable = ServerAction::<SetUserDisabled>::new();
+    let disable = ServerAction::<SetUserDisabled>::new();
+    let refresh = RwSignal::new(0usize);
+    let (c_ok, e_ok, d_ok) = (ok_version(create), ok_version(enable), ok_version(disable));
+    Effect::new(move |prev: Option<(usize, usize, usize)>| {
+        let cur = (c_ok.get(), e_ok.get(), d_ok.get());
+        if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1 || cur.2 > p.2) {
+            refresh.update(|n| *n += 1);
+        }
+        cur
+    });
+    let users = Resource::new(move || refresh.get(), |_| list_users());
     // The dialog lives outside the list's Transition, so a failed create keeps
     // the form and its error; a successful one closes and clears it.
     let new_open = RwSignal::new(false);
@@ -86,8 +93,12 @@ pub fn UsersPage() -> impl IntoView {
                                     </button>
                                 </div>
                             </header>
-                            {form_status(reset.value(), Some("Password reset. The user was signed out everywhere."))}
-                            {form_status(toggle.value(), None)}
+                            {move || {
+                                matches!(reset.value().get(), Some(Ok(()))).then(|| {
+                                    view! { <p class="form-ok" role="status">"Password reset. The user was signed out everywhere."</p> }
+                                })
+                            }}
+                            {form_status(enable.value(), None)}
                             <div class="table-wrap" tabindex="0" role="region" aria-label="Users">
                                 <table class="data-table users-table">
                                     <thead>
@@ -155,23 +166,28 @@ pub fn UsersPage() -> impl IntoView {
                                                             {match (u.disabled, uid == me) {
                                                                 (_, true) => None,
                                                                 (true, false) => Some(view! {
-                                                                    <ActionForm action=toggle>
+                                                                    <ActionForm action=enable>
                                                                         <input type="hidden" name="user_id" value=uid/>
                                                                         <input type="hidden" name="disabled" value="false"/>
                                                                         <button
                                                                             class="btn small"
                                                                             type="submit"
                                                                             aria-label=enable_label
-                                                                            disabled=move || toggle.pending().get()
-                                                                            aria-busy=move || toggle.pending().get().to_string()
+                                                                            disabled=move || enable.pending().get()
+                                                                            aria-busy=move || enable.pending().get().to_string()
                                                                         >
-                                                                            {move || if toggle.pending().get() { "Enabling…" } else { "Enable" }}
+                                                                            {move || if enable.pending().get() { "Enabling…" } else { "Enable" }}
                                                                         </button>
                                                                     </ActionForm>
                                                                 }.into_any()),
                                                                 (false, false) => Some(view! {
-                                                                    <ConfirmDelete label="Disable" aria_label=disable_label.clone() close_on=ok_version(toggle)>
-                                                                        <ActionForm action=toggle>
+                                                                    <ConfirmDelete
+                                                                        label="Disable"
+                                                                        aria_label=disable_label.clone()
+                                                                        close_on=ok_version(disable)
+                                                                        error=action_error(disable)
+                                                                    >
+                                                                        <ActionForm action=disable>
                                                                             <input type="hidden" name="user_id" value=uid/>
                                                                             <input type="hidden" name="disabled" value="true"/>
                                                                             <p class="muted">"Signs them out now. Their findings and evidence stay."</p>
@@ -179,10 +195,10 @@ pub fn UsersPage() -> impl IntoView {
                                                                                 class="btn danger small"
                                                                                 type="submit"
                                                                                 aria-label=format!("Disable the account of {name}")
-                                                                                disabled=move || toggle.pending().get()
-                                                                                aria-busy=move || toggle.pending().get().to_string()
+                                                                                disabled=move || disable.pending().get()
+                                                                                aria-busy=move || disable.pending().get().to_string()
                                                                             >
-                                                                                {move || if toggle.pending().get() { "Disabling…" } else { "Disable account" }}
+                                                                                {move || if disable.pending().get() { "Disabling…" } else { "Disable account" }}
                                                                             </button>
                                                                         </ActionForm>
                                                                     </ConfirmDelete>
@@ -243,14 +259,19 @@ pub fn UsersPage() -> impl IntoView {
                                         </div>
                                     </div>
                                     {form_status(create.value(), None)}
-                                    <button
-                                        class="btn primary"
-                                        type="submit"
-                                        disabled=move || create.pending().get()
-                                        aria-busy=move || create.pending().get().to_string()
-                                    >
-                                        {move || if create.pending().get() { "Creating…" } else { "Create user" }}
-                                    </button>
+                                    <div class="modal-actions">
+                                        <button type="button" class="btn" on:click=move |_| new_open.set(false)>
+                                            "Cancel"
+                                        </button>
+                                        <button
+                                            class="btn primary"
+                                            type="submit"
+                                            disabled=move || create.pending().get()
+                                            aria-busy=move || create.pending().get().to_string()
+                                        >
+                                            {move || if create.pending().get() { "Creating…" } else { "Create user" }}
+                                        </button>
+                                    </div>
                                 </ActionForm>
         </Modal>
     }
@@ -266,11 +287,22 @@ fn ResetPassword(
     action: ServerAction<ResetPassword>,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    let form = NodeRef::<leptos::html::Form>::new();
+    let submitted_here = RwSignal::new(false);
+    let err = action_error(action);
+    Effect::new(move |_| {
+        if !open.get() {
+            submitted_here.set(false);
+        }
+    });
     let done = ok_version(action);
     Effect::new(move |prev: Option<usize>| {
         let v = done.get();
         if prev.is_some_and(|p| v > p) {
             open.set(false);
+            if let Some(f) = form.get_untracked() {
+                f.reset();
+            }
         }
         v
     });
@@ -279,7 +311,7 @@ fn ResetPassword(
             "Reset password"
         </button>
         <Modal open=open title=format!("Reset password for {name}")>
-            <ActionForm action=action>
+            <ActionForm action=action node_ref=form on:submit=move |_| submitted_here.set(true)>
                 <input type="hidden" name="user_id" value=user_id/>
                 <div class="field">
                     <label for=field_id.clone()>"New password"</label>
@@ -297,7 +329,13 @@ fn ResetPassword(
                         "At least 12 characters. They are signed out everywhere."
                     </p>
                 </div>
-                {form_status(action.value(), None)}
+                {move || {
+                    submitted_here
+                        .get()
+                        .then(|| err.get())
+                        .flatten()
+                        .map(|msg| view! { <p class="form-error" role="alert">{msg}</p> })
+                }}
                 <div class="modal-actions">
                     <button type="button" class="btn" on:click=move |_| open.set(false)>
                         "Cancel"
@@ -324,17 +362,21 @@ pub fn GroupsPage() -> impl IntoView {
     let delete = ServerAction::<DeleteGroup>::new();
     let add = ServerAction::<AddGroupMember>::new();
     let remove = ServerAction::<RemoveGroupMember>::new();
-    let groups = Resource::new(
-        move || {
-            (
-                create.version().get(),
-                delete.version().get(),
-                add.version().get(),
-                remove.version().get(),
-            )
-        },
-        |_| list_groups(),
+    let refresh = RwSignal::new(0usize);
+    let (c_ok, d_ok, a_ok, r_ok) = (
+        ok_version(create),
+        ok_version(delete),
+        ok_version(add),
+        ok_version(remove),
     );
+    Effect::new(move |prev: Option<(usize, usize, usize, usize)>| {
+        let cur = (c_ok.get(), d_ok.get(), a_ok.get(), r_ok.get());
+        if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1 || cur.2 > p.2 || cur.3 > p.3) {
+            refresh.update(|n| *n += 1);
+        }
+        cur
+    });
+    let groups = Resource::new(move || refresh.get(), |_| list_groups());
     let new_open = RwSignal::new(false);
     let new_form = NodeRef::<leptos::html::Form>::new();
     Effect::new(move |_| {
@@ -386,10 +428,9 @@ pub fn GroupsPage() -> impl IntoView {
                             </button>
                         </div>
                     </header>
-                    {form_status(delete.value(), None)}
                     {form_status(add.value(), None)}
                     {form_status(remove.value(), None)}
-                    {groups_view(groups, add, remove, delete)}
+                    {groups_view(groups, add, remove, delete, new_open)}
                 }
                     .into_any()
             })}
@@ -404,14 +445,19 @@ pub fn GroupsPage() -> impl IntoView {
                     <input id="ng-name" name="name" required maxlength="100" autocomplete="off" autofocus/>
                 </div>
                 {form_status(create.value(), None)}
-                <button
-                    class="btn primary"
-                    type="submit"
-                    disabled=move || create.pending().get()
-                    aria-busy=move || create.pending().get().to_string()
-                >
-                    {move || if create.pending().get() { "Creating…" } else { "Create group" }}
-                </button>
+                <div class="modal-actions">
+                    <button type="button" class="btn" on:click=move |_| new_open.set(false)>
+                        "Cancel"
+                    </button>
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || create.pending().get()
+                        aria-busy=move || create.pending().get().to_string()
+                    >
+                        {move || if create.pending().get() { "Creating…" } else { "Create group" }}
+                    </button>
+                </div>
             </ActionForm>
         </Modal>
     }
@@ -423,6 +469,7 @@ fn groups_view(
     add: ServerAction<AddGroupMember>,
     remove: ServerAction<RemoveGroupMember>,
     delete: ServerAction<DeleteGroup>,
+    new_open: RwSignal<bool>,
 ) -> AnyView {
     if groups.is_empty() {
         return view! {
@@ -431,6 +478,14 @@ fn groups_view(
                 <p class="muted">
                     "Create a group for a team you staff together, such as the web testing team, then add it to engagements in one step."
                 </p>
+                <button
+                    type="button"
+                    class="btn"
+                    aria-haspopup="dialog"
+                    on:click=move |_| new_open.set(true)
+                >
+                    "New group"
+                </button>
             </div>
         }
             .into_any();
@@ -465,7 +520,12 @@ fn GroupBlock(
                     <h2 id=format!("group-{gid}-h")>{g.name.clone()}</h2>
                     <p class="muted group-count">{count}</p>
                 </div>
-                <ConfirmDelete label="Delete group" aria_label=format!("Delete the group {}", g.name) close_on=ok_version(delete)>
+                <ConfirmDelete
+                    label="Delete group"
+                    aria_label=format!("Delete the group {}", g.name)
+                    close_on=ok_version(delete)
+                    error=action_error(delete)
+                >
                     <ActionForm action=delete>
                         <input type="hidden" name="group_id" value=gid/>
                         <p class="help">"Engagement memberships stay as they are."</p>

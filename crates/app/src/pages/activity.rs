@@ -7,11 +7,12 @@ use super::{Avatar, Loading, err_text, error_view, use_engagement, use_id, with_
 use crate::{api::list_activity, model::ActivityEntry};
 
 /// Filter chips: label and the action prefixes it covers.
-const FILTERS: [(&str, &[&str]); 6] = [
+const FILTERS: [(&str, &[&str]); 7] = [
     ("All", &[]),
     ("Evidence", &["evidence."]),
     ("Findings", &["finding."]),
     ("Checklist", &["checklist."]),
+    ("Operation log", &["oplog."]),
     ("Team", &["member.", "engagement."]),
     ("Exports", &["export."]),
 ];
@@ -46,6 +47,19 @@ pub fn ActivityPage() -> impl IntoView {
     let loading_more = RwSignal::new(false);
     let load_error = RwSignal::new(None::<String>);
     let filter = RwSignal::new(0usize);
+    let load_seq = RwSignal::new(0usize);
+    Effect::new(move |prev: Option<Option<i64>>| {
+        let now = id.get();
+        if prev.is_some_and(|p| p != now) {
+            load_seq.update(|s| *s = s.wrapping_add(1));
+            older.set(Vec::new());
+            more.set(true);
+            loading_more.set(false);
+            load_error.set(None);
+            filter.set(0);
+        }
+        now
+    });
 
     view! {
         <Suspense fallback=Loading>
@@ -55,10 +69,9 @@ pub fn ActivityPage() -> impl IntoView {
                     (Err(err), _) | (_, Err(err)) => return error_view(err),
                 };
                 let eid = e.id;
-                if first.len() < PAGE {
-                    more.set(false);
-                }
+                more.set(first.len() >= PAGE);
                 let first = StoredValue::new(first);
+                let total_loaded = move || first.with_value(Vec::len) + older.with(Vec::len);
                 let all = move || {
                     let mut v = first.get_value();
                     v.extend(older.get());
@@ -66,9 +79,14 @@ pub fn ActivityPage() -> impl IntoView {
                 };
                 let load_older = move |_| {
                     let Some(oldest) = all().last().map(|e| e.id) else { return };
+                    let seq = load_seq.get_untracked();
                     loading_more.set(true);
                     leptos::task::spawn_local(async move {
-                        match list_activity(eid, Some(oldest)).await {
+                        let res = list_activity(eid, Some(oldest)).await;
+                        if load_seq.get_untracked() != seq {
+                            return;
+                        }
+                        match res {
                             Ok(page) => {
                                 if page.len() < PAGE {
                                     more.set(false);
@@ -87,8 +105,8 @@ pub fn ActivityPage() -> impl IntoView {
                         <div class="page-title">
                             <h1>"Activity"</h1>
                             <p class="page-meta">
-                                <span class="num">{move || all().len()}</span>
-                                {move || if all().len() == 1 { " entry" } else { " entries" }}
+                                <span class="num">{total_loaded}</span>
+                                {move || if total_loaded() == 1 { " entry" } else { " entries" }}
                                 {move || if more.get() { " loaded" } else { "" }}
                                 " · times in UTC · append-only: entries can't be edited or deleted"
                             </p>
@@ -99,7 +117,7 @@ pub fn ActivityPage() -> impl IntoView {
                             </a>
                         </div>
                     </header>
-                    <div class="activity-filter" role="group" aria-label="Filter activity">
+                    <div class="filter-chips" role="group" aria-label="Filter activity">
                         {FILTERS
                             .iter()
                             .enumerate()
@@ -107,7 +125,7 @@ pub fn ActivityPage() -> impl IntoView {
                                 view! {
                                     <button
                                         type="button"
-                                        class="btn"
+                                        class="chip"
                                         aria-pressed=move || (filter.get() == i).to_string()
                                         on:click=move |_| filter.set(i)
                                     >
@@ -118,12 +136,25 @@ pub fn ActivityPage() -> impl IntoView {
                             .collect_view()}
                     </div>
                     {move || {
-                        let prefixes = FILTERS[filter.get()].1;
+                        let active_filter = filter.get();
+                        let prefixes = FILTERS[active_filter].1;
                         let shown: Vec<ActivityEntry> = all()
                             .into_iter()
                             .filter(|e| prefixes.is_empty() || prefixes.iter().any(|p| e.action.starts_with(p)))
                             .collect();
                         if shown.is_empty() {
+                            if active_filter != 0 && total_loaded() > 0 {
+                                return view! {
+                                    <div class="empty">
+                                        <h2>"No matching activity"</h2>
+                                        <p class="muted">"None of the loaded entries match this filter."</p>
+                                        <button type="button" class="btn" on:click=move |_| filter.set(0)>
+                                            "Show all"
+                                        </button>
+                                    </div>
+                                }
+                                    .into_any();
+                            }
                             return view! {
                                 <div class="empty">
                                     <h2>"Nothing here yet"</h2>
@@ -154,6 +185,11 @@ pub fn ActivityPage() -> impl IntoView {
                                                 .into_iter()
                                                 .map(|e| {
                                                     let time = e.at.get(11..19).unwrap_or_default().to_owned();
+                                                    // Lines after the first are the kept record of a removed item.
+                                                    let (sentence, record) = match e.summary.split_once('\n') {
+                                                        Some((s, r)) => (s.to_owned(), Some(r.to_owned())),
+                                                        None => (e.summary, None),
+                                                    };
                                                     view! {
                                                         <li class="activity-row">
                                                             <time class="mono muted activity-time" datetime=e.at.clone()>{time}</time>
@@ -165,9 +201,17 @@ pub fn ActivityPage() -> impl IntoView {
                                                                 <span>
                                                                     <strong>{e.actor}</strong>
                                                                     " "
-                                                                    {e.summary}
+                                                                    {sentence}
                                                                 </span>
                                                             </p>
+                                                            {record.map(|r| {
+                                                                view! {
+                                                                    <details class="oplog-output">
+                                                                        <summary>"Removed entry"</summary>
+                                                                        <pre class="code">{r}</pre>
+                                                                    </details>
+                                                                }
+                                                            })}
                                                         </li>
                                                     }
                                                 })

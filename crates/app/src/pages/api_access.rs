@@ -1,7 +1,9 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use super::{ConfirmDelete, Loading, error_view, form_status, modal::Modal, ok_version};
+use super::{
+    ConfirmDelete, Loading, action_error, error_view, form_status, modal::Modal, ok_version,
+};
 use crate::{
     api::*,
     model::{ApiTokenSummary, CreatedApiToken, EngagementOption, TokenScope},
@@ -14,16 +16,26 @@ pub fn ApiPage() -> impl IntoView {
     let revoke = ServerAction::<RevokeApiToken>::new();
     let delete = ServerAction::<DeleteApiToken>::new();
 
-    let tokens = Resource::new(
-        move || {
-            (
-                create.version().get(),
-                revoke.version().get(),
-                delete.version().get(),
-            )
-        },
-        |_| list_api_tokens(),
-    );
+    let refresh = RwSignal::new(0usize);
+    let last_ok = RwSignal::new(None::<&'static str>);
+    let (c_ok, r_ok, d_ok) = (ok_version(create), ok_version(revoke), ok_version(delete));
+    Effect::new(move |prev: Option<(usize, usize, usize)>| {
+        let cur = (c_ok.get(), r_ok.get(), d_ok.get());
+        if let Some(p) = prev {
+            if cur.0 > p.0 {
+                last_ok.set(None);
+                refresh.update(|n| *n += 1);
+            } else if cur.1 > p.1 {
+                last_ok.set(Some("Token revoked. It can no longer be used."));
+                refresh.update(|n| *n += 1);
+            } else if cur.2 > p.2 {
+                last_ok.set(Some("Token deleted."));
+                refresh.update(|n| *n += 1);
+            }
+        }
+        cur
+    });
+    let tokens = Resource::new(move || refresh.get(), |_| list_api_tokens());
     let engagements = Resource::new(|| (), |_| list_engagement_options());
     // Create in one dialog; on success it closes and a second dialog shows
     // the token, which is never shown again, until the admin confirms.
@@ -84,10 +96,9 @@ pub fn ApiPage() -> impl IntoView {
                         </div>
                     </header>
 
-                    {form_status(revoke.value(), Some("Token revoked. It can no longer be used."))}
-                    {form_status(delete.value(), Some("Token deleted."))}
+                    {move || last_ok.get().map(|msg| view! { <p class="form-ok" role="status">{msg}</p> })}
 
-                    {tokens_table(list, revoke, delete)}
+                    {tokens_table(list, revoke, delete, create_open)}
 
                     <ApiReferenceSection/>
                 }
@@ -98,7 +109,7 @@ pub fn ApiPage() -> impl IntoView {
             <Suspense fallback=Loading>
                 {move || Suspend::new(async move {
                     let options = engagements.await.unwrap_or_default();
-                    view! { <CreateTokenForm create=create engagements=options form=create_form/> }
+                    view! { <CreateTokenForm create=create engagements=options form=create_form open=create_open/> }
                 })}
             </Suspense>
         </Modal>
@@ -156,14 +167,23 @@ fn tokens_table(
     tokens: Vec<ApiTokenSummary>,
     revoke: ServerAction<RevokeApiToken>,
     delete: ServerAction<DeleteApiToken>,
+    create_open: RwSignal<bool>,
 ) -> AnyView {
     if tokens.is_empty() {
         return view! {
             <div class="empty">
                 <h2>"No API tokens"</h2>
                 <p class="muted">
-                    "Use New token to issue an administrator bearer token, so external tools, scripts or MCP clients can work with RFWT."
+                    "Issue an administrator bearer token so external tools, scripts or MCP clients can work with RFWT."
                 </p>
+                <button
+                    type="button"
+                    class="btn"
+                    aria-haspopup="dialog"
+                    on:click=move |_| create_open.set(true)
+                >
+                    "New token"
+                </button>
             </div>
         }
             .into_any();
@@ -235,6 +255,7 @@ fn tokens_table(
                                                     label="Revoke"
                                                     aria_label=format!("Revoke token {name}")
                                                     close_on=ok_version(revoke)
+                                                    error=action_error(revoke)
                                                 >
                                                     <ActionForm action=revoke>
                                                         <input type="hidden" name="token_id" value=tid/>
@@ -255,18 +276,27 @@ fn tokens_table(
                                                 .into_any()
                                         } else {
                                             view! {
-                                                <ActionForm action=delete>
-                                                    <input type="hidden" name="token_id" value=tid/>
-                                                    <button
-                                                        class="btn small"
-                                                        type="submit"
-                                                        aria-label=format!("Delete token {name}")
-                                                        disabled=move || delete.pending().get()
-                                                        aria-busy=move || delete.pending().get().to_string()
-                                                    >
-                                                        {move || if delete.pending().get() { "Deleting…" } else { "Delete" }}
-                                                    </button>
-                                                </ActionForm>
+                                                <ConfirmDelete
+                                                    label="Delete"
+                                                    aria_label=format!("Delete token {name}")
+                                                    close_on=ok_version(delete)
+                                                    error=action_error(delete)
+                                                >
+                                                    <ActionForm action=delete>
+                                                        <input type="hidden" name="token_id" value=tid/>
+                                                        <p class="muted">
+                                                            "Removes this token record from the list permanently."
+                                                        </p>
+                                                        <button
+                                                            class="btn danger small"
+                                                            type="submit"
+                                                            disabled=move || delete.pending().get()
+                                                            aria-busy=move || delete.pending().get().to_string()
+                                                        >
+                                                            {move || if delete.pending().get() { "Deleting…" } else { "Delete token" }}
+                                                        </button>
+                                                    </ActionForm>
+                                                </ConfirmDelete>
                                             }
                                                 .into_any()
                                         }}
@@ -287,6 +317,7 @@ fn CreateTokenForm(
     create: ServerAction<CreateApiToken>,
     engagements: Vec<EngagementOption>,
     form: NodeRef<leptos::html::Form>,
+    open: RwSignal<bool>,
 ) -> impl IntoView {
     view! {
             <p class="muted">
@@ -345,14 +376,19 @@ fn CreateTokenForm(
                     </div>
                 </div>
                 {form_status(create.value(), None)}
-                <button
-                    class="btn primary"
-                    type="submit"
-                    disabled=move || create.pending().get()
-                    aria-busy=move || create.pending().get().to_string()
-                >
-                    {move || if create.pending().get() { "Creating…" } else { "Create token" }}
-                </button>
+                <div class="modal-actions">
+                    <button type="button" class="btn" on:click=move |_| open.set(false)>
+                        "Cancel"
+                    </button>
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || create.pending().get()
+                        aria-busy=move || create.pending().get().to_string()
+                    >
+                        {move || if create.pending().get() { "Creating…" } else { "Create token" }}
+                    </button>
+                </div>
             </ActionForm>
     }
 }
