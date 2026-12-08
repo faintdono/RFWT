@@ -1061,3 +1061,51 @@ async fn large_scan_files_can_be_previewed() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("Big"), "{body}");
 }
+
+/// With two-step sign-in on, the password alone no longer gives a session.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn two_step_sign_in_needs_the_code() {
+    let _serial = serial();
+    let dir = TempDir::new("mfa");
+    let (router, pool, _) = start(dir.path()).await;
+    // A recovery code stands in for an authenticator app.
+    sqlx::query("UPDATE users SET totp_secret = x'00' WHERE username = ?")
+        .bind(ADMIN)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO recovery_codes (user_id, code_hash)
+         SELECT id, ? FROM users WHERE username = ?",
+    )
+    // SHA-256 of "abcde12345".
+    .bind(rfwt_app::backend::files::sha256_hex(b"abcde12345"))
+    .bind(ADMIN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE recovery_codes SET code_hash = unhex(code_hash)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let attempt = |extra: &str| {
+        Request::post(Login::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "username={ADMIN}&password={PASSWORD}{extra}"
+            )))
+            .unwrap()
+    };
+    let without = send(&router, attempt("")).await;
+    assert!(!without.headers().contains_key(header::SET_COOKIE));
+    assert!(
+        body_string(without)
+            .await
+            .contains("password or authentication code")
+    );
+    let wrong = send(&router, attempt("&code=000000x")).await;
+    assert!(!wrong.headers().contains_key(header::SET_COOKIE));
+    let right = send(&router, attempt("&code=ABCDE-12345")).await;
+    assert!(right.headers().contains_key(header::SET_COOKIE));
+}

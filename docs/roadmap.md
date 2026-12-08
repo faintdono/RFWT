@@ -36,11 +36,12 @@ Done and removed from the table: any file can be attached as evidence (50 MB by 
 
 ## Phase 3: accounts and data protection
 
-Each of the first three items needs an architecture decision record in `docs/adr/`.
+Done: two-step sign-in with time-based codes ([ADR-0003](adr/0003-two-step-sign-in.md)).
+
+Each of the first two items needs an architecture decision record in `docs/adr/`.
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
-| Multi-factor sign-in | Password only, with lockout | TOTP works offline, with recovery codes | M | |
 | OIDC or LDAP | None | A firm's directory can sign users in; engagement roles stay in RFWT | L | |
 | Encryption at rest | Field packages are encrypted and signed; the server database and files folder are not encrypted by the application | Database and files are unreadable without the key | M | |
 | Redaction | None | A redacted copy can be made; the original and its hash are kept | M | |

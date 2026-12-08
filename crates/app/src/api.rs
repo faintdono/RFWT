@@ -17,6 +17,9 @@ use crate::backend::{
 };
 
 #[cfg(feature = "ssr")]
+const WRONG_SIGN_IN: &str = "Wrong username, password or authentication code.";
+
+#[cfg(feature = "ssr")]
 async fn run<T>(f: impl Future<Output = Result<T, AppError>>) -> Result<T, ServerFnError> {
     f.await.map_err(Into::into)
 }
@@ -63,7 +66,11 @@ pub async fn get_current_user() -> Result<Option<CurrentUser>, ServerFnError> {
 }
 
 #[server]
-pub async fn login(username: String, password: String) -> Result<(), ServerFnError> {
+pub async fn login(
+    username: String,
+    password: String,
+    #[server(default)] code: String,
+) -> Result<(), ServerFnError> {
     run(async move {
         let state = backend::state()?;
         let username = username.trim();
@@ -81,7 +88,7 @@ pub async fn login(username: String, password: String) -> Result<(), ServerFnErr
             row.map_or((None, None, false), |(id, h, d)| (Some(id), Some(h), d));
         if !auth::verify_password(password, hash).await {
             backend::security::record_failure(&state.pool, username).await?;
-            return Err(AppError::invalid("Wrong username or password."));
+            return Err(AppError::invalid(WRONG_SIGN_IN));
         }
         // Checked after the password, so only the account holder learns this.
         if disabled {
@@ -89,8 +96,15 @@ pub async fn login(username: String, password: String) -> Result<(), ServerFnErr
                 "This account is disabled. Ask an administrator to enable it.",
             ));
         }
+        let id = id.ok_or(AppError::Internal)?;
+        // A wrong code counts toward the lockout and reads like a wrong password,
+        // so the answer never confirms a guessed password.
+        if !backend::totp::check(&state.pool, id, &code).await? {
+            backend::security::record_failure(&state.pool, username).await?;
+            return Err(AppError::invalid(WRONG_SIGN_IN));
+        }
         backend::security::clear_failures(&state.pool, username).await?;
-        let cookie = auth::create_session(&state.pool, id.ok_or(AppError::Internal)?).await?;
+        let cookie = auth::create_session(&state.pool, id).await?;
         set_cookie(&cookie)?;
         leptos_axum::redirect("/");
         Ok(())
@@ -125,15 +139,17 @@ fn set_cookie(value: &str) -> Result<(), AppError> {
 pub async fn list_users() -> Result<Vec<UserSummary>, ServerFnError> {
     run(async {
         let (state, _) = auth::require_admin().await?;
-        let rows: Vec<(i64, String, String, bool, bool, String)> = sqlx::query_as(
-            "SELECT id, username, display_name, is_admin, disabled, created_at FROM users ORDER BY username",
+        let rows: Vec<(i64, String, String, bool, bool, String, bool)> = sqlx::query_as(
+            "SELECT id, username, display_name, is_admin, disabled, created_at, totp_secret IS NOT NULL
+             FROM users ORDER BY username",
         )
         .fetch_all(&state.pool)
         .await?;
         Ok(rows
             .into_iter()
             .map(
-                |(id, username, display_name, is_admin, disabled, created_at)| UserSummary {
+                |(id, username, display_name, is_admin, disabled, created_at, mfa)| UserSummary {
+                    mfa,
                     id,
                     username,
                     display_name,
@@ -2999,6 +3015,98 @@ pub async fn apply_scan(id: i64, content: String) -> Result<ScanSummary, ServerF
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         backend::scan::import(&state.pool, &state.files_dir, id, &user, &content, true).await
+    })
+    .await
+}
+
+// Two-step sign-in ------------------------------------------------------------
+
+/// The caller's password, checked again before changing how they sign in.
+#[cfg(feature = "ssr")]
+async fn confirm_password(
+    state: &backend::AppState,
+    user_id: i64,
+    password: String,
+) -> Result<(), AppError> {
+    let (hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(&state.pool)
+        .await?;
+    if !auth::verify_password(password, Some(hash)).await {
+        return Err(AppError::invalid("Your current password is not right."));
+    }
+    Ok(())
+}
+
+/// How many recovery codes are left, or `None` when two-step sign-in is off.
+#[server]
+pub async fn totp_status() -> Result<Option<i64>, ServerFnError> {
+    run(async move {
+        let (state, me) = auth::require_user().await?;
+        if !backend::totp::enabled(&state.pool, me.id).await? {
+            return Ok(None);
+        }
+        Ok(Some(
+            backend::totp::recovery_left(&state.pool, me.id).await?,
+        ))
+    })
+    .await
+}
+
+#[server]
+pub async fn start_totp(current: String) -> Result<TotpEnrollment, ServerFnError> {
+    run(async move {
+        let (state, me) = auth::require_user().await?;
+        confirm_password(&state, me.id, current).await?;
+        backend::totp::start(&state.pool, me.id, &me.username).await
+    })
+    .await
+}
+
+/// Turns it on and returns the recovery codes. Other devices are signed out.
+#[server]
+pub async fn confirm_totp(code: String) -> Result<Vec<String>, ServerFnError> {
+    run(async move {
+        let (state, me) = auth::require_user().await?;
+        let codes = backend::totp::confirm(&state.pool, me.id, &code).await?;
+        let headers = auth::request_headers().await?;
+        auth::revoke_sessions(&state.pool, me.id, Some(&headers)).await?;
+        Ok(codes)
+    })
+    .await
+}
+
+#[server]
+pub async fn disable_totp(current: String, code: String) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, me) = auth::require_user().await?;
+        // Same lockout as signing in, so a stolen session cannot guess codes.
+        if backend::security::locked_for(&state.pool, &me.username)
+            .await?
+            .is_some()
+        {
+            return Err(AppError::invalid(
+                "Too many failed attempts. Try again later.",
+            ));
+        }
+        confirm_password(&state, me.id, current).await?;
+        if !backend::totp::check(&state.pool, me.id, &code).await? {
+            backend::security::record_failure(&state.pool, &me.username).await?;
+            return Err(AppError::invalid("That code does not match."));
+        }
+        backend::totp::disable(&state.pool, me.id).await
+    })
+    .await
+}
+
+/// For someone who lost both their device and their recovery codes.
+#[server]
+pub async fn reset_totp(user_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, _) = auth::require_admin().await?;
+        backend::totp::disable(&state.pool, user_id).await?;
+        auth::revoke_sessions(&state.pool, user_id, None).await?;
+        Ok(())
     })
     .await
 }

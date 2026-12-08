@@ -418,6 +418,18 @@ pub fn LoginPage() -> impl IntoView {
                             required
                         />
                     </div>
+                    <div class="field">
+                        <label for="code">"Authentication code"</label>
+                        <input
+                            id="code"
+                            name="code"
+                            class="mono"
+                            autocomplete="one-time-code"
+                            spellcheck="false"
+                            aria-describedby="code-help"
+                        />
+                        <p id="code-help" class="help">"Only if you turned on two-step sign-in."</p>
+                    </div>
                     {form_status(login.value(), None)}
                     <button
                         class="btn primary"

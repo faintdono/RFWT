@@ -219,6 +219,18 @@ pub struct UserSummary {
     pub is_admin: bool,
     pub disabled: bool,
     pub created_at: String,
+    /// Two-step sign-in is on.
+    pub mfa: bool,
+}
+
+/// What an authenticator app needs, shown once during setup.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TotpEnrollment {
+    /// Base32, for typing in by hand.
+    pub secret: String,
+    pub qr_size: i32,
+    /// SVG path of the QR code's dark squares.
+    pub qr_path: String,
 }
 
 /// A user as listed inside a group.

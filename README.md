@@ -47,7 +47,7 @@ RFWT holds sensitive client data, so the application has to be at least as caref
 
 - **Dependency hygiene:** `cargo audit` (RustSec) and `cargo deny` run in CI on every PR and daily. Dependencies are kept to a minimum and pinned through `Cargo.lock`.
 - **Memory safety:** `unsafe_code` is forbidden across the workspace.
-- **Authentication:** Argon2id password hashing; session and API tokens are stored only as SHA-256 hashes; cookies are `HttpOnly`, `Secure` and `SameSite=Strict`; repeated failed sign-ins are locked out without revealing which accounts exist.
+- **Authentication:** Argon2id password hashing; optional two-step sign-in with authenticator app codes and recovery codes; session and API tokens are stored only as SHA-256 hashes; cookies are `HttpOnly`, `Secure` and `SameSite=Strict`; repeated failed sign-ins are locked out without revealing which accounts exist.
 - **Authorization:** checked on the server for every request and scoped to the engagement. Users never see engagements they are not assigned to.
 - **Input handling:** parameterised SQL only. Uploaded files are stored outside the web root under server-generated names and served with safe `Content-Type` and `Content-Disposition` headers.
 - **Transport and headers:** TLS through a reverse proxy, a strict per-request CSP with nonces, and HSTS.

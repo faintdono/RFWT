@@ -170,6 +170,14 @@ the same protection.
 - After 5 wrong passwords in 15 minutes an account is locked for 15 minutes.
   An administrator's password reset clears the lock.
 
+## Two-step sign-in
+
+Each user can turn it on under Account. Keep the server clock correct (codes
+allow 30 seconds of drift). Administrators reset it for others from Users.
+Keep at least two administrator accounts, or the recovery codes of the only
+one somewhere safe: there is no other way back in. The database holds the
+shared secrets, so protect it and its backups.
+
 ## Local workspace (no server)
 
 Some engagements forbid hosting client data on any server. The same binary
