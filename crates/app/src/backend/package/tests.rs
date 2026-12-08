@@ -617,6 +617,9 @@ fn golden_contents() -> Contents {
             origin: String::new(),
             review_state: "changes_requested".into(),
             review_note: "Add the payload.".into(),
+            fix_status: "pending_fix".into(),
+            retest_note: String::new(),
+            retested_on: None,
         }],
         activity: vec![ActivityData {
             uuid: "44444444-4444-4444-8444-444444444444".into(),
@@ -732,6 +735,27 @@ fn packages_without_owners_still_open() {
         ("", "pending")
     );
     assert_eq!(opened.contents.evidence[0].origin, "");
+}
+
+/// Packages written before findings carried fix status still open with the
+/// defaults the importer expects (`pending_fix`, empty note, no retest date).
+#[test]
+fn packages_without_fix_status_still_open() {
+    let old = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/golden-v1-no-fix-status.rfwtpkg"
+    ))
+    .unwrap();
+    let opened = open(&old, PASS).unwrap();
+    let f = &opened.contents.findings[0];
+    assert_eq!(
+        (
+            f.fix_status.as_str(),
+            f.retest_note.as_str(),
+            f.retested_on.as_deref()
+        ),
+        ("pending_fix", "", None)
+    );
 }
 
 // Import (Phase 3) ---------------------------------------------------------------
@@ -1198,6 +1222,43 @@ async fn returns_reviews_and_reissues_round_the_loop() {
         Some("pending")
     );
 
+    // Day three: the PM approves, then the tester marks the finding fixed with
+    // a retest note and date without changing its text; the status syncs and
+    // the PM's approval stays intact.
+    sqlx::query("UPDATE findings SET review_state = 'approved' WHERE id = ?")
+        .bind(hub_finding)
+        .execute(&hub)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE findings SET fix_status = 'fixed', retest_note = 'Verified CSP blocks inline script',
+                retested_on = '2099-01-03', updated_at = '2099-01-03 09:00'
+         WHERE id = ?",
+    )
+    .bind(finding)
+    .execute(&field)
+    .await
+    .unwrap();
+    let r3 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let c3 = apply(&hub, &hub_dir.0, &open(&r3.file, PASS).unwrap(), false)
+        .await
+        .unwrap()
+        .changes;
+    assert_eq!(c3.findings.changed, 1, "{c3}");
+    let (fs, rn, rd, rs): (String, String, Option<String>, String) = sqlx::query_as(
+        "SELECT fix_status, retest_note, retested_on, review_state FROM findings WHERE id = ?",
+    )
+    .bind(hub_finding)
+    .fetch_one(&hub)
+    .await
+    .unwrap();
+    assert_eq!(fs, "fixed");
+    assert_eq!(rn, "Verified CSP blocks inline script");
+    assert_eq!(rd.as_deref(), Some("2099-01-03"));
+    assert_eq!(rs, "approved");
+
     // The PM asks for changes and widens the scope, then issues again: the
     // field copy gets both, and keeps the tester's own text.
     sqlx::query(
@@ -1264,6 +1325,68 @@ async fn returns_reviews_and_reissues_round_the_loop() {
             .await
             .is_err()
     );
+
+    // A general file travels with its bytes, like a screenshot does.
+    let (kind, _) = files::store_upload(
+        &field,
+        &field_dir.0,
+        eid,
+        EvidenceOwner::Finding(finding),
+        tess.id,
+        "Capture",
+        "traffic.pcap",
+        b"not an image",
+    )
+    .await
+    .unwrap();
+    assert_eq!(kind.key(), "file");
+    let r_file = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&r_file.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    let stored = text(
+        &hub,
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND kind = 'file'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(hub_dir.0.join(stored)).unwrap(),
+        b"not an image"
+    );
+
+    // A deleted log entry travels whole in the return, however large.
+    let big = "line of output\n".repeat(35_000);
+    let (entry,): (i64,) = sqlx::query_as(
+        "INSERT INTO oplog_entries (uuid, engagement_id, at, operator, command, output)
+         VALUES ('9b0e2c55-0000-4000-8000-000000000001', ?, '2099-01-04T09:00:00Z', 'Tess', 'dir', ?)
+         RETURNING id",
+    )
+    .bind(eid)
+    .bind(&big)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    crate::backend::oplog::remove(&field, eid, entry, &tess)
+        .await
+        .unwrap();
+    let r4 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&r4.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    let kept = text(
+        &hub,
+        "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'oplog.deleted'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert!(kept.len() > big.len() && kept.contains("Command: dir"));
 
     // Final return: the field copy locks, the PM's RFWT takes the work over.
     let fin = make(&field, &field_dir.0, eid, Kind::Final, PASS, FAST)

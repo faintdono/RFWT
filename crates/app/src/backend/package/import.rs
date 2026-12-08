@@ -780,6 +780,9 @@ impl<'c, 'p> Merge<'c, 'p> {
     async fn findings(&mut self) -> Result<(), PackageError> {
         let pkg = self.pkg;
         for f in &pkg.contents.findings {
+            let fix_status = crate::model::FixStatus::from_key(&f.fix_status).ok_or_else(|| {
+                PackageError::Format(format!("Unknown fix status \"{}\"", f.fix_status))
+            })?;
             let local = self
                 .local(
                     "SELECT id, origin_instance FROM findings WHERE uuid = ? AND engagement_id = ?",
@@ -795,8 +798,9 @@ impl<'c, 'p> Merge<'c, 'p> {
                                                description, impact, remediation, refs,
                                                cvss_vector, checklist_ref, created_by,
                                                created_at, updated_at, origin_instance,
-                                               review_state, review_note)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                               review_state, review_note,
+                                               fix_status, retest_note, retested_on)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(&f.uuid)
                     .bind(self.eid)
@@ -823,6 +827,9 @@ impl<'c, 'p> Merge<'c, 'p> {
                     } else {
                         ""
                     })
+                    .bind(fix_status.key())
+                    .bind(&f.retest_note)
+                    .bind(&f.retested_on)
                     .execute(&mut *self.conn)
                     .await?;
                     self.changes.findings.added += 1;
@@ -858,6 +865,7 @@ impl<'c, 'p> Merge<'c, 'p> {
                         f.cvss_vector.clone(),
                         f.checklist_ref.clone(),
                     );
+                    let mut changed = false;
                     if before != after {
                         // A changed finding needs the PM to look again.
                         sqlx::query(
@@ -881,6 +889,28 @@ impl<'c, 'p> Merge<'c, 'p> {
                         .bind(id)
                         .execute(&mut *self.conn)
                         .await?;
+                        changed = true;
+                    }
+                    let fix_done = sqlx::query(
+                        "UPDATE findings SET fix_status = ?, retest_note = ?, retested_on = ?,
+                                updated_at = ?
+                         WHERE id = ?
+                           AND (fix_status IS NOT ? OR retest_note IS NOT ? OR retested_on IS NOT ?)",
+                    )
+                    .bind(fix_status.key())
+                    .bind(&f.retest_note)
+                    .bind(&f.retested_on)
+                    .bind(&f.updated_at)
+                    .bind(id)
+                    .bind(fix_status.key())
+                    .bind(&f.retest_note)
+                    .bind(&f.retested_on)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    if fix_done.rows_affected() > 0 {
+                        changed = true;
+                    }
+                    if changed {
                         self.changes.findings.changed += 1;
                     }
                 }
@@ -1059,7 +1089,7 @@ impl<'c, 'p> Merge<'c, 'p> {
             };
             match self.decide(&format!("evidence \"{}\"", v.title), local, &v.origin) {
                 Act::Insert => {
-                    let file_name = if v.kind == "screenshot" {
+                    let file_name = if matches!(v.kind.as_str(), "screenshot" | "file") {
                         Some(files.write(blob(&v.sha256)?).await?)
                     } else {
                         None
@@ -1108,7 +1138,9 @@ impl<'c, 'p> Merge<'c, 'p> {
                             v.sha256.as_str(),
                         )
                     {
-                        let file_name = if v.kind == "screenshot" && sha != v.sha256 {
+                        let file_name = if matches!(v.kind.as_str(), "screenshot" | "file")
+                            && sha != v.sha256
+                        {
                             files.obsolete.extend(file.clone());
                             Some(files.write(blob(&v.sha256)?).await?)
                         } else {

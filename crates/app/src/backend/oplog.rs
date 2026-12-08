@@ -2,8 +2,8 @@
 
 use sqlx::SqlitePool;
 
-use super::AppError;
-use crate::model::{OplogEntry, csv_row};
+use super::{AppError, activity};
+use crate::model::{CurrentUser, OplogEntry, csv_row};
 
 /// Parses an operator-entered UTC time into ISO 8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 /// Accepts `T` or a space between date and time, optional seconds and an
@@ -106,6 +106,73 @@ pub async fn list(pool: &SqlitePool, engagement_id: i64) -> Result<Vec<OplogEntr
         .collect())
 }
 
+/// Deletes an entry and writes everything it held to the append-only activity
+/// log, in one transaction: either both happen or neither does. The first line
+/// of the summary is the sentence; the rest is the removed record.
+/// The caller must already have authorized the removal.
+pub async fn remove(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    entry_id: i64,
+    user: &CurrentUser,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (at, operator, source, destination, user_context, tool, command, output, note, finding): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT o.at, o.operator, o.source, o.destination, o.user_context, o.tool, o.command,
+                o.output, o.note, f.title
+         FROM oplog_entries o LEFT JOIN findings f ON f.id = o.finding_id
+         WHERE o.id = ? AND o.engagement_id = ?",
+    )
+    .bind(entry_id)
+    .bind(engagement_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let finding = finding.unwrap_or_default();
+    let mut summary = format!("Deleted the operation log entry from {at}");
+    for (label, value) in [
+        ("Time (UTC)", &at),
+        ("Operator", &operator),
+        ("Source", &source),
+        ("Destination", &destination),
+        ("User context", &user_context),
+        ("Tool", &tool),
+        ("Finding", &finding),
+        ("Command", &command),
+        ("Output", &output),
+        ("Note", &note),
+    ] {
+        if !value.is_empty() {
+            summary.push_str(&format!("\n{label}: {value}"));
+        }
+    }
+    sqlx::query("DELETE FROM oplog_entries WHERE id = ?")
+        .bind(entry_id)
+        .execute(&mut *tx)
+        .await?;
+    activity::append(
+        &mut tx,
+        engagement_id,
+        Some(user.id),
+        &user.display_name,
+        "oplog.deleted",
+        &summary,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn csv(pool: &SqlitePool, engagement_id: i64) -> Result<String, AppError> {
     let mut out = csv_row([
         "Time (UTC)",
@@ -140,6 +207,42 @@ pub async fn csv(pool: &SqlitePool, engagement_id: i64) -> Result<String, AppErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn removed_entry_survives_in_the_activity_log() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for sql in [
+            "INSERT INTO users (username, display_name, password_hash) VALUES ('a', 'Ann', 'x')",
+            "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+             VALUES ('E', 'C', 'K', '2026-01-01', '2026-01-02', 'active')",
+            "INSERT INTO oplog_entries (engagement_id, at, operator, destination, command, output)
+             VALUES (1, '2026-01-01T09:00:00Z', 'Ann', 'dc01', 'whoami', 'corp\\svc\nline two')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let user = CurrentUser {
+            id: 1,
+            username: "a".into(),
+            display_name: "Ann".into(),
+            is_admin: false,
+        };
+        assert!(
+            remove(&pool, 2, 1, &user).await.is_err(),
+            "other engagement"
+        );
+        remove(&pool, 1, 1, &user).await.unwrap();
+        assert!(list(&pool, 1).await.unwrap().is_empty());
+        let log = activity::list(&pool, 1, None, 10).await.unwrap();
+        assert_eq!(log.len(), 1);
+        for kept in [
+            "Destination: dc01",
+            "Command: whoami",
+            "corp\\svc\nline two",
+        ] {
+            assert!(log[0].summary.contains(kept), "{}", log[0].summary);
+        }
+    }
 
     #[test]
     fn parses_utc_times() {

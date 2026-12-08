@@ -3,14 +3,16 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
 use rfwt_app::{
     backend::{
-        AppError, AppState, mcp,
+        AppError, AppState,
+        files::max_attachment_bytes,
+        mcp,
         rest_api::{
             self, AddEvidenceInput, AddOplogInput, CreateFindingInput, UpdateChecklistItemInput,
             UpdateFindingInput,
@@ -42,6 +44,10 @@ pub fn router() -> Router<ServerState> {
         .route(
             "/api/v1/engagements/{id}/findings/{finding_id}/evidence",
             post(add_finding_evidence),
+        )
+        .route(
+            "/api/v1/engagements/{id}/findings/{finding_id}/files",
+            post(add_finding_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
         .route("/api/v1/engagements/{id}/checklist", get(get_checklist))
         .route(
@@ -266,6 +272,47 @@ async fn add_finding_evidence(
             id,
             EvidenceOwner::Finding(finding_id),
             input,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::CREATED, v),
+        Err(e) => api_error(e),
+    }
+}
+
+/// Multipart: `title` and `file`.
+async fn add_finding_file(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+    mut form: Multipart,
+) -> Response {
+    let result = async {
+        // Authenticate before reading the body.
+        let tok = auth(&state.app, &headers).await?;
+        let bad = || AppError::invalid("Send multipart form data with a title and a file.");
+        let (mut title, mut name, mut bytes) = (String::new(), String::new(), None);
+        while let Some(field) = form.next_field().await.map_err(|_| bad())? {
+            match field.name() {
+                Some("title") => title = field.text().await.map_err(|_| bad())?,
+                Some("file") => {
+                    name = field.file_name().unwrap_or_default().to_owned();
+                    bytes = Some(field.bytes().await.map_err(|_| bad())?);
+                }
+                _ => {}
+            }
+        }
+        rest_api::add_file_evidence(
+            &state.app.pool,
+            &state.app.files_dir,
+            &tok,
+            id,
+            EvidenceOwner::Finding(finding_id),
+            &title,
+            &name,
+            &bytes.unwrap_or_default(),
         )
         .await
     }

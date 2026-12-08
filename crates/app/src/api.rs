@@ -397,10 +397,11 @@ type EngagementRow = (
     String,
     i64,
 );
-/// id, title, severity, target, checklist_ref, evidence count, updated_at, cvss_vector
+/// id, title, severity, fix_status, target, checklist_ref, evidence count, updated_at, cvss_vector
 #[cfg(feature = "ssr")]
 type FindingRow = (
     i64,
+    String,
     String,
     String,
     String,
@@ -1216,7 +1217,7 @@ pub async fn list_findings(id: i64) -> Result<Vec<FindingSummary>, ServerFnError
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Read).await?;
         let rows: Vec<FindingRow> = sqlx::query_as(
-            "SELECT f.id, f.title, f.severity, f.target, f.checklist_ref,
+            "SELECT f.id, f.title, f.severity, f.fix_status, f.target, f.checklist_ref,
                     (SELECT COUNT(*) FROM evidence_links l WHERE l.finding_id = f.id), f.updated_at, f.cvss_vector
              FROM findings f WHERE f.engagement_id = ?
              ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
@@ -1227,11 +1228,22 @@ pub async fn list_findings(id: i64) -> Result<Vec<FindingSummary>, ServerFnError
         .await?;
         rows.into_iter()
             .map(
-                |(id, title, severity, target, checklist_ref, evidence_count, updated_at, cvss_vector)| {
+                |(
+                    id,
+                    title,
+                    severity,
+                    fix_status,
+                    target,
+                    checklist_ref,
+                    evidence_count,
+                    updated_at,
+                    cvss_vector,
+                )| {
                     Ok(FindingSummary {
                         id,
                         title,
                         severity: parse("severity", &severity, Severity::from_key)?,
+                        fix_status: parse("fix status", &fix_status, FixStatus::from_key)?,
                         target,
                         checklist_ref,
                         evidence_count,
@@ -1282,11 +1294,29 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
         .bind(id)
         .fetch_one(&state.pool)
         .await?;
-        let (impact, remediation, refs, cvss_vector): (String, String, String, String) =
-            sqlx::query_as("SELECT impact, remediation, refs, cvss_vector FROM findings WHERE id = ?")
-                .bind(finding_id)
-                .fetch_one(&state.pool)
-                .await?;
+        let (
+            impact,
+            remediation,
+            refs,
+            cvss_vector,
+            fix_status,
+            retest_note,
+            retested_on,
+        ): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT impact, remediation, refs, cvss_vector, fix_status, retest_note, retested_on
+             FROM findings WHERE id = ?",
+        )
+        .bind(finding_id)
+        .fetch_one(&state.pool)
+        .await?;
         let rows: Vec<EvidenceRow> = sqlx::query_as(
             "SELECT v.id, v.kind, v.title, v.body, v.body2, v.original_name, v.sha256,
                         u.display_name, v.created_at
@@ -1322,6 +1352,9 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             id: finding_id,
             title,
             severity: parse("severity", &severity, Severity::from_key)?,
+            fix_status: parse("fix status", &fix_status, FixStatus::from_key)?,
+            retest_note,
+            retested_on,
             target,
             description,
             impact,
@@ -1378,6 +1411,55 @@ pub async fn review_finding(
             format!("Review of \"{title}\": {}", review.label()),
         )
         .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Records whether the client's fix for a finding is still pending or verified
+/// fixed during a retest.
+#[server]
+pub async fn set_fix_status(
+    id: i64,
+    finding_id: i64,
+    status: String,
+    note: String,
+    retested_on: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (app, user) = auth::require_user().await?;
+        auth::authorize(&app.pool, &user, id, Need::Contribute).await?;
+        auth::ensure_local(&app.pool, auth::Owned::Finding, finding_id).await?;
+        let fix_status = parse("fix status", &status, FixStatus::from_key)?;
+        let note = limit("Retest note", note.trim(), 10_000)?;
+        let retested_on = match retested_on.trim() {
+            "" => None,
+            d => Some(backend::date("Retest date", d)?),
+        };
+        let done = sqlx::query(
+            "UPDATE findings SET fix_status = ?, retest_note = ?, retested_on = ?,
+                    updated_at = strftime('%Y-%m-%d %H:%M', 'now')
+             WHERE id = ? AND engagement_id = ?",
+        )
+        .bind(fix_status.key())
+        .bind(&note)
+        .bind(retested_on.as_deref())
+        .bind(finding_id)
+        .bind(id)
+        .execute(&app.pool)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Err(AppError::NotFound);
+        }
+        let title = backend::activity::finding_title(&app.pool, finding_id).await?;
+        let summary = match &retested_on {
+            Some(date) => format!(
+                "Fix status of \"{title}\": {} (retested {date})",
+                fix_status.label()
+            ),
+            None => format!("Fix status of \"{title}\": {}", fix_status.label()),
+        };
+        backend::activity::record(&app.pool, id, &user, "finding.fix_status", summary).await?;
         Ok(())
     })
     .await
@@ -1573,8 +1655,10 @@ pub async fn add_text_evidence(
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         let owner = evidence_owner(&state.pool, id, finding_id, checklist_item_id).await?;
         let kind = parse("evidence kind", &kind, EvidenceKind::from_key)?;
-        if kind == EvidenceKind::Screenshot {
-            return Err(AppError::invalid("Upload screenshots as files."));
+        if kind.has_file() {
+            return Err(AppError::invalid(
+                "Upload screenshots and files with the upload form.",
+            ));
         }
         let body = limit("Content", &body, 1_000_000)?;
         let body2 = match kind {
@@ -2191,14 +2275,15 @@ pub async fn add_oplog_entry(
     .await
 }
 
-/// The operator who logged an entry, or a PM, may delete it.
+/// The operator who logged an entry, or a PM, may delete it. The whole entry is
+/// kept in the activity log.
 #[server]
 pub async fn delete_oplog_entry(id: i64, entry_id: i64) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         let role = auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
-        let (operator_id, at, command): (Option<i64>, String, String) = sqlx::query_as(
-            "SELECT operator_id, at, command FROM oplog_entries WHERE id = ? AND engagement_id = ?",
+        let (operator_id,): (Option<i64>,) = sqlx::query_as(
+            "SELECT operator_id FROM oplog_entries WHERE id = ? AND engagement_id = ?",
         )
         .bind(entry_id)
         .bind(id)
@@ -2208,26 +2293,7 @@ pub async fn delete_oplog_entry(id: i64, entry_id: i64) -> Result<(), ServerFnEr
             return Err(AppError::Forbidden);
         }
         auth::ensure_local(&state.pool, auth::Owned::Oplog, entry_id).await?;
-        sqlx::query("DELETE FROM oplog_entries WHERE id = ?")
-            .bind(entry_id)
-            .execute(&state.pool)
-            .await?;
-        let short: String = command
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .take(60)
-            .collect();
-        backend::activity::record(
-            &state.pool,
-            id,
-            &user,
-            "oplog.deleted",
-            format!("Deleted the operation log entry from {at}: {short}"),
-        )
-        .await?;
-        Ok(())
+        backend::oplog::remove(&state.pool, id, entry_id, &user).await
     })
     .await
 }
@@ -2708,7 +2774,7 @@ fn slugify_field_key(label: &str) -> String {
 pub async fn create_engagement_field_def(
     label: String,
     field_type: String,
-    required_field: bool,
+    #[server(default)] required_field: bool,
     placeholder: String,
     help_text: String,
 ) -> Result<(), ServerFnError> {

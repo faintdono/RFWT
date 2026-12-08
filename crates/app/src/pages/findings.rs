@@ -2,22 +2,41 @@ use std::cmp::Ordering;
 
 use leptos::prelude::*;
 use leptos_meta::Title;
-use leptos_router::hooks::use_query_map;
+use leptos_router::hooks::{use_navigate, use_query_map};
 
 use super::{
-    ConfirmDelete, Loading, SeverityStrip, SeverityTag, error_view, form_status, ok_version,
-    use_engagement, use_id, with_id,
+    ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
+    modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
 use crate::{
     api::*,
     model::{
         ChecklistEntry, CurrentUser, Evidence, EvidenceKind, EvidenceOwner, Finding,
-        FindingSummary, FindingTemplate, ReviewState, Severity,
+        FindingSummary, FindingTemplate, FixStatus, ReviewState, Severity,
     },
 };
 
+/// Monotonic trigger that only advances when `action` completes with `Ok(_)`.
+/// Unlike [`ok_version`], this never drops back to `0` on `Err`, `None`, or
+/// `action.clear()`, preventing `Resource`s from refetching on errors or clears.
+pub(super) fn ok_trigger<I, T>(action: ServerAction<I>) -> Memo<usize>
+where
+    I: server_fn::ServerFn<Output = T> + Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    Memo::new(move |prev: Option<&usize>| {
+        let p = prev.copied().unwrap_or(0);
+        let v = action.version().get();
+        if v > p && action.value().with(|val| matches!(val, Some(Ok(_)))) {
+            v
+        } else {
+            p
+        }
+    })
+}
+
 /// How the findings table is ordered. Every order puts the most serious or
-/// most recent rows first.
+/// most recent rows first by default.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
     Severity,
@@ -52,6 +71,28 @@ impl SortKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortDir {
+    Desc,
+    Asc,
+}
+
+impl SortDir {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Desc => Self::Asc,
+            Self::Asc => Self::Desc,
+        }
+    }
+
+    fn aria(self) -> &'static str {
+        match self {
+            Self::Desc => "descending",
+            Self::Asc => "ascending",
+        }
+    }
+}
+
 /// Position in `Severity::ALL`: critical is 0.
 fn severity_rank(s: Severity) -> usize {
     Severity::ALL
@@ -82,29 +123,21 @@ pub(super) fn score_cell(vector: &str) -> AnyView {
     }
 }
 
-/// Moves keyboard focus to the element with `id`. Only called from event
-/// handlers and effects, which run in the browser.
-pub(super) fn focus_id(id: &str) {
-    use leptos::wasm_bindgen::JsCast;
-    if let Some(el) = document().get_element_by_id(id)
-        && let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>()
-    {
-        let _ = el.focus();
-    }
-}
-
 /// The loaded rows that match the toolbar, in the chosen order. Search looks
 /// at the title and the target, ignoring case.
 fn shown_findings(
     items: &[FindingSummary],
     query: &str,
     severity: Option<Severity>,
+    fix_status: Option<FixStatus>,
     sort: SortKey,
+    dir: SortDir,
 ) -> Vec<FindingSummary> {
     let q = query.trim().to_lowercase();
     let mut rows: Vec<FindingSummary> = items
         .iter()
         .filter(|f| severity.is_none_or(|s| f.severity == s))
+        .filter(|f| fix_status.is_none_or(|s| f.fix_status == s))
         .filter(|f| {
             q.is_empty()
                 || f.title.to_lowercase().contains(&q)
@@ -127,14 +160,29 @@ fn shown_findings(
     };
     // Timestamps are ISO 8601, so text order is time order.
     let by_updated = |a: &FindingSummary, b: &FindingSummary| b.updated_at.cmp(&a.updated_at);
-    rows.sort_by(|a, b| match sort {
-        SortKey::Severity => by_severity(a, b)
+    rows.sort_by(|a, b| match (sort, dir) {
+        (SortKey::Severity, SortDir::Desc) => by_severity(a, b)
             .then_with(|| by_score(a, b))
             .then_with(|| by_updated(a, b)),
-        SortKey::Updated => by_updated(a, b),
-        SortKey::Cvss => by_score(a, b)
+        (SortKey::Severity, SortDir::Asc) => by_severity(b, a)
+            .then_with(|| by_score(a, b))
+            .then_with(|| by_updated(a, b)),
+        (SortKey::Updated, SortDir::Desc) => by_updated(a, b),
+        (SortKey::Updated, SortDir::Asc) => by_updated(b, a),
+        (SortKey::Cvss, SortDir::Desc) => by_score(a, b)
             .then_with(|| by_severity(a, b))
             .then_with(|| by_updated(a, b)),
+        (SortKey::Cvss, SortDir::Asc) => {
+            let asc_score = match (cvss_score(&a.cvss_vector), cvss_score(&b.cvss_vector)) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            asc_score
+                .then_with(|| by_severity(a, b))
+                .then_with(|| by_updated(a, b))
+        }
     });
     rows
 }
@@ -143,54 +191,118 @@ fn shown_findings(
 pub fn FindingsPage() -> impl IntoView {
     let id = use_id("id");
     let create = ServerAction::<CreateFinding>::new();
+    let ok_create = ok_trigger(create);
     let engagement = use_engagement();
     let findings = Resource::new(
-        move || (id.get(), create.version().get()),
+        move || (id.get(), ok_create.get()),
         |(id, _)| with_id(id, list_findings),
     );
     let library = Resource::new(|| (), |_| list_finding_templates());
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     // The new-finding form remounts with these values when a library entry is picked.
     let seed = RwSignal::new((0_i64, Draft::default()));
-    // `?from_item=` (from a checklist item): open the panel linked to that
+    // `?from_item=` (from a checklist item): open the modal linked to that
     // item; the item's evidence is linked to the new finding on create.
-    let from_item =
-        use_query_map().with_untracked(|q| q.get("from_item").and_then(|v| v.parse::<i64>().ok()));
-    // The new-finding panel, opened from the page header.
-    let creating = RwSignal::new(from_item.is_some());
-    // Focus the title once the panel has mounted.
-    let new_panel = NodeRef::<leptos::html::Section>::new();
-    Effect::new(move |_| {
-        if new_panel.get().is_some() {
-            focus_id("f-title");
-        }
-    });
+    let query_map = use_query_map();
+    let active_from_item = RwSignal::new(
+        query_map.with_untracked(|q| q.get("from_item").and_then(|v| v.parse::<i64>().ok())),
+    );
+    let had_from_item = RwSignal::new(active_from_item.get_untracked().is_some());
+    // The new-finding modal, opened from the page header or empty state.
+    let creating = RwSignal::new(active_from_item.get_untracked().is_some());
+    let create_gen = RwSignal::new(0_usize);
     // Toolbar state. It filters and orders the rows already loaded; no server calls.
     let query = RwSignal::new(String::new());
     let severity_filter = RwSignal::new(None::<Severity>);
+    let fix_filter = RwSignal::new(None::<FixStatus>);
     let sort = RwSignal::new(SortKey::Severity);
+    let sort_dir = RwSignal::new(SortDir::Desc);
+    let navigate = use_navigate();
+
     Effect::new(move |_| {
-        if let Some(Ok(())) = create.value().get() {
-            seed.set((0, Draft::default()));
+        if let Some(Ok(ref e)) = engagement.get()
+            && !e.role.can_contribute()
+        {
             creating.set(false);
         }
     });
+    Effect::new(move |prev: Option<Option<i64>>| {
+        let cur = id.get();
+        if prev.is_some_and(|p| p != cur) {
+            query.set(String::new());
+            severity_filter.set(None);
+            fix_filter.set(None);
+            sort.set(SortKey::Severity);
+            sort_dir.set(SortDir::Desc);
+            let next_from = query_map
+                .with_untracked(|q| q.get("from_item").and_then(|v| v.parse::<i64>().ok()));
+            active_from_item.set(next_from);
+            had_from_item.set(next_from.is_some());
+            creating.set(next_from.is_some());
+            seed.set((0, Draft::default()));
+            create_gen.update(|g| *g += 1);
+            create.clear();
+        }
+        cur
+    });
+    Effect::new(move |prev: Option<usize>| {
+        let v = create.version().get();
+        if prev.is_some_and(|p| p != v) && matches!(create.value().get_untracked(), Some(Ok(()))) {
+            seed.set((0, Draft::default()));
+            active_from_item.set(None);
+            create_gen.update(|g| *g += 1);
+            creating.set(false);
+        }
+        v
+    });
+    Effect::new(move |prev: Option<bool>| {
+        let now = creating.get();
+        if prev == Some(true) && !now {
+            seed.set((0, Draft::default()));
+            active_from_item.set(None);
+            create_gen.update(|g| *g += 1);
+            create.clear();
+            if had_from_item.get_untracked() {
+                had_from_item.set(false);
+                if let Some(eid) = id.get_untracked() {
+                    navigate(
+                        &format!("/engagements/{eid}/findings"),
+                        leptos_router::NavigateOptions {
+                            replace: true,
+                            scroll: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        now
+    });
+
+    let toggle_sort = move |k: SortKey| {
+        if sort.get_untracked() == k {
+            sort_dir.update(|d| *d = d.toggle());
+        } else {
+            sort.set(k);
+            sort_dir.set(SortDir::Desc);
+        }
+    };
+    let aria_sort = move |k: SortKey| (sort.get() == k).then(|| sort_dir.get().aria());
 
     view! {
-        <Suspense fallback=Loading>
+        <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, items) = match (engagement.await, findings.await) {
                     (Ok(e), Ok(f)) => (e, f),
                     (Err(err), _) | (_, Err(err)) => return error_view(err),
                 };
-                let entries = StoredValue::new(library.await.unwrap_or_default());
-                let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
-                let source_item = StoredValue::new(from_item.and_then(|i| {
-                    checklist_items.with_value(|l| l.iter().find(|c| c.id == i).cloned())
-                }));
                 let eid = e.id;
                 let can_contribute = e.role.can_contribute();
                 let total = items.len();
+                let open = items
+                    .iter()
+                    .filter(|f| f.fix_status.is_open())
+                    .count();
                 let evidence_total: i64 = items.iter().map(|f| f.evidence_count).sum();
                 let latest = items.iter().map(|f| f.updated_at.clone()).max();
                 let counts: Vec<(Severity, i64)> = Severity::ALL
@@ -203,7 +315,14 @@ pub fn FindingsPage() -> impl IntoView {
                 let rows = StoredValue::new(items);
                 let shown = Memo::new(move |_| {
                     rows.with_value(|list| {
-                        shown_findings(list, &query.get(), severity_filter.get(), sort.get())
+                        shown_findings(
+                            list,
+                            &query.get(),
+                            severity_filter.get(),
+                            fix_filter.get(),
+                            sort.get(),
+                            sort_dir.get(),
+                        )
                     })
                 });
                 view! {
@@ -214,6 +333,9 @@ pub fn FindingsPage() -> impl IntoView {
                             <p class="page-meta">
                                 <span class="num">{total}</span>
                                 {if total == 1 { " finding" } else { " findings" }}
+                                " · "
+                                <span class="num">{open}</span>
+                                " open"
                                 " · "
                                 <span class="num">{evidence_total}</span>
                                 {if evidence_total == 1 { " evidence item" } else { " evidence items" }}
@@ -234,9 +356,12 @@ pub fn FindingsPage() -> impl IntoView {
                                             type="button"
                                             class="btn primary"
                                             id="new-finding-toggle"
-                                            aria-controls="new-finding"
-                                            aria-expanded=move || creating.get().to_string()
-                                            on:click=move |_| creating.update(|open| *open = !*open)
+                                            aria-haspopup="dialog"
+                                            on:click=move |_| {
+                                                create.clear();
+                                                create_gen.update(|g| *g += 1);
+                                                creating.set(true);
+                                            }
                                         >
                                             "New finding"
                                         </button>
@@ -244,110 +369,6 @@ pub fn FindingsPage() -> impl IntoView {
                                 }
                             })}
                     </header>
-                    {can_contribute
-                        .then(|| {
-                            view! {
-                                <Show when=move || creating.get()>
-                                    <section
-                                        id="new-finding"
-                                        node_ref=new_panel
-                                        class="section panel-static new-finding"
-                                        aria-labelledby="new-finding-h"
-                                    >
-                                        <h2 id="new-finding-h">"New finding"</h2>
-                                        <ActionForm action=create>
-                                            <input type="hidden" name="id" value=eid/>
-                                            {source_item
-                                                .get_value()
-                                                .map(|item| {
-                                                    view! {
-                                                        <input type="hidden" name="from_item" value=item.id/>
-                                                        <p class="from-item" role="status">
-                                                            "From checklist item "
-                                                            <span class="mono">{item.item_ref.clone()}</span>
-                                                            " " {item.title.clone()}
-                                                            ". Its evidence is linked to the new finding."
-                                                        </p>
-                                                    }
-                                                })}
-                                            {entries
-                                                .with_value(|list| !list.is_empty())
-                                                .then(|| {
-                                                    view! {
-                                                        // No name: picking an entry fills the form and is not submitted.
-                                                        <div class="field library-pick">
-                                                            <label for="f-library">"Start from"</label>
-                                                            <select
-                                                                id="f-library"
-                                                                aria-describedby="f-library-help"
-                                                                on:change=move |ev| {
-                                                                    let chosen = event_target_value(&ev).parse::<i64>().ok();
-                                                                    let draft = chosen
-                                                                        .and_then(|tid| {
-                                                                            entries.with_value(|l| l.iter().find(|t| t.id == tid).cloned())
-                                                                        })
-                                                                        .map(Draft::from)
-                                                                        .unwrap_or_default();
-                                                                    seed.set((chosen.unwrap_or(0), draft));
-                                                                }
-                                                            >
-                                                                <option value="">"A blank finding"</option>
-                                                                <optgroup label="Finding library">
-                                                                    {entries
-                                                                        .get_value()
-                                                                        .into_iter()
-                                                                        .map(|t| {
-                                                                            view! {
-                                                                                <option value=t.id selected=move || seed.with(|(id, _)| *id == t.id)>
-                                                                                    {t.title}
-                                                                                </option>
-                                                                            }
-                                                                        })
-                                                                        .collect_view()}
-                                                                </optgroup>
-                                                            </select>
-                                                            <p id="f-library-help" class="help">
-                                                                "Copies an approved write-up into the form. Editing it here never changes the library."
-                                                            </p>
-                                                        </div>
-                                                    }
-                                                })}
-                                            {move || {
-                                                let mut draft = seed.get().1;
-                                                if let Some(item) = source_item.get_value() {
-                                                    draft.checklist_ref.get_or_insert(item.item_ref);
-                                                    if draft.title.is_empty() {
-                                                        draft.title = item.title;
-                                                    }
-                                                }
-                                                view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
-                                            }}
-                                            {form_status(create.value(), None)}
-                                            <div class="finding-form-actions">
-                                                <button
-                                                    class="btn primary"
-                                                    type="submit"
-                                                    disabled=move || create.pending().get()
-                                                    aria-busy=move || create.pending().get().to_string()
-                                                >
-                                                    {move || if create.pending().get() { "Creating…" } else { "Create finding" }}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="btn"
-                                                    on:click=move |_| {
-                                                        creating.set(false);
-                                                        focus_id("new-finding-toggle");
-                                                    }
-                                                >
-                                                    "Cancel"
-                                                </button>
-                                            </div>
-                                        </ActionForm>
-                                    </section>
-                                </Show>
-                            }
-                        })}
                     {if total == 0 {
                         view! {
                             <div class="empty">
@@ -359,6 +380,23 @@ pub fn FindingsPage() -> impl IntoView {
                                         "Findings recorded by the team appear here."
                                     }}
                                 </p>
+                                {can_contribute
+                                    .then(|| {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="btn primary"
+                                                aria-haspopup="dialog"
+                                                on:click=move |_| {
+                                                    create.clear();
+                                                    create_gen.update(|g| *g += 1);
+                                                    creating.set(true);
+                                                }
+                                            >
+                                                "New finding"
+                                            </button>
+                                        }
+                                    })}
                             </div>
                         }
                             .into_any()
@@ -396,9 +434,30 @@ pub fn FindingsPage() -> impl IntoView {
                                 </select>
                                 <select
                                     class="toolbar-select"
+                                    aria-label="Filter by fix status"
+                                    prop:value=move || fix_filter.get().map_or("", FixStatus::key)
+                                    on:change=move |ev| {
+                                        fix_filter.set(FixStatus::from_key(&event_target_value(&ev)));
+                                    }
+                                >
+                                    <option value="">"Fix status: All"</option>
+                                    {FixStatus::ALL
+                                        .iter()
+                                        .map(|s| {
+                                            view! {
+                                                <option value=s.key()>{format!("Fix status: {}", s.label())}</option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <select
+                                    class="toolbar-select"
                                     aria-label="Sort findings"
                                     prop:value=move || sort.get().key()
-                                    on:change=move |ev| sort.set(SortKey::from_key(&event_target_value(&ev)))
+                                    on:change=move |ev| {
+                                        sort.set(SortKey::from_key(&event_target_value(&ev)));
+                                        sort_dir.set(SortDir::Desc);
+                                    }
                                 >
                                     {SortKey::ALL
                                         .into_iter()
@@ -415,7 +474,7 @@ pub fn FindingsPage() -> impl IntoView {
                                         <div class="empty findings-no-match">
                                             <h2>"No findings match"</h2>
                                             <p class="muted">
-                                                "Nothing matches the current search and severity filter."
+                                                "Nothing matches the current search and filters."
                                             </p>
                                             <button
                                                 type="button"
@@ -423,6 +482,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                 on:click=move |_| {
                                                     query.set(String::new());
                                                     severity_filter.set(None);
+                                                    fix_filter.set(None);
                                                 }
                                             >
                                                 "Clear filters"
@@ -431,58 +491,74 @@ pub fn FindingsPage() -> impl IntoView {
                                     }
                                         .into_any()
                                 } else {
-                                    let order = sort.get();
-                                    let aria_sort = move |k: SortKey| (order == k).then_some("descending");
                                     view! {
                                         <div class="table-wrap" tabindex="0" role="region" aria-label="Findings">
                                             <table class="data-table findings-table">
                                                 <thead>
                                                     <tr>
-                                                        <th scope="col" class="col-severity" aria-sort=aria_sort(SortKey::Severity)>
-                                                            "Severity"
+                                                        <th scope="col" class="col-severity" aria-sort=move || aria_sort(SortKey::Severity)>
+                                                            <button type="button" on:click=move |_| toggle_sort(SortKey::Severity)>
+                                                                "Severity"
+                                                            </button>
                                                         </th>
-                                                        <th scope="col" class="num col-cvss" aria-sort=aria_sort(SortKey::Cvss)>
-                                                            "Score"
+                                                        <th scope="col" class="num col-cvss" aria-sort=move || aria_sort(SortKey::Cvss)>
+                                                            <button type="button" on:click=move |_| toggle_sort(SortKey::Cvss)>
+                                                                "Score"
+                                                            </button>
                                                         </th>
                                                         <th scope="col">"Finding"</th>
+                                                        <th scope="col" class="col-fix">"Status"</th>
                                                         <th scope="col" class="col-target">"Target"</th>
                                                         <th scope="col" class="num col-evidence">"Evidence"</th>
-                                                        <th scope="col" class="col-updated" aria-sort=aria_sort(SortKey::Updated)>
-                                                            "Updated"
+                                                        <th scope="col" class="col-updated" aria-sort=move || aria_sort(SortKey::Updated)>
+                                                            <button type="button" on:click=move |_| toggle_sort(SortKey::Updated)>
+                                                                "Updated"
+                                                            </button>
                                                         </th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
-                                                    {shown
-                                                        .get()
-                                                        .into_iter()
-                                                        .map(|f| {
-                                                            let href = format!("/engagements/{eid}/findings/{}", f.id);
-                                                            let score = score_cell(&f.cvss_vector);
-                                                            let target = f.target.clone();
-                                                            let evidence = if f.evidence_count == 0 {
-                                                                view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
-                                                            } else {
-                                                                view! { <span class="mono">{f.evidence_count}</span> }.into_any()
-                                                            };
-                                                            view! {
-                                                                <tr>
-                                                                    <td class="cell-severity" data-label="Severity">
-                                                                        <SeverityTag severity=f.severity/>
-                                                                    </td>
-                                                                    <td class="mono num cell-cvss" data-label="Score">{score}</td>
-                                                                    <th scope="row" class="finding-title-cell">
-                                                                        <a href=href>{f.title}</a>
-                                                                    </th>
-                                                                    <td class="mono muted cell-clip cell-target" data-label="Target" title=target>
-                                                                        {f.target}
-                                                                    </td>
-                                                                    <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
-                                                                    <td class="mono muted cell-updated" data-label="Updated">{f.updated_at}</td>
-                                                                </tr>
-                                                            }
-                                                        })
-                                                        .collect_view()}
+                                                    {move || {
+                                                        shown
+                                                            .get()
+                                                            .into_iter()
+                                                            .map(|f| {
+                                                                let href = format!("/engagements/{eid}/findings/{}", f.id);
+                                                                let score = score_cell(&f.cvss_vector);
+                                                                let target = f.target.clone();
+                                                                let evidence = if f.evidence_count == 0 {
+                                                                    view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                                                } else {
+                                                                    view! { <span class="mono">{f.evidence_count}</span> }.into_any()
+                                                                };
+                                                                let fix_chip = match f.fix_status {
+                                                                    FixStatus::PendingFix | FixStatus::PartiallyFixed => "chip warn",
+                                                                    FixStatus::NotFixed => "chip danger",
+                                                                    FixStatus::Fixed => "chip ok",
+                                                                    FixStatus::RiskAccepted => "chip neutral",
+                                                                };
+                                                                view! {
+                                                                    <tr>
+                                                                        <td class="cell-severity" data-label="Severity">
+                                                                            <SeverityTag severity=f.severity/>
+                                                                        </td>
+                                                                        <td class="mono num cell-cvss" data-label="Score">{score}</td>
+                                                                        <th scope="row" class="finding-title-cell">
+                                                                            <a href=href>{f.title}</a>
+                                                                        </th>
+                                                                        <td class="cell-fix" data-label="Status">
+                                                                            <span class=fix_chip>{f.fix_status.label()}</span>
+                                                                        </td>
+                                                                        <td class="mono muted cell-clip cell-target" data-label="Target" title=target>
+                                                                            {f.target}
+                                                                        </td>
+                                                                        <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
+                                                                        <td class="mono muted cell-updated" data-label="Updated">{f.updated_at}</td>
+                                                                    </tr>
+                                                                }
+                                                            })
+                                                            .collect_view()
+                                                    }}
                                                 </tbody>
                                             </table>
                                         </div>
@@ -496,7 +572,128 @@ pub fn FindingsPage() -> impl IntoView {
                 }
                     .into_any()
             })}
-        </Suspense>
+        </Transition>
+        <Modal open=creating title="New finding" xl=true>
+            {move || {
+                creating.get().then(|| {
+                    view! {
+                        <Suspense fallback=Loading>
+                            {move || Suspend::new(async move {
+                                let (e, entries, checklist_items) = match (
+                                    engagement.await,
+                                    library.await,
+                                    checklist.await,
+                                ) {
+                                    (Ok(e), lib, chk) => (e, lib.unwrap_or_default(), chk.unwrap_or_default()),
+                                    (Err(err), _, _) => return error_view(err),
+                                };
+                                if !e.role.can_contribute() {
+                                    return ().into_any();
+                                }
+                                let eid = e.id;
+                                let entries = StoredValue::new(entries);
+                                let checklist_items = StoredValue::new(checklist_items);
+                                let source_item = active_from_item.get().and_then(|i| {
+                                    checklist_items.with_value(|l| l.iter().find(|c| c.id == i).cloned())
+                                });
+                                view! {
+                                    <ActionForm action=create>
+                                        <input type="hidden" name="id" value=eid/>
+                                        {source_item.clone().map(|item| {
+                                            view! {
+                                                <input type="hidden" name="from_item" value=item.id/>
+                                                <p class="from-item" role="status">
+                                                    "From checklist item "
+                                                    <span class="mono">{item.item_ref.clone()}</span>
+                                                    " " {item.title.clone()}
+                                                    ". Its evidence is linked to the new finding."
+                                                </p>
+                                            }
+                                        })}
+                                        {entries
+                                            .with_value(|list| !list.is_empty())
+                                            .then(|| {
+                                                view! {
+                                                    // No name: picking an entry fills the form and is not submitted.
+                                                    <div class="field library-pick">
+                                                        <label for="f-library">"Start from"</label>
+                                                        <select
+                                                            id="f-library"
+                                                            aria-describedby="f-library-help"
+                                                            prop:value=move || {
+                                                                let s = seed.get().0;
+                                                                if s == 0 { String::new() } else { s.to_string() }
+                                                            }
+                                                            on:change=move |ev| {
+                                                                let chosen = event_target_value(&ev).parse::<i64>().ok();
+                                                                let draft = chosen
+                                                                    .and_then(|tid| {
+                                                                        entries.with_value(|l| l.iter().find(|t| t.id == tid).cloned())
+                                                                    })
+                                                                    .map(Draft::from)
+                                                                    .unwrap_or_default();
+                                                                seed.set((chosen.unwrap_or(0), draft));
+                                                            }
+                                                        >
+                                                            <option value="">"A blank finding"</option>
+                                                            <optgroup label="Finding library">
+                                                                {entries
+                                                                    .get_value()
+                                                                    .into_iter()
+                                                                    .map(|t| {
+                                                                        view! {
+                                                                            <option value=t.id selected=move || seed.with(|(sid, _)| *sid == t.id)>
+                                                                                {t.title}
+                                                                            </option>
+                                                                        }
+                                                                    })
+                                                                    .collect_view()}
+                                                            </optgroup>
+                                                        </select>
+                                                        <p id="f-library-help" class="help">
+                                                            "Copies an approved write-up into the form. Editing it here never changes the library."
+                                                        </p>
+                                                    </div>
+                                                }
+                                            })}
+                                        {move || {
+                                            let _g = create_gen.get();
+                                            let mut draft = seed.get().1;
+                                            if let Some(ref item) = source_item {
+                                                draft.checklist_ref.get_or_insert_with(|| item.item_ref.clone());
+                                                if draft.title.is_empty() {
+                                                    draft.title = item.title.clone();
+                                                }
+                                            }
+                                            view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
+                                        }}
+                                        {form_status(create.value(), None)}
+                                        <div class="modal-actions">
+                                            <button
+                                                type="button"
+                                                class="btn"
+                                                on:click=move |_| creating.set(false)
+                                            >
+                                                "Cancel"
+                                            </button>
+                                            <button
+                                                class="btn primary"
+                                                type="submit"
+                                                disabled=move || create.pending().get()
+                                                aria-busy=move || create.pending().get().to_string()
+                                            >
+                                                {move || if create.pending().get() { "Creating…" } else { "Create finding" }}
+                                            </button>
+                                        </div>
+                                    </ActionForm>
+                                }
+                                .into_any()
+                            })}
+                        </Suspense>
+                    }
+                })
+            }}
+        </Modal>
     }
 }
 
@@ -1830,42 +2027,24 @@ pub fn FindingPage() -> impl IntoView {
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
     let links = super::evidence::LinkActions::provide();
     let to_library = ServerAction::<AddFindingToLibrary>::new();
+    let fix = ServerAction::<SetFixStatus>::new();
     let review = ServerAction::<ReviewFinding>::new();
     let is_admin = expect_context::<CurrentUser>().is_admin;
-    let adding = RwSignal::new(use_query_map().with_untracked(|q| q.get("upload").is_some()));
-    // The edit panel at the top of the main column, opened from the aside.
+
+    let query_map = use_query_map();
+    let navigate = use_navigate();
+    let had_upload = RwSignal::new(query_map.with_untracked(|q| q.get("upload").is_some()));
+    let adding = RwSignal::new(had_upload.get_untracked());
+    let link_open = RwSignal::new(false);
     let editing = RwSignal::new(false);
-    let edit_panel = NodeRef::<leptos::html::Section>::new();
-    Effect::new(move |_| {
-        if edit_panel.get().is_some() {
-            focus_id("f-title");
-        }
-    });
-    // Add evidence: move focus only when the user opened or closed the form,
-    // not when it is shown on load.
-    let add_panel = NodeRef::<leptos::html::Div>::new();
-    let add_toggle = NodeRef::<leptos::html::Button>::new();
-    let focus_add = RwSignal::new(None::<bool>);
-    Effect::new(move |_| {
-        let mounted = add_panel.get().is_some();
-        if mounted && focus_add.get_untracked() == Some(true) {
-            focus_add.set(None);
-            focus_id("ev-title");
-        }
-    });
-    Effect::new(move |_| {
-        if let Some(button) = add_toggle.get()
-            && focus_add.get_untracked() == Some(false)
-        {
-            focus_add.set(None);
-            let _ = button.focus();
-        }
-    });
-    Effect::new(move |_| {
-        if let Some(Ok(_)) = update.value().get() {
-            editing.set(false);
-        }
-    });
+    let edit_seed = RwSignal::new(None::<(i64, i64, Draft, Vec<ChecklistEntry>)>);
+    let edit_gen = RwSignal::new(0_usize);
+
+    let ok_update = ok_trigger(update);
+    let ok_add_text = ok_trigger(add_text);
+    let ok_remove_evidence = ok_trigger(remove_evidence);
+    let ok_fix = ok_trigger(fix);
+    let ok_review = ok_trigger(review);
 
     let engagement = use_engagement();
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
@@ -1874,11 +2053,12 @@ pub fn FindingPage() -> impl IntoView {
             (
                 id.get(),
                 fid.get(),
-                update.version().get(),
-                add_text.version().get(),
-                remove_evidence.version().get(),
+                ok_update.get(),
+                ok_add_text.get(),
+                ok_remove_evidence.get(),
                 links.version(),
-                review.version().get(),
+                ok_fix.get(),
+                ok_review.get(),
             )
         },
         |(id, fid, ..)| async move {
@@ -1886,8 +2066,100 @@ pub fn FindingPage() -> impl IntoView {
         },
     );
 
+    let modal_target = Memo::new(move |_| match (engagement.get(), finding.get()) {
+        (Some(Ok(ref e)), Some(Ok(ref f)))
+            if e.role.can_contribute() && !f.handoff.as_ref().is_some_and(|h| h.foreign) =>
+        {
+            Some((e.id, EvidenceOwner::Finding(f.id)))
+        }
+        _ => None,
+    });
+
+    Effect::new(move |_| {
+        if let (Some(Ok(ref e)), Some(Ok(ref f))) = (engagement.get(), finding.get()) {
+            let can_edit =
+                e.role.can_contribute() && !f.handoff.as_ref().is_some_and(|h| h.foreign);
+            if !can_edit {
+                editing.set(false);
+                adding.set(false);
+                link_open.set(false);
+            }
+        }
+    });
+
+    Effect::new(move |prev: Option<(Option<i64>, Option<i64>)>| {
+        let cur = (id.get(), fid.get());
+        if prev.is_some_and(|p| p != cur) {
+            editing.set(false);
+            edit_seed.set(None);
+            edit_gen.update(|g| *g += 1);
+            let next_upload = query_map.with_untracked(|q| q.get("upload").is_some());
+            had_upload.set(next_upload);
+            adding.set(next_upload);
+            link_open.set(false);
+            update.clear();
+            to_library.clear();
+            review.clear();
+            add_text.clear();
+            remove_evidence.clear();
+            links.unlink.clear();
+            links.clear_modal_status();
+        }
+        cur
+    });
+
+    Effect::new(move |prev: Option<usize>| {
+        let v = update.version().get();
+        if prev.is_some_and(|p| p != v) && matches!(update.value().get_untracked(), Some(Ok(_))) {
+            editing.set(false);
+            edit_seed.set(None);
+            edit_gen.update(|g| *g += 1);
+        }
+        v
+    });
+    Effect::new(move |prev: Option<bool>| {
+        let now = editing.get();
+        if prev == Some(true) && !now {
+            edit_seed.set(None);
+            edit_gen.update(|g| *g += 1);
+            if matches!(update.value().get_untracked(), Some(Err(_))) {
+                update.clear();
+            }
+        }
+        now
+    });
+
+    Effect::new(move |prev: Option<usize>| {
+        let v = add_text.version().get();
+        if prev.is_some_and(|p| p != v) && matches!(add_text.value().get_untracked(), Some(Ok(())))
+        {
+            adding.set(false);
+        }
+        v
+    });
+    Effect::new(move |prev: Option<bool>| {
+        let now = adding.get();
+        if prev == Some(true) && !now {
+            if had_upload.get_untracked() {
+                had_upload.set(false);
+                if let (Some(eid), Some(finding_id)) = (id.get_untracked(), fid.get_untracked()) {
+                    navigate(
+                        &format!("/engagements/{eid}/findings/{finding_id}"),
+                        leptos_router::NavigateOptions {
+                            replace: true,
+                            scroll: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            add_text.clear();
+        }
+        now
+    });
+
     view! {
-        <Suspense fallback=Loading>
+        <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, f) = match (engagement.await, finding.await) {
                     (Ok(e), Ok(f)) => (e, f),
@@ -1946,11 +2218,20 @@ pub fn FindingPage() -> impl IntoView {
                                                         type="button"
                                                         class="btn primary"
                                                         id="edit-finding-toggle"
-                                                        aria-controls="edit-finding"
-                                                        aria-expanded=move || editing.get().to_string()
-                                                        on:click=move |_| editing.update(|open| *open = !*open)
+                                                        aria-haspopup="dialog"
+                                                        on:click=move |_| {
+                                                            update.clear();
+                                                            edit_seed.set(Some((
+                                                                eid,
+                                                                finding_id,
+                                                                Draft::from(editable.get_value()),
+                                                                checklist_items.get_value(),
+                                                            )));
+                                                            edit_gen.update(|g| *g += 1);
+                                                            editing.set(true);
+                                                        }
                                                     >
-                                                        {move || if editing.get() { "Close editor" } else { "Edit finding" }}
+                                                        "Edit finding"
                                                     </button>
                                                 }
                                             })}
@@ -1968,7 +2249,6 @@ pub fn FindingPage() -> impl IntoView {
                                                         >
                                                             {move || if to_library.pending().get() { "Saving…" } else { "Save to library" }}
                                                         </button>
-                                                        {form_status(to_library.value(), Some("Saved to the finding library."))}
                                                     </ActionForm>
                                                 }
                                             })}
@@ -1977,6 +2257,7 @@ pub fn FindingPage() -> impl IntoView {
                             })}
                     </header>
                     }.into_any()}
+                    {is_admin.then(|| form_status(to_library.value(), Some("Saved to the finding library.")))}
                     {foreign
                         .then(|| {
                             view! {
@@ -1997,50 +2278,6 @@ pub fn FindingPage() -> impl IntoView {
                     <div class="detail-layout">
                         {view! {
                         <div class="detail-main">
-                            {can_edit
-                                .then(|| {
-                                    view! {
-                                        <Show when=move || editing.get()>
-                                            <section
-                                                id="edit-finding"
-                                                node_ref=edit_panel
-                                                class="section panel-static finding-edit"
-                                                aria-labelledby="edit-finding-h"
-                                            >
-                                                <h2 id="edit-finding-h">"Edit finding"</h2>
-                                                <ActionForm action=update>
-                                                    <input type="hidden" name="id" value=eid/>
-                                                    <input type="hidden" name="finding_id" value=finding_id/>
-                                                    <FindingFields
-                                                        checklist=Some(checklist_items.get_value())
-                                                        draft=Draft::from(editable.get_value())
-                                                    />
-                                                    {form_status(update.value(), None)}
-                                                    <div class="finding-form-actions">
-                                                        <button
-                                                            class="btn primary"
-                                                            type="submit"
-                                                            disabled=move || update.pending().get()
-                                                            aria-busy=move || update.pending().get().to_string()
-                                                        >
-                                                            {move || if update.pending().get() { "Saving…" } else { "Save finding" }}
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="btn"
-                                                            on:click=move |_| {
-                                                                editing.set(false);
-                                                                focus_id("edit-finding-toggle");
-                                                            }
-                                                        >
-                                                            "Cancel"
-                                                        </button>
-                                                    </div>
-                                                </ActionForm>
-                                            </section>
-                                        </Show>
-                                    }
-                                })}
                             <section class="section finding-section" aria-labelledby="desc-h">
                                 <h2 id="desc-h">"Description"</h2>
                                 {if f.description.trim().is_empty() {
@@ -2063,12 +2300,11 @@ pub fn FindingPage() -> impl IntoView {
                                         "Evidence" <span class="finding-evidence-count num">{evidence_count}</span>
                                     </h2>
                                 </div>
-                                {form_status(remove_evidence.value(), None)}
                                 {form_status(links.unlink.value(), None)}
                                 {if f.evidence.is_empty() {
                                     view! {
                                         <p class="muted">
-                                            {if role.can_contribute() {
+                                            {if can_edit {
                                                 "No evidence attached. Add an HTTP request and response, tool output or a screenshot."
                                             } else {
                                                 "No evidence attached."
@@ -2101,50 +2337,32 @@ pub fn FindingPage() -> impl IntoView {
                                         .into_any()
                                 }}
                             </section>
-                            {role
-                                .can_contribute()
+                            {can_edit
                                 .then(|| {
-                                    let first = f.evidence.is_empty();
                                     view! {
                                         <div class="evidence-add-row">
-                                        <Show
-                                            when=move || first || adding.get()
-                                            fallback=move || {
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="btn add-evidence-toggle"
-                                                        node_ref=add_toggle
-                                                        on:click=move |_| {
-                                                            focus_add.set(Some(true));
-                                                            adding.set(true);
-                                                        }
-                                                    >
-                                                        "Add evidence"
-                                                    </button>
+                                            <button
+                                                type="button"
+                                                class="btn add-evidence-toggle"
+                                                aria-haspopup="dialog"
+                                                on:click=move |_| {
+                                                    add_text.clear();
+                                                    adding.set(true);
                                                 }
-                                            }
-                                        >
-                                            <div node_ref=add_panel>
-                                                <AddEvidence engagement=eid owner=EvidenceOwner::Finding(finding_id) action=add_text/>
-                                            </div>
-                                            {(!first)
-                                                .then(|| {
-                                                    view! {
-                                                        <button
-                                                            type="button"
-                                                            class="btn small add-evidence-toggle"
-                                                            on:click=move |_| {
-                                                                focus_add.set(Some(false));
-                                                                adding.set(false);
-                                                            }
-                                                        >
-                                                            "Close"
-                                                        </button>
-                                                    }
-                                                })}
-                                        </Show>
-                                        <super::evidence::LinkExisting engagement=eid owner=EvidenceOwner::Finding(finding_id)/>
+                                            >
+                                                "Add evidence"
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn add-evidence-toggle"
+                                                aria-haspopup="dialog"
+                                                on:click=move |_| {
+                                                    links.clear_modal_status();
+                                                    link_open.set(true);
+                                                }
+                                            >
+                                                "Link existing"
+                                            </button>
                                         </div>
                                     }
                                 })}
@@ -2215,6 +2433,30 @@ pub fn FindingPage() -> impl IntoView {
                                     <dt>"Updated"</dt>
                                     <dd class="mono">{f.updated_at.clone()}</dd>
                                 </div>
+                                <div>
+                                    <dt>"Fix status"</dt>
+                                    <dd>
+                                        {
+                                            let fix_chip = match f.fix_status {
+                                                FixStatus::PendingFix | FixStatus::PartiallyFixed => "chip warn",
+                                                FixStatus::NotFixed => "chip danger",
+                                                FixStatus::Fixed => "chip ok",
+                                                FixStatus::RiskAccepted => "chip neutral",
+                                            };
+                                            view! {
+                                                <span class=fix_chip>{f.fix_status.label()}</span>
+                                                {f.retested_on.clone().map(|d| {
+                                                    view! {
+                                                        " "
+                                                        <span class="mono muted">{d}</span>
+                                                    }
+                                                })}
+                                                {(!f.retest_note.is_empty())
+                                                    .then(|| view! { <p class="review-note">{f.retest_note.clone()}</p> })}
+                                            }
+                                        }
+                                    </dd>
+                                </div>
                                 {handoff
                                     .clone()
                                     .map(|h| {
@@ -2235,6 +2477,65 @@ pub fn FindingPage() -> impl IntoView {
                                         }
                                     })}
                             </dl>
+                            {can_edit.then(|| {
+                                let current_status = f.fix_status;
+                                let current_date = f.retested_on.clone().unwrap_or_default();
+                                let current_note = f.retest_note.clone();
+                                view! {
+                                    <section class="section panel-static finding-fix" aria-labelledby="fix-h">
+                                        <h2 id="fix-h">"Retest"</h2>
+                                        <ActionForm action=fix>
+                                            <input type="hidden" name="id" value=eid/>
+                                            <input type="hidden" name="finding_id" value=finding_id/>
+                                            <div class="field">
+                                                <label for="fix-status">"Fix status"</label>
+                                                <select id="fix-status" name="status" prop:value=current_status.key()>
+                                                    {FixStatus::ALL
+                                                        .iter()
+                                                        .map(|s| {
+                                                            view! {
+                                                                <option value=s.key() selected=*s == current_status>
+                                                                    {s.label()}
+                                                                </option>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </select>
+                                            </div>
+                                            <div class="field">
+                                                <label for="retested-on">"Retest date"</label>
+                                                <input
+                                                    id="retested-on"
+                                                    type="date"
+                                                    name="retested_on"
+                                                    value=current_date.clone()
+                                                    prop:value=current_date
+                                                />
+                                            </div>
+                                            <div class="field">
+                                                <label for="retest-note">"Retest note"</label>
+                                                <textarea
+                                                    id="retest-note"
+                                                    name="note"
+                                                    rows="4"
+                                                    prop:value=current_note.clone()
+                                                >
+                                                    {current_note.clone()}
+                                                </textarea>
+                                            </div>
+                                            {form_status(fix.value(), Some("Fix status saved."))}
+                                            <button
+                                                class="btn"
+                                                type="submit"
+                                                disabled=move || fix.pending().get()
+                                                aria-busy=move || fix.pending().get().to_string()
+                                            >
+                                                {move || if fix.pending().get() { "Saving…" } else { "Save fix status" }}
+                                            </button>
+                                        </ActionForm>
+                                    </section>
+                                }
+                            })}
                             {(role.can_manage() && !field)
                                 .then(|| handoff.clone())
                                 .flatten()
@@ -2247,7 +2548,7 @@ pub fn FindingPage() -> impl IntoView {
                                                 <input type="hidden" name="finding_id" value=finding_id/>
                                                 <div class="field">
                                                     <label for="review-state">"Decision"</label>
-                                                    <select id="review-state" name="state">
+                                                    <select id="review-state" name="state" prop:value=h.review.key()>
                                                         {ReviewState::ALL
                                                             .iter()
                                                             .map(|r| {
@@ -2262,7 +2563,14 @@ pub fn FindingPage() -> impl IntoView {
                                                 </div>
                                                 <div class="field">
                                                     <label for="review-note">"Note for the pentester"</label>
-                                                    <textarea id="review-note" name="note" rows="4">{h.review_note.clone()}</textarea>
+                                                    <textarea
+                                                        id="review-note"
+                                                        name="note"
+                                                        rows="4"
+                                                        prop:value=h.review_note.clone()
+                                                    >
+                                                        {h.review_note.clone()}
+                                                    </textarea>
                                                 </div>
                                                 {form_status(review.value(), Some("Review saved."))}
                                                 <button
@@ -2283,11 +2591,15 @@ pub fn FindingPage() -> impl IntoView {
                                         <section class="danger-zone finding-delete" aria-labelledby="danger-h">
                                             <h2 id="danger-h">"Delete finding"</h2>
                                             <p class="muted">"Removes the finding and all of its evidence, including uploaded files."</p>
-                                            <ConfirmDelete label="Delete finding" aria_label=delete_label.clone() close_on=ok_version(remove)>
+                                            <ConfirmDelete
+                                                label="Delete finding"
+                                                aria_label=delete_label.clone()
+                                                close_on=ok_version(remove)
+                                                error=action_error(remove)
+                                            >
                                                 <ActionForm action=remove>
                                                     <input type="hidden" name="id" value=eid/>
                                                     <input type="hidden" name="finding_id" value=finding_id/>
-                                                    {form_status(remove.value(), None)}
                                                     <button
                                                         class="btn danger"
                                                         type="submit"
@@ -2307,7 +2619,63 @@ pub fn FindingPage() -> impl IntoView {
                 }
                     .into_any()
             })}
-        </Suspense>
+        </Transition>
+        <Modal open=editing title="Edit finding" xl=true>
+            {move || {
+                editing.get().then(|| {
+                    let _g = edit_gen.get();
+                    edit_seed.get().map(|(eid, finding_id, draft, chk)| {
+                        view! {
+                            <ActionForm action=update>
+                                <input type="hidden" name="id" value=eid/>
+                                <input type="hidden" name="finding_id" value=finding_id/>
+                                <FindingFields checklist=Some(chk) draft=draft/>
+                                {form_status(update.value(), None)}
+                                <div class="modal-actions">
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        on:click=move |_| editing.set(false)
+                                    >
+                                        "Cancel"
+                                    </button>
+                                    <button
+                                        class="btn primary"
+                                        type="submit"
+                                        disabled=move || update.pending().get()
+                                        aria-busy=move || update.pending().get().to_string()
+                                    >
+                                        {move || if update.pending().get() { "Saving…" } else { "Save finding" }}
+                                    </button>
+                                </div>
+                            </ActionForm>
+                        }
+                    })
+                })
+            }}
+        </Modal>
+        <Modal open=adding title="Add evidence" wide=true>
+            {move || {
+                adding.get().then(|| {
+                    modal_target.get().map(|(eid, owner)| {
+                        view! {
+                            <AddEvidence
+                                engagement=eid
+                                owner=owner
+                                action=add_text
+                                in_modal=true
+                                open=adding
+                            />
+                        }
+                    })
+                })
+            }}
+        </Modal>
+        <super::evidence::LinkModal
+            engagement=Signal::derive(move || modal_target.get().map(|(eid, _)| eid))
+            owner=Signal::derive(move || modal_target.get().map(|(_, o)| o))
+            open=link_open
+        />
     }
 }
 
@@ -2370,8 +2738,19 @@ pub(super) fn EvidenceBlock(
                 <a href=format!("/files/{}", ev.id) target="_blank" rel="noopener">
                     <img src=format!("/files/{}", ev.id) alt=ev.title.clone() loading="lazy"/>
                 </a>
-                <figcaption class="mono muted">{ev.original_name.clone().unwrap_or_default()}</figcaption>
+                {ev.original_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(|name| view! { <figcaption class="mono muted">{name.to_owned()}</figcaption> })}
             </figure>
+        }
+        .into_any(),
+        EvidenceKind::File => view! {
+            <p class="mono evidence-part-empty">
+                {ev.original_name.clone().unwrap_or_default()}
+                <span class="muted">" · download to open"</span>
+            </p>
         }
         .into_any(),
     };
@@ -2389,7 +2768,7 @@ pub(super) fn EvidenceBlock(
                     </span>
                 </div>
                 <div class="viewer-actions">
-                    {(ev.kind == EvidenceKind::Screenshot)
+                    {ev.kind.has_file()
                         .then(|| {
                             view! {
                                 <a
@@ -2424,7 +2803,12 @@ pub(super) fn EvidenceBlock(
                     {removable
                         .then(|| {
                             view! {
-                                <ConfirmDelete label="Delete" aria_label=delete_label.clone() close_on=ok_version(remove)>
+                                <ConfirmDelete
+                                    label="Delete"
+                                    aria_label=delete_label.clone()
+                                    close_on=ok_version(remove)
+                                    error=action_error(remove)
+                                >
                                     <ActionForm action=remove>
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="evidence_id" value=ev.id/>
@@ -2458,18 +2842,14 @@ pub(super) fn EvidenceBlock(
 }
 
 const UPLOAD_MESSAGES: &[(&str, &str)] = &[
-    ("ok", "Screenshot uploaded."),
+    ("ok", "Upload saved."),
     (
         "linked",
-        "This image is already on the engagement, so it was linked here instead of stored again.",
+        "This file is already on the engagement, so it was linked here instead of stored again.",
     ),
-    ("type", "Only PNG, JPEG, GIF and WebP images are accepted."),
-    ("size", "File is larger than 10\u{a0}MB."),
+    ("size", "File is larger than this server accepts."),
     ("empty", "Choose a file to upload."),
-    (
-        "title",
-        "Give the screenshot a title (up to 300 characters).",
-    ),
+    ("title", "Give the upload a title (up to 300 characters)."),
     (
         "denied",
         "Your role on this engagement does not allow uploads.",
@@ -2490,6 +2870,9 @@ pub(super) fn AddEvidence(
     /// the modal already provides both.
     #[prop(optional)]
     in_modal: bool,
+    /// Optional modal open signal for Cancel button and close resets.
+    #[prop(optional)]
+    open: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let query = use_query_map();
     // Coming back from an upload: stay on the Screenshot tab.
@@ -2503,26 +2886,110 @@ pub(super) fn AddEvidence(
             .with(|q| q.get("upload"))
             .and_then(|code| UPLOAD_MESSAGES.iter().find(|(c, _)| *c == code))
             .map(|(code, msg)| {
-                let class = if *code == "ok" {
-                    "form-ok"
-                } else {
-                    "form-error"
-                };
-                let role = if *code == "ok" { "status" } else { "alert" };
+                let is_ok = *code == "ok" || *code == "linked";
+                let class = if is_ok { "form-ok" } else { "form-error" };
+                let role = if is_ok { "status" } else { "alert" };
                 view! { <p class=class role=role>{*msg}</p> }
             })
     };
     // The upload is a full-page form post; lock the button once it is sent.
     let uploading = RwSignal::new(false);
-    // Reset the inputs after a successful save.
-    let form = NodeRef::<leptos::html::Form>::new();
-    Effect::new(move |_| {
-        if let (Some(Ok(())), Some(form)) = (action.value().get(), form.get()) {
-            form.reset();
+    let submitted_here = RwSignal::new(false);
+    let scoped_status = Signal::derive(move || {
+        if submitted_here.get() {
+            action.value().get()
+        } else {
+            None
         }
     });
+    // Reset the inputs after a successful save or when the modal closes.
+    let form = NodeRef::<leptos::html::Form>::new();
+    let upload_form = NodeRef::<leptos::html::Form>::new();
+    Effect::new(move |prev: Option<usize>| {
+        let v = action.version().get();
+        if prev.is_some_and(|p| p != v)
+            && submitted_here.get_untracked()
+            && matches!(action.value().get_untracked(), Some(Ok(())))
+            && let Some(form) = form.get_untracked()
+        {
+            form.reset();
+        }
+        v
+    });
+    if let Some(open_sig) = open {
+        Effect::new(move |prev: Option<bool>| {
+            let now = open_sig.get();
+            if prev == Some(true) && !now {
+                submitted_here.set(false);
+                uploading.set(false);
+                if let Some(f) = form.get_untracked() {
+                    f.reset();
+                }
+                if let Some(uf) = upload_form.get_untracked() {
+                    uf.reset();
+                }
+                kind.set(EvidenceKind::Http);
+            }
+            now
+        });
+    }
+
+    // A pasted or dropped file fills the upload form; pasting text still works.
+    let file_input = NodeRef::<leptos::html::Input>::new();
+    let title_input = NodeRef::<leptos::html::Input>::new();
+    #[cfg(feature = "hydrate")]
+    let take_image = move |data: Option<leptos::web_sys::DataTransfer>| -> bool {
+        let Some(files) = data.and_then(|d| d.files()) else {
+            return false;
+        };
+        let Some(file) = files.get(0) else {
+            return false;
+        };
+        let Some(input) = file_input.get_untracked() else {
+            return false;
+        };
+        input.set_files(Some(&files));
+        if let Some(title) = title_input.get_untracked()
+            && title.value().is_empty()
+        {
+            title.set_value(&file.name());
+        }
+        // The server decides from the content; this only picks the matching form.
+        kind.set(if file.type_().starts_with("image/") {
+            EvidenceKind::Screenshot
+        } else {
+            EvidenceKind::File
+        });
+        true
+    };
+    let on_paste = move |ev: leptos::ev::ClipboardEvent| {
+        #[cfg(feature = "hydrate")]
+        {
+            // Spreadsheets and word processors put a picture next to the text they
+            // copy: pasted into a text field, that is text.
+            let data = ev.clipboard_data();
+            let tag = event_target::<leptos::web_sys::Element>(&ev).tag_name();
+            let into_text = matches!(tag.as_str(), "INPUT" | "TEXTAREA")
+                && data
+                    .as_ref()
+                    .and_then(|d| d.get_data("text/plain").ok())
+                    .is_some_and(|t| !t.is_empty());
+            if !into_text && take_image(data) {
+                ev.prevent_default();
+            }
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = ev;
+    };
+    let on_drop = move |ev: leptos::ev::DragEvent| {
+        // Without this the browser would navigate away to a dropped file.
+        ev.prevent_default();
+        #[cfg(feature = "hydrate")]
+        take_image(ev.data_transfer());
+    };
 
     let body = view! {
+        <div on:paste=on_paste on:drop=on_drop on:dragover=move |ev: leptos::ev::DragEvent| ev.prevent_default()>
             {upload}
             <fieldset class="segmented">
                 <legend class="visually-hidden">"Evidence type"</legend>
@@ -2545,8 +3012,12 @@ pub(super) fn AddEvidence(
                     })
                     .collect_view()}
             </fieldset>
-            <div hidden=move || kind.get() == EvidenceKind::Screenshot>
-                <ActionForm action=action node_ref=form>
+            <div hidden=move || kind.get().has_file()>
+                <ActionForm
+                    action=action
+                    node_ref=form
+                    on:submit=move |_| submitted_here.set(true)
+                >
                     <input type="hidden" name="id" value=engagement/>
                     <input type="hidden" name=owner.field() value=owner.id()/>
                     <input type="hidden" name="kind" value=move || kind.get().key()/>
@@ -2566,21 +3037,52 @@ pub(super) fn AddEvidence(
                             <textarea id="ev-body2" name="body2" rows="8" class="mono" spellcheck="false"></textarea>
                         </div>
                     </div>
-                    {form_status(action.value(), Some("Evidence added."))}
-                    <button
-                        class="btn primary"
-                        type="submit"
-                        disabled=move || action.pending().get()
-                        aria-busy=move || action.pending().get().to_string()
-                    >
-                        {move || if action.pending().get() { "Adding…" } else { "Add evidence" }}
-                    </button>
+                    {form_status(scoped_status, Some("Evidence added."))}
+                    {if in_modal {
+                        view! {
+                            <div class="modal-actions">
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    on:click=move |_| {
+                                        if let Some(o) = open {
+                                            o.set(false);
+                                        }
+                                    }
+                                >
+                                    "Cancel"
+                                </button>
+                                <button
+                                    class="btn primary"
+                                    type="submit"
+                                    disabled=move || action.pending().get()
+                                    aria-busy=move || action.pending().get().to_string()
+                                >
+                                    {move || if action.pending().get() { "Adding…" } else { "Add evidence" }}
+                                </button>
+                            </div>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <button
+                                class="btn primary"
+                                type="submit"
+                                disabled=move || action.pending().get()
+                                aria-busy=move || action.pending().get().to_string()
+                            >
+                                {move || if action.pending().get() { "Adding…" } else { "Add evidence" }}
+                            </button>
+                        }
+                        .into_any()
+                    }}
                 </ActionForm>
             </div>
             // Multipart upload handled by the server's /upload route, which
             // applies the same role check and validates the file contents.
             <form
-                hidden=move || kind.get() != EvidenceKind::Screenshot
+                node_ref=upload_form
+                hidden=move || !kind.get().has_file()
                 method="post"
                 action="/upload"
                 enctype="multipart/form-data"
@@ -2591,30 +3093,62 @@ pub(super) fn AddEvidence(
                 <div class="form-grid">
                     <div class="field wide">
                         <label for="up-title">"Title"</label>
-                        <input id="up-title" name="title" required maxlength="300" autocomplete="off"/>
+                        <input node_ref=title_input id="up-title" name="title" required maxlength="300" autocomplete="off"/>
                     </div>
                     <div class="field wide">
-                        <label for="up-file">"Screenshot"</label>
+                        <label for="up-file">{move || if kind.get() == EvidenceKind::File { "File" } else { "Screenshot" }}</label>
                         <input
+                            node_ref=file_input
                             id="up-file"
                             name="file"
                             type="file"
-                            accept="image/png,image/jpeg,image/gif,image/webp"
+                            accept=move || (kind.get() != EvidenceKind::File).then_some("image/png,image/jpeg,image/gif,image/webp")
                             required
                             aria-describedby="up-file-help"
                         />
-                        <p id="up-file-help" class="help">"PNG, JPEG, GIF or WebP, up to 10\u{a0}MB."</p>
+                        <p id="up-file-help" class="help">{move || if kind.get() == EvidenceKind::File { "Any file, such as a capture or archive. It is hashed and only offered as a download." } else { "PNG, JPEG, GIF or WebP. You can also paste or drop an image here." }}</p>
                     </div>
                 </div>
-                <button
-                    class="btn primary"
-                    type="submit"
-                    disabled=move || uploading.get()
-                    aria-busy=move || uploading.get().to_string()
-                >
-                    {move || if uploading.get() { "Uploading…" } else { "Upload screenshot" }}
-                </button>
+                {if in_modal {
+                    view! {
+                        <div class="modal-actions">
+                            <button
+                                type="button"
+                                class="btn"
+                                on:click=move |_| {
+                                    if let Some(o) = open {
+                                        o.set(false);
+                                    }
+                                }
+                            >
+                                "Cancel"
+                            </button>
+                            <button
+                                class="btn primary"
+                                type="submit"
+                                disabled=move || uploading.get()
+                                aria-busy=move || uploading.get().to_string()
+                            >
+                                {move || if uploading.get() { "Uploading…" } else { "Upload" }}
+                            </button>
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <button
+                            class="btn primary"
+                            type="submit"
+                            disabled=move || uploading.get()
+                            aria-busy=move || uploading.get().to_string()
+                        >
+                            {move || if uploading.get() { "Uploading…" } else { "Upload" }}
+                        </button>
+                    }
+                    .into_any()
+                }}
             </form>
+        </div>
     };
 
     if in_modal {
@@ -2627,5 +3161,52 @@ pub(super) fn AddEvidence(
             </section>
         }
         .into_any()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_finding(id: i64, fix_status: FixStatus) -> FindingSummary {
+        FindingSummary {
+            id,
+            title: format!("Finding {id}"),
+            severity: Severity::High,
+            fix_status,
+            target: "app.example.test".into(),
+            checklist_ref: None,
+            evidence_count: 1,
+            updated_at: "2026-12-05 10:00".into(),
+            cvss_vector: String::new(),
+        }
+    }
+
+    #[test]
+    fn shown_findings_filters_by_fix_status() {
+        let items = vec![
+            sample_finding(1, FixStatus::PendingFix),
+            sample_finding(2, FixStatus::Fixed),
+        ];
+        let all = shown_findings(&items, "", None, None, SortKey::Severity, SortDir::Desc);
+        assert_eq!(all.len(), 2);
+        let pending = shown_findings(
+            &items,
+            "",
+            None,
+            Some(FixStatus::PendingFix),
+            SortKey::Severity,
+            SortDir::Desc,
+        );
+        assert_eq!(pending.iter().map(|f| f.id).collect::<Vec<_>>(), vec![1]);
+        let fixed = shown_findings(
+            &items,
+            "",
+            None,
+            Some(FixStatus::Fixed),
+            SortKey::Severity,
+            SortDir::Desc,
+        );
+        assert_eq!(fixed.iter().map(|f| f.id).collect::<Vec<_>>(), vec![2]);
     }
 }

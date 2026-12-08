@@ -16,6 +16,9 @@ use super::{
 };
 use crate::backend::identity;
 
+/// Kept free in a package for everything that is not an evidence file.
+const PACKAGE_HEADROOM: usize = 32 * 1024 * 1024;
+
 /// uuid, name, client, kind, starts_on, ends_on, status, scope, created_at
 type EngagementRow = (
     String,
@@ -228,23 +231,24 @@ pub async fn collect(
     .bind(engagement_id)
     .fetch_all(&mut *conn)
     .await?;
-    let mut review: HashMap<i64, (String, String, String)> =
-        sqlx::query_as::<_, (i64, String, String, String)>(
+    type FindingMeta = (String, String, String, String, String, Option<String>);
+    let mut review: HashMap<i64, FindingMeta> =
+        sqlx::query_as::<_, (i64, String, String, String, String, String, Option<String>)>(
             "SELECT id, COALESCE(origin_instance, (SELECT id FROM instance)), review_state,
-                review_note
+                review_note, fix_status, retest_note, retested_on
          FROM findings WHERE engagement_id = ?",
         )
         .bind(engagement_id)
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
-        .map(|(id, o, s, n)| (id, (o, s, n)))
+        .map(|(id, o, s, n, fs, rn, rd)| (id, (o, s, n, fs, rn, rd)))
         .collect();
     let mut finding_uuid = HashMap::new();
     let mut findings = Vec::new();
     for r in finding_rows {
         finding_uuid.insert(r.0, r.1.clone());
-        let (origin, review_state, review_note) =
+        let (origin, review_state, review_note, fix_status, retest_note, retested_on) =
             review.remove(&r.0).ok_or(PackageError::Internal)?;
         findings.push(FindingData {
             uuid: r.1,
@@ -263,6 +267,9 @@ pub async fn collect(
             origin,
             review_state,
             review_note,
+            fix_status,
+            retest_note,
+            retested_on,
         });
     }
 
@@ -379,7 +386,7 @@ pub async fn collect(
     let mut evidence = Vec::new();
     let mut blobs = BTreeMap::new();
     for r in evidence_rows {
-        if r.2 == "screenshot" && !blobs.contains_key(&r.9) {
+        if matches!(r.2.as_str(), "screenshot" | "file") && !blobs.contains_key(&r.9) {
             let file_name = r.6.as_deref().ok_or(PackageError::Internal)?;
             if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(PackageError::Internal);
@@ -389,17 +396,27 @@ pub async fn collect(
                 .map_err(|e| {
                     eprintln!("evidence file {file_name}: {e}");
                     PackageError::Invalid(format!(
-                        "The screenshot \"{}\" is missing from the files folder.",
+                        "The file of \"{}\" is missing from the files folder.",
                         r.3
                     ))
                 })?;
             if sha256_hex(&bytes) != r.9 {
                 return Err(PackageError::Invalid(format!(
-                    "The screenshot \"{}\" no longer matches the hash recorded at upload.",
+                    "The file of \"{}\" no longer matches the hash recorded at upload.",
                     r.3
                 )));
             }
             blobs.insert(r.9.clone(), bytes);
+            // Leave room for the rest of the content, so the PM can import it.
+            let total: usize = blobs.values().map(Vec::len).sum();
+            if total > super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM {
+                return Err(PackageError::Invalid(format!(
+                    "Evidence files are too large for one package (limit about {} MB). \
+                     \"{}\" is the file that crossed it.",
+                    (super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM) / (1024 * 1024),
+                    r.3
+                )));
+            }
         }
         evidence.push(EvidenceData {
             uuid: r.1,

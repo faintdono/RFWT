@@ -10,7 +10,8 @@ use super::{
 };
 use crate::model::{
     ActivityEntry, ChecklistEntry, ChecklistTemplate, EngagementStatus, Evidence, EvidenceKind,
-    EvidenceOwner, Finding, FindingSummary, FindingTemplate, ItemStatus, OplogEntry, Severity,
+    EvidenceOwner, Finding, FindingSummary, FindingTemplate, FixStatus, ItemStatus, OplogEntry,
+    Severity,
 };
 
 #[derive(Debug, Serialize)]
@@ -253,13 +254,14 @@ pub async fn list_findings(
         String,
         String,
         String,
+        String,
         Option<String>,
         i64,
         String,
         String,
         String,
     )> = sqlx::query_as(
-        "SELECT f.id, f.title, f.severity, f.target, f.checklist_ref,
+        "SELECT f.id, f.title, f.severity, f.fix_status, f.target, f.checklist_ref,
                 (SELECT COUNT(*) FROM evidence_links l WHERE l.finding_id = f.id),
                 f.updated_at, f.cvss_vector, f.description
          FROM findings f
@@ -279,6 +281,7 @@ pub async fn list_findings(
         id,
         title,
         sev_key,
+        fix_key,
         target,
         checklist_ref,
         evidence_count,
@@ -288,6 +291,7 @@ pub async fn list_findings(
     ) in rows
     {
         let sev = Severity::from_key(&sev_key).ok_or(AppError::Internal)?;
+        let fix_status = FixStatus::from_key(&fix_key).ok_or(AppError::Internal)?;
         if let Some(want) = severity_filter
             && sev.key() != want
         {
@@ -308,6 +312,7 @@ pub async fn list_findings(
             id,
             title,
             severity: sev,
+            fix_status,
             target,
             checklist_ref,
             evidence_count,
@@ -369,6 +374,12 @@ pub async fn get_finding(
     .fetch_one(pool)
     .await?;
 
+    let (fix_status, retest_note, retested_on): (String, String, Option<String>) =
+        sqlx::query_as("SELECT fix_status, retest_note, retested_on FROM findings WHERE id = ?")
+            .bind(finding_id)
+            .fetch_one(pool)
+            .await?;
+
     #[allow(clippy::type_complexity)]
     let ev_rows: Vec<(
         i64,
@@ -416,6 +427,9 @@ pub async fn get_finding(
         id,
         title,
         severity: Severity::from_key(&severity).ok_or(AppError::Internal)?,
+        fix_status: FixStatus::from_key(&fix_status).ok_or(AppError::Internal)?,
+        retest_note,
+        retested_on,
         target,
         description,
         impact,
@@ -589,9 +603,9 @@ pub async fn add_text_evidence(
 
     let kind = EvidenceKind::from_key(&input.kind.trim().to_ascii_lowercase())
         .ok_or_else(|| AppError::invalid("Unknown evidence kind (use http or output)."))?;
-    if kind == EvidenceKind::Screenshot {
+    if kind.has_file() {
         return Err(AppError::invalid(
-            "Screenshot evidence must be uploaded as an image file.",
+            "Upload screenshots and files with POST /api/v1/engagements/{id}/findings/{finding_id}/files.",
         ));
     }
     let title = required("Title", &input.title, 300)?;
@@ -650,6 +664,60 @@ pub async fn add_text_evidence(
         created_at: saved.created_at,
         links,
     })
+}
+
+/// Stores an uploaded file as evidence on a finding, with the same rules as
+/// the web upload form.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_file_evidence(
+    pool: &SqlitePool,
+    files_dir: &std::path::Path,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    owner: EvidenceOwner,
+    title: &str,
+    original_name: &str,
+    bytes: &[u8],
+) -> Result<serde_json::Value, AppError> {
+    token.require_engagement(engagement_id)?;
+    token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
+    if files::owner_engagement(pool, owner).await? != engagement_id {
+        return Err(AppError::NotFound);
+    }
+    let (kind, saved) = files::store_upload(
+        pool,
+        files_dir,
+        engagement_id,
+        owner,
+        token.creator_user_id,
+        title,
+        original_name,
+        bytes,
+    )
+    .await?;
+    let owner_label = activity::owner_label(pool, owner).await?;
+    let summary =
+        activity::describe_evidence(kind.key(), title.trim(), &owner_label, &saved.sha256);
+    let (action, verb) = if saved.reused {
+        ("evidence.linked", "Linked existing")
+    } else {
+        ("evidence.added", "Uploaded")
+    };
+    activity::record(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        action,
+        format!("{verb} {summary}"),
+    )
+    .await?;
+    Ok(serde_json::json!({
+        "id": saved.id,
+        "kind": kind.key(),
+        "sha256": saved.sha256,
+        "reused": saved.reused,
+    }))
 }
 
 pub async fn get_checklist(

@@ -21,6 +21,24 @@ This produces:
 Copy both to the host. The server serves `target/site` itself; no separate web
 server is needed for static files.
 
+## Container
+
+```sh
+RFWT_ADMIN_USERNAME=admin RFWT_ADMIN_PASSWORD='choose-a-long-one' docker compose up -d --build
+```
+
+The database and screenshots live in the `rfwt-data` volume; back it up as
+described under Backups. The port is published on loopback only, so the TLS
+proxy below is still required. The server runs as uid 10001, so a bind mount
+used instead of the volume must be owned by that user. Building needs network access; running does
+not. For an isolated network, move the image with `docker save` and
+`docker load`.
+
+## Releases
+
+Pushing a `v*` tag builds the Linux and Windows binaries with checksums and
+attaches them to a draft release.
+
 ## Settings
 
 All settings are environment variables.
@@ -32,6 +50,7 @@ All settings are environment variables.
 | `RFWT_ADMIN_USERNAME` | (none) | First administrator, created only when the database has no users. |
 | `RFWT_ADMIN_PASSWORD` | (none) | Password for that administrator, at least 12 characters. Remove it from the environment after the first start. |
 | `RFWT_SEED_EXAMPLE` | (unset) | Set to `1` (`true`/`yes`) to idempotently seed the `OSCP-A (Example)` sample engagement on startup (or run `rfwt-server --seed-example`). |
+| `RFWT_MAX_ATTACHMENT_MB` | `50` | Largest evidence file (1 to 200). Raise the proxy limit with it. Files also travel inside engagement packages, which are limited to 512 MB in total. |
 | `LEPTOS_SITE_ADDR` | `127.0.0.1:3000` | Address the server listens on. Keep it on loopback behind the proxy. |
 | `LEPTOS_SITE_ROOT` | `target/site` | Folder with the static files. |
 
@@ -47,7 +66,7 @@ Caddy (gets and renews a certificate on its own):
 rfwt.example.internal {
     reverse_proxy 127.0.0.1:3000
     request_body {
-        max_size 12MB
+        max_size 52MB
     }
 }
 ```
@@ -61,8 +80,8 @@ server {
     ssl_certificate     /etc/ssl/rfwt/fullchain.pem;
     ssl_certificate_key /etc/ssl/rfwt/privkey.pem;
 
-    # Screenshots are limited to 10 MB by the server; allow for form overhead.
-    client_max_body_size 12m;
+    # Attachments are limited to 50 MB by default (RFWT_MAX_ATTACHMENT_MB); allow for form overhead.
+    client_max_body_size 52m;
 
     location / {
         proxy_pass http://127.0.0.1:3000;

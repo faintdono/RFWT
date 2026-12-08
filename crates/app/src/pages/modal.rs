@@ -17,13 +17,16 @@ pub fn Modal(
     open: RwSignal<bool>,
     /// Heading, also the dialog's accessible name.
     #[prop(into)]
-    title: String,
+    title: Signal<String>,
     /// Destructive confirmation: announced as an alert dialog, red edge.
     #[prop(optional)]
     danger: bool,
     /// Room for longer forms.
     #[prop(optional)]
     wide: bool,
+    /// Extra-wide dialog for full write-up forms and calculators.
+    #[prop(optional)]
+    xl: bool,
     children: Children,
 ) -> impl IntoView {
     let dialog = NodeRef::<leptos::html::Dialog>::new();
@@ -50,6 +53,7 @@ pub fn Modal(
             class="modal"
             class:modal-danger=danger
             class:modal-wide=wide
+            class:modal-xl=xl
             role=danger.then_some("alertdialog")
             aria-labelledby=labelled_by
             // Escape and close() both end here.
@@ -70,7 +74,7 @@ pub fn Modal(
             }
         >
             <div class="modal-box">
-                <h2 id=title_id class="modal-title">{title}</h2>
+                <h2 id=title_id class="modal-title">{move || title.get()}</h2>
                 <div class="modal-body">{children()}</div>
                 // Last in the DOM so a form's first field gets focus first.
                 <button type="button" class="modal-close" aria-label="Close" on:click=move |_| open.set(false)>

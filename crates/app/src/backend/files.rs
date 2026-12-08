@@ -10,6 +10,21 @@ use super::{AppError, evidence, hex};
 use crate::model::{EvidenceKind, EvidenceOwner};
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// Largest other attachment, unless `RFWT_MAX_ATTACHMENT_MB` says otherwise.
+const DEFAULT_ATTACHMENT_MB: usize = 50;
+/// Files are held in memory, and a package carries all of them.
+const MAX_ATTACHMENT_MB: usize = 200;
+
+pub fn max_attachment_bytes() -> usize {
+    std::env::var("RFWT_MAX_ATTACHMENT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_ATTACHMENT_MB)
+        .clamp(1, MAX_ATTACHMENT_MB)
+        * 1024
+        * 1024
+}
+
 pub const MAX_LOGO_BYTES: usize = 2 * 1024 * 1024;
 
 /// Identifies an allowed image type from its leading bytes. The declared
@@ -75,12 +90,82 @@ pub async fn store_screenshot(
     }
     let mime = sniff_image(bytes)
         .ok_or_else(|| AppError::invalid("Only PNG, JPEG, GIF and WebP images are accepted."))?;
+    store(
+        pool,
+        files_dir,
+        engagement_id,
+        owner,
+        user_id,
+        title,
+        original_name,
+        bytes,
+        EvidenceKind::Screenshot,
+        mime,
+    )
+    .await
+}
+
+/// Stores any uploaded file: an image within the screenshot limit becomes a
+/// screenshot, everything else a file that is only ever offered as a download.
+/// Same authorization duty on the caller as [`store_screenshot`].
+#[allow(clippy::too_many_arguments)]
+pub async fn store_upload(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    owner: EvidenceOwner,
+    user_id: i64,
+    title: &str,
+    original_name: &str,
+    bytes: &[u8],
+) -> Result<(EvidenceKind, evidence::Saved), AppError> {
+    if bytes.is_empty() {
+        return Err(AppError::invalid("Choose a file to upload."));
+    }
+    let max = max_attachment_bytes();
+    if bytes.len() > max {
+        return Err(AppError::invalid(format!(
+            "File is larger than {} MB.",
+            max / (1024 * 1024)
+        )));
+    }
+    let (kind, mime) = match sniff_image(bytes) {
+        Some(mime) if bytes.len() <= MAX_UPLOAD_BYTES => (EvidenceKind::Screenshot, mime),
+        _ => (EvidenceKind::File, "application/octet-stream"),
+    };
+    let saved = store(
+        pool,
+        files_dir,
+        engagement_id,
+        owner,
+        user_id,
+        title,
+        original_name,
+        bytes,
+        kind,
+        mime,
+    )
+    .await?;
+    Ok((kind, saved))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    owner: EvidenceOwner,
+    user_id: i64,
+    title: &str,
+    original_name: &str,
+    bytes: &[u8],
+    kind: EvidenceKind,
+    mime: &str,
+) -> Result<evidence::Saved, AppError> {
     let title = super::required("Title", title, 300)?;
 
     let digest = sha256_hex(bytes);
-    if let Some((id, created_at)) =
-        evidence::find_same(pool, engagement_id, EvidenceKind::Screenshot, &digest).await?
-    {
+    if let Some((id, created_at)) = evidence::find_same(pool, engagement_id, kind, &digest).await? {
         evidence::link(pool, id, owner, user_id).await?;
         return Ok(evidence::Saved {
             id,
@@ -98,6 +183,7 @@ pub async fn store_screenshot(
         pool,
         engagement_id,
         owner,
+        kind,
         &title,
         &file_name,
         &display_name(original_name),

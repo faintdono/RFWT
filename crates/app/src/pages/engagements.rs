@@ -5,7 +5,7 @@ use leptos_meta::Title;
 
 use super::{
     Avatar, EngagementContext, Loading, ProgressMeter, RoleTag, SeverityStrip, StatusTag,
-    error_view, form_status, use_id, with_id,
+    error_view, form_status, modal::Modal, ok_version, use_id, with_id,
 };
 use crate::{
     api::*,
@@ -20,8 +20,18 @@ use crate::{
 pub fn EngagementsPage() -> impl IntoView {
     let user = expect_context::<CurrentUser>();
     let create = ServerAction::<CreateEngagement>::new();
-    let list = Resource::new(move || create.version().get(), |_| list_engagements());
+    let refresh = RwSignal::new(0usize);
+    let c_ok = ok_version(create);
+    Effect::new(move |prev: Option<usize>| {
+        let cur = c_ok.get();
+        if prev.is_some_and(|p| cur > p) {
+            refresh.update(|n| *n += 1);
+        }
+        cur
+    });
+    let list = Resource::new(move || refresh.get(), |_| list_engagements());
     let is_admin = user.is_admin;
+    let new_open = RwSignal::new(false);
 
     view! {
         <Title text="Engagements | RFWT"/>
@@ -54,6 +64,20 @@ pub fn EngagementsPage() -> impl IntoView {
                     })}
                 </Suspense>
             </div>
+            {is_admin.then(|| {
+                view! {
+                    <div class="page-actions">
+                        <button
+                            type="button"
+                            class="btn primary"
+                            aria-haspopup="dialog"
+                            on:click=move |_| new_open.set(true)
+                        >
+                            "New engagement"
+                        </button>
+                    </div>
+                }
+            })}
         </header>
         <Suspense fallback=Loading>
             {move || Suspend::new(async move {
@@ -65,11 +89,23 @@ pub fn EngagementsPage() -> impl IntoView {
                                 <h2>"No engagements yet"</h2>
                                 <p class="muted">
                                     {if is_admin {
-                                        "Create the first engagement below. You become its PM."
+                                        "Create the first engagement to start tracking findings and evidence. You become its PM."
                                     } else {
                                         "Engagements you are added to appear here. Ask your PM or an administrator."
                                     }}
                                 </p>
+                                {is_admin.then(|| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="btn"
+                                            aria-haspopup="dialog"
+                                            on:click=move |_| new_open.set(true)
+                                        >
+                                            "New engagement"
+                                        </button>
+                                    }
+                                })}
                             </div>
                         }
                             .into_any()
@@ -124,16 +160,35 @@ pub fn EngagementsPage() -> impl IntoView {
                 }
             })}
         </Suspense>
-        {is_admin.then(|| view! { <NewEngagement action=create/> })}
+        {is_admin.then(|| view! { <NewEngagement action=create open=new_open/> })}
     }
 }
 
 #[component]
-fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
+fn NewEngagement(action: ServerAction<CreateEngagement>, open: RwSignal<bool>) -> impl IntoView {
     let templates = Resource::new(|| (), |_| list_checklist_templates());
     let field_defs = Resource::new(|| (), |_| list_engagement_field_defs());
     let custom_values = RwSignal::new(std::collections::HashMap::<i64, String>::new());
     let chosen = RwSignal::new(Vec::<i64>::new());
+    let form = NodeRef::<leptos::html::Form>::new();
+    let show_status = RwSignal::new(false);
+    let reset_form = move || {
+        if let Some(f) = form.get_untracked() {
+            f.reset();
+        }
+        chosen.set(Vec::new());
+        custom_values.set(std::collections::HashMap::new());
+        show_status.set(false);
+    };
+    let done = ok_version(action);
+    Effect::new(move |prev: Option<usize>| {
+        let v = done.get();
+        if prev.is_some_and(|p| v > p) {
+            open.set(false);
+            reset_form();
+        }
+        v
+    });
     let toggle = move |id: i64| {
         chosen.update(|ids| {
             if let Some(i) = ids.iter().position(|x| *x == id) {
@@ -145,13 +200,17 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
     };
 
     view! {
-        <details class="panel new-engagement">
-            <summary class="btn primary">"New engagement"</summary>
-            <ActionForm action=action>
+        <Modal open=open title="New engagement" wide=true>
+            <ActionForm
+                action=action
+                node_ref=form
+                attr:class="new-engagement"
+                on:submit=move |_| show_status.set(true)
+            >
                 <div class="form-grid">
                     <div class="field">
                         <label for="ne-name">"Name"</label>
-                        <input id="ne-name" name="name" required maxlength="200" autocomplete="off"/>
+                        <input id="ne-name" name="name" autofocus required maxlength="200" autocomplete="off"/>
                     </div>
                     <div class="field">
                         <label for="ne-client">"Client"</label>
@@ -296,17 +355,29 @@ fn NewEngagement(action: ServerAction<CreateEngagement>) -> impl IntoView {
                         })}
                     </Suspense>
                 </fieldset>
-                {form_status(action.value(), None)}
-                <button
-                    class="btn primary"
-                    type="submit"
-                    disabled=move || action.pending().get()
-                    aria-busy=move || action.pending().get().to_string()
-                >
-                    {move || if action.pending().get() { "Creating…" } else { "Create engagement" }}
-                </button>
+                {move || show_status.get().then(|| form_status(action.value(), None))}
+                <div class="modal-actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        on:click=move |_| {
+                            reset_form();
+                            open.set(false);
+                        }
+                    >
+                        "Cancel"
+                    </button>
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || action.pending().get()
+                        aria-busy=move || action.pending().get().to_string()
+                    >
+                        {move || if action.pending().get() { "Creating…" } else { "Create engagement" }}
+                    </button>
+                </div>
             </ActionForm>
-        </details>
+        </Modal>
     }
 }
 
@@ -989,7 +1060,7 @@ pub fn OverviewPage() -> impl IntoView {
                                                                 <span class="recent-text">
                                                                     <span class="recent-actor">{a.actor}</span>
                                                                     " "
-                                                                    {a.summary}
+                                                                    {a.summary.lines().next().unwrap_or_default().to_owned()}
                                                                 </span>
                                                             </li>
                                                         }
@@ -1278,6 +1349,7 @@ pub(super) fn EngagementForm(
     /// Name gets focus when the dialog holding the form opens.
     #[prop(optional)]
     autofocus: bool,
+    #[prop(optional)] cancel: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let e = engagement;
     let initial: std::collections::HashMap<i64, String> = e
@@ -1285,9 +1357,25 @@ pub(super) fn EngagementForm(
         .iter()
         .map(|f| (f.field_id, f.value.clone()))
         .collect();
+    let initial_stored = StoredValue::new(initial.clone());
     let custom_values = RwSignal::new(initial);
+    let form = NodeRef::<leptos::html::Form>::new();
+    let show_status = RwSignal::new(false);
+    if let Some(cancel) = cancel {
+        Effect::new(move |prev: Option<bool>| {
+            let is_open = cancel.get();
+            if prev == Some(true) && !is_open {
+                if let Some(f) = form.get_untracked() {
+                    f.reset();
+                }
+                custom_values.set(initial_stored.get_value());
+                show_status.set(false);
+            }
+            is_open
+        });
+    }
     view! {
-            <ActionForm action=action>
+            <ActionForm action=action node_ref=form on:submit=move |_| show_status.set(true)>
                 <input type="hidden" name="id" value=e.id/>
                 <input
                     type="hidden"
@@ -1341,15 +1429,24 @@ pub(super) fn EngagementForm(
                         .map(|f| render_custom_field_input("ee-cf", f, custom_values))
                         .collect_view()}
                 </div>
-                {form_status(action.value(), Some("Saved."))}
-                <button
-                    class="btn primary"
-                    type="submit"
-                    disabled=move || action.pending().get()
-                    aria-busy=move || action.pending().get().to_string()
-                >
-                    {move || if action.pending().get() { "Saving…" } else { "Save changes" }}
-                </button>
+                {move || show_status.get().then(|| form_status(action.value(), None))}
+                <div class="modal-actions">
+                    {cancel.map(|cancel| {
+                        view! {
+                            <button type="button" class="btn" on:click=move |_| cancel.set(false)>
+                                "Cancel"
+                            </button>
+                        }
+                    })}
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || action.pending().get()
+                        aria-busy=move || action.pending().get().to_string()
+                    >
+                        {move || if action.pending().get() { "Saving…" } else { "Save changes" }}
+                    </button>
+                </div>
             </ActionForm>
     }
 }

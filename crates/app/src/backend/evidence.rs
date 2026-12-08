@@ -95,12 +95,13 @@ pub async fn add_text(
     })
 }
 
-/// Records a stored screenshot and links it to `owner`.
+/// Records a stored file and links it to `owner`.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_file(
     pool: &SqlitePool,
     engagement_id: i64,
     owner: EvidenceOwner,
+    kind: EvidenceKind,
     title: &str,
     file_name: &str,
     original_name: &str,
@@ -111,9 +112,10 @@ pub async fn add_file(
     let mut tx = pool.begin().await?;
     let (id, created_at): (i64, String) = sqlx::query_as(
         "INSERT INTO evidence (engagement_id, kind, title, file_name, original_name, mime, sha256, created_by)
-         VALUES (?, 'screenshot', ?, ?, ?, ?, ?, ?) RETURNING id, created_at",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, created_at",
     )
     .bind(engagement_id)
+    .bind(kind.key())
     .bind(title)
     .bind(file_name)
     .bind(original_name)
@@ -390,6 +392,25 @@ mod tests {
         .await
         .unwrap();
         (pool, user, engagement, finding, item)
+    }
+
+    #[tokio::test]
+    async fn deleting_a_file_hands_back_its_name_for_removal() {
+        let (pool, user, e, finding, _) = setup().await;
+        let owner = EvidenceOwner::Finding(finding);
+        let kind = EvidenceKind::File;
+        let a = add_file(&pool, e, owner, kind, "A", "aa", "a.pcap", "x", "1", user)
+            .await
+            .unwrap();
+        add_file(&pool, e, owner, kind, "B", "bb", "b.pcap", "x", "2", user)
+            .await
+            .unwrap();
+        assert_eq!(delete(&pool, e, a.id).await.unwrap().as_deref(), Some("aa"));
+        sqlx::query("DELETE FROM evidence_links")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(prune(&pool, e).await.unwrap(), ["bb"]);
     }
 
     #[tokio::test]

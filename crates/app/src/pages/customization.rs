@@ -5,7 +5,9 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::hooks::use_query_map;
 
-use super::{ConfirmDelete, Loading, error_view, form_status, modal::Modal, ok_version};
+use super::{
+    ConfirmDelete, Loading, action_error, error_view, form_status, modal::Modal, ok_version,
+};
 use crate::{BrandContext, api::*, model::EngagementFieldType};
 
 const STANDARD_FIELDS: &[(&str, &str, &str, &str)] = &[
@@ -66,17 +68,27 @@ pub fn CustomizationPage() -> impl IntoView {
     let create_field = ServerAction::<CreateEngagementFieldDef>::new();
     let delete_field = ServerAction::<DeleteEngagementFieldDef>::new();
 
-    // Refresh the shared BrandContext whenever brand name or logo changes.
+    // Refresh the shared BrandContext whenever brand name or logo changes successfully.
+    let (un_ok, rl_ok) = (ok_version(update_name), ok_version(remove_logo));
     Effect::new(move |prev: Option<(usize, usize)>| {
-        let cur = (update_name.version().get(), remove_logo.version().get());
-        if prev.is_some_and(|p| p != cur) {
+        let cur = (un_ok.get(), rl_ok.get());
+        if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1) {
             brand_ctx.refresh.update(|n| *n += 1);
         }
         cur
     });
 
+    let fields_refresh = RwSignal::new(0usize);
+    let (cf_ok, df_ok) = (ok_version(create_field), ok_version(delete_field));
+    Effect::new(move |prev: Option<(usize, usize)>| {
+        let cur = (cf_ok.get(), df_ok.get());
+        if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1) {
+            fields_refresh.update(|n| *n += 1);
+        }
+        cur
+    });
     let fields = Resource::new(
-        move || (create_field.version().get(), delete_field.version().get()),
+        move || fields_refresh.get(),
         |_| list_engagement_field_defs(),
     );
 
@@ -115,6 +127,9 @@ pub fn CustomizationPage() -> impl IntoView {
 
             {move || {
                 let code = query.with(|q| q.get("logo").unwrap_or_default());
+                if code == "ok" && matches!(remove_logo.value().get(), Some(Ok(()))) {
+                    return None;
+                }
                 logo_upload_banner(&code).map(|(is_err, msg)| {
                     if is_err {
                         view! { <p class="form-error" role="alert">{msg}</p> }.into_any()
@@ -185,16 +200,28 @@ pub fn CustomizationPage() -> impl IntoView {
 
                                 {has_logo.then(|| {
                                     view! {
-                                        <ActionForm action=remove_logo>
-                                            <button
-                                                type="submit"
-                                                class="btn danger-quiet small"
-                                                disabled=move || remove_logo.pending().get()
-                                                aria-busy=move || remove_logo.pending().get().to_string()
+                                        <div class="form-actions">
+                                            <ConfirmDelete
+                                                label="Remove logo"
+                                                aria_label="Remove company logo"
+                                                close_on=ok_version(remove_logo)
+                                                error=action_error(remove_logo)
                                             >
-                                                {move || if remove_logo.pending().get() { "Removing…" } else { "Remove logo" }}
-                                            </button>
-                                        </ActionForm>
+                                                <ActionForm action=remove_logo>
+                                                    <p class="muted">
+                                                        "Restores the default RFWT mark in the sidebar and sign-in page."
+                                                    </p>
+                                                    <button
+                                                        type="submit"
+                                                        class="btn danger"
+                                                        disabled=move || remove_logo.pending().get()
+                                                        aria-busy=move || remove_logo.pending().get().to_string()
+                                                    >
+                                                        {move || if remove_logo.pending().get() { "Removing…" } else { "Remove logo" }}
+                                                    </button>
+                                                </ActionForm>
+                                            </ConfirmDelete>
+                                        </div>
                                     }
                                 })}
 
@@ -221,7 +248,11 @@ pub fn CustomizationPage() -> impl IntoView {
                                     </div>
                                     {form_status(update_name.value(), Some("Organization name saved."))}
                                 </ActionForm>
-                                {form_status(remove_logo.value(), Some("Logo removed."))}
+                                {move || {
+                                    matches!(remove_logo.value().get(), Some(Ok(()))).then(|| {
+                                        view! { <p class="form-ok" role="status">"Logo removed."</p> }
+                                    })
+                                }}
                             </div>
                         </div>
                     }
@@ -288,7 +319,11 @@ pub fn CustomizationPage() -> impl IntoView {
                     "Add field"
                 </button>
             </div>
-            {form_status(delete_field.value(), Some("Field deleted."))}
+            {move || {
+                matches!(delete_field.value().get(), Some(Ok(()))).then(|| {
+                    view! { <p class="form-ok" role="status">"Field deleted."</p> }
+                })
+            }}
             <Transition fallback=Loading>
                 {move || Suspend::new(async move {
                     match fields.await {
@@ -299,6 +334,14 @@ pub fn CustomizationPage() -> impl IntoView {
                                 <p class="muted">
                                     "Add fields such as engagement code, Jira ticket, Slack channel, or client contact."
                                 </p>
+                                <button
+                                    type="button"
+                                    class="btn"
+                                    aria-haspopup="dialog"
+                                    on:click=move |_| add_open.set(true)
+                                >
+                                    "Add field"
+                                </button>
                             </div>
                         }.into_any(),
                         Ok(list) => view! {
@@ -337,7 +380,12 @@ pub fn CustomizationPage() -> impl IntoView {
                                                             }}
                                                         </td>
                                                         <td class="row-actions">
-                                                            <ConfirmDelete label="Delete" aria_label=del_label close_on=ok_version(delete_field)>
+                                                            <ConfirmDelete
+                                                                label="Delete"
+                                                                aria_label=del_label
+                                                                close_on=ok_version(delete_field)
+                                                                error=action_error(delete_field)
+                                                            >
                                                                 <ActionForm action=delete_field>
                                                                     <input type="hidden" name="field_id" value=fid/>
                                                                     <p class="help">

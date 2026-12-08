@@ -1,9 +1,11 @@
 //! Administrators' checklist templates: list, build on the page, import CSV, export.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use leptos::{html, prelude::*};
 use leptos_meta::Title;
 
-use super::{ConfirmDelete, Loading, err_text, error_view, form_status, ok_version};
+use super::{ConfirmDelete, Loading, action_error, err_text, error_view, ok_version};
 use crate::{
     api::*,
     model::{
@@ -11,6 +13,21 @@ use crate::{
         validate_checklist,
     },
 };
+
+static NEXT_ROW_UID: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Clone, PartialEq, Eq)]
+struct BuilderRow {
+    uid: usize,
+    item: TemplateItem,
+}
+
+fn mk_row(item: TemplateItem) -> BuilderRow {
+    BuilderRow {
+        uid: NEXT_ROW_UID.fetch_add(1, Ordering::Relaxed),
+        item,
+    }
+}
 
 /// Example file offered for download, so the expected columns are obvious.
 const CSV_EXAMPLE: &str = "ref,category,title\r\nWEB-01,Authentication,Login form rejects default credentials\r\nWEB-02,Session management,Session cookie has Secure and HttpOnly flags\r\n";
@@ -43,144 +60,249 @@ async fn read_picked_file(input: leptos::web_sys::HtmlInputElement) -> Result<St
 pub fn ChecklistsPage() -> impl IntoView {
     let save = ServerAction::<SaveChecklistTemplate>::new();
     let delete = ServerAction::<DeleteChecklistTemplate>::new();
-    let templates = Resource::new(
-        move || (save.version().get(), delete.version().get()),
-        |_| list_checklist_templates(),
-    );
-    // The builder's state lives here so Edit in the list can load into it.
+    let refresh = RwSignal::new(0usize);
+    let (s_ok, d_ok) = (ok_version(save), ok_version(delete));
+    Effect::new(move |prev: Option<(usize, usize)>| {
+        let cur = (s_ok.get(), d_ok.get());
+        if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1) {
+            refresh.update(|n| *n += 1);
+        }
+        cur
+    });
+    let templates = Resource::new(move || refresh.get(), |_| list_checklist_templates());
+
+    // The builder's state lives here so header "New checklist" and row "Edit" can swap into it.
+    let builder_open = RwSignal::new(false);
     let editing = RwSignal::new(None::<ChecklistTemplate>);
-    let rows = RwSignal::new(vec![TemplateItem::default()]);
+    let rows = RwSignal::new(vec![mk_row(TemplateItem::default())]);
     let load_error = RwSignal::new(None::<String>);
+    let loading_template = RwSignal::new(false);
+    let load_seq = RwSignal::new(0usize);
+    let show_save_ok = RwSignal::new(false);
+
+    let start_new = move || {
+        load_seq.update(|s| *s = s.wrapping_add(1));
+        loading_template.set(false);
+        load_error.set(None);
+        show_save_ok.set(false);
+        editing.set(None);
+        rows.set(vec![mk_row(TemplateItem::default())]);
+        builder_open.set(true);
+    };
 
     let start_edit = move |t: ChecklistTemplate| {
+        let seq = load_seq.get_untracked().wrapping_add(1);
+        load_seq.set(seq);
         load_error.set(None);
+        show_save_ok.set(false);
+        loading_template.set(true);
+        rows.set(Vec::new());
         let tid = t.id;
         editing.set(Some(t));
+        builder_open.set(true);
         leptos::task::spawn_local(async move {
-            match get_checklist_template(tid).await {
-                Ok(items) => rows.set(items),
+            let res = get_checklist_template(tid).await;
+            if load_seq.get_untracked() != seq {
+                return;
+            }
+            loading_template.set(false);
+            match res {
+                Ok(items) => {
+                    let loaded = if items.is_empty() {
+                        vec![mk_row(TemplateItem::default())]
+                    } else {
+                        items.into_iter().map(mk_row).collect()
+                    };
+                    rows.set(loaded);
+                }
                 Err(e) => load_error.set(Some(err_text(&e))),
             }
         });
-        if let Some(el) = document().get_element_by_id("builder-h") {
-            el.scroll_into_view();
-        }
-        // Editing starts in the first field of the builder.
-        if let Some(el) = document().get_element_by_id("cl-name") {
-            use leptos::wasm_bindgen::JsCast;
-            if let Ok(el) = el.dyn_into::<leptos::web_sys::HtmlElement>() {
-                let _ = el.focus();
-            }
-        }
     };
+
+    let close_builder = move || {
+        load_seq.update(|s| *s = s.wrapping_add(1));
+        loading_template.set(false);
+        builder_open.set(false);
+        editing.set(None);
+        load_error.set(None);
+        rows.set(vec![mk_row(TemplateItem::default())]);
+    };
+
+    Effect::new(move |prev: Option<usize>| {
+        let v = s_ok.get();
+        if prev.is_some_and(|p| v > p) {
+            show_save_ok.set(true);
+            close_builder();
+        }
+        v
+    });
 
     view! {
         <Title text="Checklists | RFWT"/>
-        // Transition, not Suspense: keep the page on screen while it refreshes.
-        <Transition fallback=Loading>
-            {move || Suspend::new(async move {
-                match templates.await {
-                    Err(e) => error_view(e),
-                    Ok(list) if list.is_empty() => {
-                        view! {
-                            <header class="page-header">
-                                <div class="page-title">
-                                    <h1>"Checklists"</h1>
-                                    <p class="page-meta">"No checklists yet"</p>
-                                </div>
-                            </header>
-                            <p class="muted templates-intro">
-                                "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
-                            </p>
-                            {form_status(delete.value(), None)}
-                            <div class="empty">
-                                <h2>"No checklists yet"</h2>
-                                <p class="muted">"Build one below, or import a CSV with ref, category and title columns."</p>
-                            </div>
-                        }
-                            .into_any()
-                    }
-                    Ok(list) => {
-                        let list_total = list.len();
-                        let items_total: i64 = list.iter().map(|t| t.item_count).sum();
-                        view! {
-                            <header class="page-header">
-                                <div class="page-title">
-                                    <h1>"Checklists"</h1>
-                                    <p class="page-meta">
-                                        <span class="num">{list_total}</span>
-                                        {if list_total == 1 { " checklist · " } else { " checklists · " }}
-                                        <span class="num">{items_total}</span>
-                                        {if items_total == 1 { " item" } else { " items" }}
-                                    </p>
-                                </div>
-                            </header>
-                            <p class="muted templates-intro">
-                                "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
-                            </p>
-                            {form_status(delete.value(), None)}
-                            <div class="table-wrap templates-table" tabindex="0" role="region" aria-label="Checklists">
-                                <table class="data-table">
-                                    <thead>
-                                        <tr>
-                                            <th scope="col">"Checklist"</th>
-                                            <th scope="col">"Engagement type"</th>
-                                            <th scope="col" class="num">"Items"</th>
-                                            <th scope="col"><span class="visually-hidden">"Actions"</span></th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {list
-                                            .into_iter()
-                                            .map(|t| {
-                                                let tid = t.id;
-                                                let for_edit = t.clone();
-                                                let delete_label = format!("Delete {}", t.name);
-                                                view! {
+        <Show
+            when=move || builder_open.get()
+            fallback=move || {
+                view! {
+                    // Transition, not Suspense: keep the page on screen while it refreshes.
+                    <Transition fallback=Loading>
+                        {move || Suspend::new(async move {
+                            match templates.await {
+                                Err(e) => error_view(e),
+                                Ok(list) if list.is_empty() => {
+                                    view! {
+                                        <header class="page-header">
+                                            <div class="page-title">
+                                                <h1>"Checklists"</h1>
+                                                <p class="page-meta">"No checklists yet"</p>
+                                            </div>
+                                            <div class="page-actions">
+                                                <button
+                                                    type="button"
+                                                    class="btn primary"
+                                                    on:click=move |_| start_new()
+                                                >
+                                                    "New checklist"
+                                                </button>
+                                            </div>
+                                        </header>
+                                        <p class="muted templates-intro">
+                                            "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
+                                        </p>
+                                        {move || show_save_ok.get().then(|| view! { <p class="form-ok" role="status">"Checklist saved."</p> })}
+                                        <div class="empty">
+                                            <h2>"No checklists yet"</h2>
+                                            <p class="muted">
+                                                "Create a checklist in the builder, or import a CSV with ref, category and title columns."
+                                            </p>
+                                            <button
+                                                type="button"
+                                                class="btn"
+                                                on:click=move |_| start_new()
+                                            >
+                                                "New checklist"
+                                            </button>
+                                        </div>
+                                    }
+                                        .into_any()
+                                }
+                                Ok(list) => {
+                                    let list_total = list.len();
+                                    let items_total: i64 = list.iter().map(|t| t.item_count).sum();
+                                    view! {
+                                        <header class="page-header">
+                                            <div class="page-title">
+                                                <h1>"Checklists"</h1>
+                                                <p class="page-meta">
+                                                    <span class="num">{list_total}</span>
+                                                    {if list_total == 1 { " checklist · " } else { " checklists · " }}
+                                                    <span class="num">{items_total}</span>
+                                                    {if items_total == 1 { " item" } else { " items" }}
+                                                </p>
+                                            </div>
+                                            <div class="page-actions">
+                                                <button
+                                                    type="button"
+                                                    class="btn primary"
+                                                    on:click=move |_| start_new()
+                                                >
+                                                    "New checklist"
+                                                </button>
+                                            </div>
+                                        </header>
+                                        <p class="muted templates-intro">
+                                            "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
+                                        </p>
+                                        {move || show_save_ok.get().then(|| view! { <p class="form-ok" role="status">"Checklist saved."</p> })}
+                                        <div class="table-wrap templates-table" tabindex="0" role="region" aria-label="Checklists">
+                                            <table class="data-table">
+                                                <thead>
                                                     <tr>
-                                                        <th scope="row" class="template-title-cell">{t.name.clone()}</th>
-                                                        <td data-label="Type">{t.engagement_type.clone()}</td>
-                                                        <td class="mono num" data-label="Items">{t.item_count}</td>
-                                                        <td class="row-actions">
-                                                            <button
-                                                                type="button"
-                                                                class="btn small"
-                                                                on:click=move |_| start_edit(for_edit.clone())
-                                                            >
-                                                                "Edit"
-                                                            </button>
-                                                            <a class="btn small" href=format!("/checklists/{tid}/csv") download="">
-                                                                "Export CSV"
-                                                            </a>
-                                                            <ConfirmDelete label="Delete" aria_label=delete_label close_on=ok_version(delete)>
-                                                                <ActionForm action=delete>
-                                                                    <input type="hidden" name="template_id" value=tid/>
-                                                                    <p class="help">"Engagements using it keep their items."</p>
-                                                                    <button
-                                                                        class="btn danger small"
-                                                                        type="submit"
-                                                                        disabled=move || delete.pending().get()
-                                                                        aria-busy=move || delete.pending().get().to_string()
-                                                                    >
-                                                                        {move || if delete.pending().get() { "Deleting…" } else { "Delete checklist" }}
-                                                                    </button>
-                                                                </ActionForm>
-                                                            </ConfirmDelete>
-                                                        </td>
+                                                        <th scope="col">"Checklist"</th>
+                                                        <th scope="col">"Engagement type"</th>
+                                                        <th scope="col" class="num">"Items"</th>
+                                                        <th scope="col"><span class="visually-hidden">"Actions"</span></th>
                                                     </tr>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </tbody>
-                                </table>
-                            </div>
-                        }
-                            .into_any()
-                    }
+                                                </thead>
+                                                <tbody>
+                                                    {list
+                                                        .into_iter()
+                                                        .map(|t| {
+                                                            let tid = t.id;
+                                                            let for_edit = t.clone();
+                                                            let delete_label = format!("Delete {}", t.name);
+                                                            view! {
+                                                                <tr>
+                                                                    <th scope="row" class="template-title-cell">{t.name.clone()}</th>
+                                                                    <td data-label="Type">{t.engagement_type.clone()}</td>
+                                                                    <td class="mono num" data-label="Items">{t.item_count}</td>
+                                                                    <td class="row-actions">
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn small"
+                                                                            on:click=move |_| start_edit(for_edit.clone())
+                                                                        >
+                                                                            "Edit"
+                                                                        </button>
+                                                                        <a class="btn small" href=format!("/checklists/{tid}/csv") download="">
+                                                                            "Export CSV"
+                                                                        </a>
+                                                                        <ConfirmDelete
+                                                                            label="Delete"
+                                                                            aria_label=delete_label
+                                                                            close_on=ok_version(delete)
+                                                                            error=action_error(delete)
+                                                                        >
+                                                                            <ActionForm action=delete>
+                                                                                <input type="hidden" name="template_id" value=tid/>
+                                                                                <p class="help">"Engagements using it keep their items."</p>
+                                                                                <button
+                                                                                    class="btn danger small"
+                                                                                    type="submit"
+                                                                                    disabled=move || delete.pending().get()
+                                                                                    aria-busy=move || delete.pending().get().to_string()
+                                                                                >
+                                                                                    {move || if delete.pending().get() { "Deleting…" } else { "Delete checklist" }}
+                                                                                </button>
+                                                                            </ActionForm>
+                                                                        </ConfirmDelete>
+                                                                    </td>
+                                                                </tr>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    }
+                                        .into_any()
+                                }
+                            }
+                        })}
+                    </Transition>
                 }
-            })}
-        </Transition>
-        <Builder save=save editing=editing rows=rows load_error=load_error/>
+            }
+        >
+            <header class="page-header">
+                <div class="page-title">
+                    <h1>"Checklists"</h1>
+                    <p class="page-meta">
+                        {move || match editing.get() {
+                            Some(t) => format!("Editing {}", t.name),
+                            None => "New checklist".to_owned(),
+                        }}
+                    </p>
+                </div>
+            </header>
+            <Builder
+                save=save
+                editing=editing
+                rows=rows
+                load_error=load_error
+                loading=loading_template
+                on_cancel=Callback::new(move |_| close_builder())
+            />
+        </Show>
     }
 }
 
@@ -188,17 +310,28 @@ pub fn ChecklistsPage() -> impl IntoView {
 fn Builder(
     save: ServerAction<SaveChecklistTemplate>,
     editing: RwSignal<Option<ChecklistTemplate>>,
-    rows: RwSignal<Vec<TemplateItem>>,
+    rows: RwSignal<Vec<BuilderRow>>,
     load_error: RwSignal<Option<String>>,
+    loading: RwSignal<bool>,
+    on_cancel: Callback<()>,
 ) -> impl IntoView {
     let name = RwSignal::new(String::new());
     let kind = RwSignal::new(String::new());
+    let name_input = NodeRef::<html::Input>::new();
     let file_input = NodeRef::<html::Input>::new();
     let import_note = RwSignal::new(None::<Result<String, String>>);
     // True while the picked file is read and parsed.
     let importing = RwSignal::new(false);
     // Validation shows once the user tries to save, not on a fresh form.
     let attempted = RwSignal::new(false);
+    let submitted_here = RwSignal::new(false);
+    let save_err = action_error(save);
+
+    Effect::new(move |_| {
+        if let Some(el) = name_input.get() {
+            let _ = el.focus();
+        }
+    });
 
     // Loading a template for editing fills the name and type too.
     Effect::new(move |_| {
@@ -209,25 +342,10 @@ fn Builder(
         }
     });
 
-    let reset = move || {
-        attempted.set(false);
-        editing.set(None);
-        name.set(String::new());
-        kind.set(String::new());
-        rows.set(vec![TemplateItem::default()]);
-        import_note.set(None);
-        load_error.set(None);
-    };
-    // After a successful save, start a fresh checklist.
-    Effect::new(move |prev: Option<usize>| {
-        let v = save.version().get();
-        if prev.is_some_and(|p| p != v) && matches!(save.value().get_untracked(), Some(Ok(_))) {
-            reset();
-        }
-        v
-    });
-
     let import = move |_| {
+        if loading.get_untracked() {
+            return;
+        }
         let Some(input) = file_input.get() else {
             return;
         };
@@ -236,7 +354,7 @@ fn Builder(
             let result = read_picked_file(input.clone()).await.and_then(|text| {
                 parse_checklist_csv(&text).map(|items| {
                     let n = items.len();
-                    rows.set(items);
+                    rows.set(items.into_iter().map(mk_row).collect());
                     format!(
                         "Imported {}. Review them below, then save.",
                         item_count(n as i64)
@@ -249,207 +367,245 @@ fn Builder(
         });
     };
 
-    let problem = move || rows.with(|r| validate_checklist(r).err());
-    // Rows keyed by position and content, so edits and removals re-render cleanly.
-    let indexed_rows = move || rows.get().into_iter().enumerate().collect::<Vec<_>>();
-    let submit = move |_| {
-        attempted.set(true);
-        if problem().is_some() {
+    let trimmed_items = move || {
+        rows.with(|r| {
+            r.iter()
+                .map(|entry| TemplateItem {
+                    item_ref: entry.item.item_ref.trim().to_owned(),
+                    category: entry.item.category.trim().to_owned(),
+                    title: entry.item.title.trim().to_owned(),
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let problem = move || validate_checklist(&trimmed_items()).err();
+    let on_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if loading.get_untracked() {
             return;
         }
+        attempted.set(true);
+        let items = trimmed_items();
+        if validate_checklist(&items).is_err() {
+            return;
+        }
+        submitted_here.set(true);
         save.dispatch(SaveChecklistTemplate {
             template_id: editing.get_untracked().map(|t| t.id),
             name: name.get_untracked(),
             engagement_type: kind.get_untracked(),
-            csv: rows.with_untracked(|r| checklist_to_csv(r)),
+            csv: checklist_to_csv(&items),
         });
     };
 
     view! {
-        <section class="section panel-static builder" aria-labelledby="builder-h">
-            <div class="builder-head">
-                <h2 id="builder-h">
-                    {move || match editing.get() {
-                        Some(t) => format!("Edit {}", t.name),
-                        None => "New checklist".to_owned(),
-                    }}
-                </h2>
-                <Show when=move || editing.get().is_some()>
-                    <button type="button" class="btn small" on:click=move |_| reset()>
-                        "Cancel editing"
+        <section class="panel-static" aria-labelledby="builder-h">
+            <form class="builder" on:submit=on_submit>
+                <div class="builder-head">
+                    <h2 id="builder-h">
+                        {move || match editing.get() {
+                            Some(t) => format!("Edit {}", t.name),
+                            None => "New checklist".to_owned(),
+                        }}
+                    </h2>
+                    <button type="button" class="btn small" on:click=move |_| on_cancel.run(())>
+                        "Cancel"
                     </button>
-                </Show>
-            </div>
-            {move || load_error.get().map(|e| view! { <p class="form-error" role="alert">{e}</p> })}
+                </div>
+                {move || load_error.get().map(|e| view! { <p class="form-error" role="alert">{e}</p> })}
 
-            <div class="form-grid">
-                <div class="field">
-                    <label for="cl-name">"Checklist name"</label>
-                    <input
-                        id="cl-name"
-                        maxlength="120"
-                        placeholder="Internal web methodology…"
-                        prop:value=move || name.get()
-                        on:input=move |ev| name.set(event_target_value(&ev))
-                    />
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="cl-name">"Checklist name"</label>
+                        <input
+                            id="cl-name"
+                            node_ref=name_input
+                            required
+                            maxlength="120"
+                            placeholder="Internal web methodology…"
+                            prop:value=move || name.get()
+                            on:input=move |ev| name.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <div class="field">
+                        <label for="cl-type">"Engagement type"</label>
+                        <input
+                            id="cl-type"
+                            required
+                            maxlength="100"
+                            placeholder="Web application…"
+                            prop:value=move || kind.get()
+                            on:input=move |ev| kind.set(event_target_value(&ev))
+                        />
+                    </div>
                 </div>
-                <div class="field">
-                    <label for="cl-type">"Engagement type"</label>
-                    <input
-                        id="cl-type"
-                        maxlength="100"
-                        placeholder="Web application…"
-                        prop:value=move || kind.get()
-                        on:input=move |ev| kind.set(event_target_value(&ev))
-                    />
-                </div>
-            </div>
 
-            <div class="import-row">
-                <div class="field">
-                    <label for="cl-file">"Import from CSV"</label>
-                    <input id="cl-file" type="file" accept=".csv,text/csv" node_ref=file_input aria-describedby="cl-file-help"/>
-                    <p id="cl-file-help" class="help">
-                        "Columns: ref, category, title. Importing replaces the rows below. "
-                        <a
-                            href=format!("data:text/csv;charset=utf-8,{}", CSV_EXAMPLE.replace(' ', "%20").replace("\r\n", "%0D%0A").replace(',', "%2C"))
-                            download="checklist-example.csv"
-                        >
-                            "Download an example"
-                        </a>
-                    </p>
+                <div class="import-row">
+                    <div class="field">
+                        <label for="cl-file">"Import from CSV"</label>
+                        <input id="cl-file" type="file" accept=".csv,text/csv" node_ref=file_input aria-describedby="cl-file-help"/>
+                        <p id="cl-file-help" class="help">
+                            "Columns: ref, category, title. Importing replaces the rows below. "
+                            <a
+                                href=format!("data:text/csv;charset=utf-8,{}", CSV_EXAMPLE.replace(' ', "%20").replace("\r\n", "%0D%0A").replace(',', "%2C"))
+                                download="checklist-example.csv"
+                            >
+                                "Download an example"
+                            </a>
+                        </p>
+                    </div>
+                    <button
+                        type="button"
+                        class="btn"
+                        on:click=import
+                        disabled=move || importing.get() || loading.get()
+                        aria-busy=move || importing.get().to_string()
+                    >
+                        {move || if importing.get() { "Importing…" } else { "Import" }}
+                    </button>
                 </div>
-                <button
-                    type="button"
-                    class="btn"
-                    on:click=import
-                    disabled=move || importing.get()
-                    aria-busy=move || importing.get().to_string()
+                {move || {
+                    import_note
+                        .get()
+                        .map(|r| match r {
+                            Ok(msg) => view! { <p class="form-ok" role="status">{msg}</p> }.into_any(),
+                            Err(e) => view! { <p class="form-error" role="alert">{e}</p> }.into_any(),
+                        })
+                }}
+
+                <Show
+                    when=move || !loading.get()
+                    fallback=Loading
                 >
-                    {move || if importing.get() { "Importing…" } else { "Import" }}
-                </button>
-            </div>
-            {move || {
-                import_note
-                    .get()
-                    .map(|r| match r {
-                        Ok(msg) => view! { <p class="form-ok" role="status">{msg}</p> }.into_any(),
-                        Err(e) => view! { <p class="form-error" role="alert">{e}</p> }.into_any(),
-                    })
-            }}
-
-            <div class="table-wrap builder-table" tabindex="0" role="region" aria-label="Checklist items">
-                <table class="data-table">
-                    <thead>
-                        <tr>
-                            <th scope="col">"Ref"</th>
-                            <th scope="col">"Category"</th>
-                            <th scope="col">"Title"</th>
-                            <th scope="col"><span class="visually-hidden">"Remove"</span></th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <For each=indexed_rows key=|(i, row)| (*i, row.clone()) let:entry>
-                            {
-                                let (i, row) = entry;
-                                let set = move |f: fn(&mut TemplateItem, String), v: String| {
-                                    rows.update(|r| {
-                                        if let Some(item) = r.get_mut(i) {
-                                            f(item, v);
+                    <div class="table-wrap builder-table" tabindex="0" role="region" aria-label="Checklist items">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th scope="col">"Ref"</th>
+                                    <th scope="col">"Category"</th>
+                                    <th scope="col">"Title"</th>
+                                    <th scope="col"><span class="visually-hidden">"Remove"</span></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <For each=move || rows.get() key=|r| r.uid let:entry>
+                                    {
+                                        let uid = entry.uid;
+                                        let item = entry.item;
+                                        let row_num = move || {
+                                            rows.with(|r| r.iter().position(|x| x.uid == uid).map_or(1, |p| p + 1))
+                                        };
+                                        let set = move |f: fn(&mut TemplateItem, String), v: String| {
+                                            rows.update(|r| {
+                                                if let Some(row) = r.iter_mut().find(|x| x.uid == uid) {
+                                                    f(&mut row.item, v);
+                                                }
+                                            });
+                                        };
+                                        view! {
+                                            <tr>
+                                                <td class="builder-cell-ref" data-label="Ref">
+                                                    <input
+                                                        class="cell-input mono"
+                                                        aria-label=move || format!("Ref, row {}", row_num())
+                                                        placeholder="WEB-01"
+                                                        value=item.item_ref
+                                                        on:input=move |ev| set(|it, v| it.item_ref = v, event_target_value(&ev))
+                                                    />
+                                                </td>
+                                                <td class="builder-cell-cat" data-label="Category">
+                                                    <input
+                                                        class="cell-input"
+                                                        aria-label=move || format!("Category, row {}", row_num())
+                                                        placeholder="Authentication"
+                                                        value=item.category
+                                                        on:input=move |ev| set(|it, v| it.category = v, event_target_value(&ev))
+                                                    />
+                                                </td>
+                                                <td class="wide-cell builder-cell-title" data-label="Title">
+                                                    <input
+                                                        class="cell-input"
+                                                        aria-label=move || format!("Title, row {}", row_num())
+                                                        placeholder="What to test"
+                                                        value=item.title
+                                                        on:input=move |ev| set(|it, v| it.title = v, event_target_value(&ev))
+                                                    />
+                                                </td>
+                                                <td class="num builder-cell-remove">
+                                                    <button
+                                                        type="button"
+                                                        class="btn small danger-quiet"
+                                                        aria-label=move || format!("Remove row {}", row_num())
+                                                        on:click=move |_| rows.update(|r| {
+                                                            if let Some(pos) = r.iter().position(|x| x.uid == uid) {
+                                                                r.remove(pos);
+                                                            }
+                                                            if r.is_empty() {
+                                                                r.push(mk_row(TemplateItem::default()));
+                                                            }
+                                                        })
+                                                    >
+                                                        "Remove"
+                                                    </button>
+                                                </td>
+                                            </tr>
                                         }
-                                    })
-                                };
-                                view! {
-                                    <tr>
-                                        <td class="builder-cell-ref" data-label="Ref">
-                                            <input
-                                                class="cell-input mono"
-                                                aria-label=format!("Ref, row {}", i + 1)
-                                                placeholder="WEB-01"
-                                                value=row.item_ref.clone()
-                                                on:change=move |ev| set(|it, v| it.item_ref = v.trim().to_owned(), event_target_value(&ev))
-                                            />
-                                        </td>
-                                        <td class="builder-cell-cat" data-label="Category">
-                                            <input
-                                                class="cell-input"
-                                                aria-label=format!("Category, row {}", i + 1)
-                                                placeholder="Authentication"
-                                                value=row.category.clone()
-                                                on:change=move |ev| set(|it, v| it.category = v.trim().to_owned(), event_target_value(&ev))
-                                            />
-                                        </td>
-                                        <td class="wide-cell builder-cell-title" data-label="Title">
-                                            <input
-                                                class="cell-input"
-                                                aria-label=format!("Title, row {}", i + 1)
-                                                placeholder="What to test"
-                                                value=row.title.clone()
-                                                on:change=move |ev| set(|it, v| it.title = v.trim().to_owned(), event_target_value(&ev))
-                                            />
-                                        </td>
-                                        <td class="num builder-cell-remove">
-                                            <button
-                                                type="button"
-                                                class="btn small danger-quiet"
-                                                aria-label=format!("Remove row {}", i + 1)
-                                                on:click=move |_| rows.update(|r| {
-                                                    r.remove(i);
-                                                    if r.is_empty() {
-                                                        r.push(TemplateItem::default());
-                                                    }
-                                                })
-                                            >
-                                                "Remove"
-                                            </button>
-                                        </td>
-                                    </tr>
-                                }
+                                    }
+                                </For>
+                            </tbody>
+                        </table>
+                    </div>
+                </Show>
+                <div class="form-actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        disabled=move || loading.get()
+                        on:click=move |_| rows.update(|r| {
+                            let category = r.last().map(|l| l.item.category.clone()).unwrap_or_default();
+                            r.push(mk_row(TemplateItem { category, ..Default::default() }));
+                        })
+                    >
+                        "Add item"
+                    </button>
+                    <span class="muted builder-count" aria-live="polite">{move || item_count(rows.with(Vec::len) as i64)}</span>
+                </div>
+                {move || {
+                    attempted
+                        .get()
+                        .then(problem)
+                        .flatten()
+                        .map(|p| view! { <p class="form-error" role="alert">{p}</p> })
+                }}
+                {move || {
+                    submitted_here
+                        .get()
+                        .then(|| save_err.get())
+                        .flatten()
+                        .map(|msg| view! { <p class="form-error" role="alert">{msg}</p> })
+                }}
+                <div class="form-actions">
+                    <button type="button" class="btn" on:click=move |_| on_cancel.run(())>
+                        "Cancel"
+                    </button>
+                    <button
+                        type="submit"
+                        class="btn primary"
+                        disabled=move || save.pending().get() || loading.get()
+                        aria-busy=move || save.pending().get().to_string()
+                    >
+                        {move || {
+                            if save.pending().get() {
+                                "Saving…"
+                            } else if editing.get().is_some() {
+                                "Save changes"
+                            } else {
+                                "Create checklist"
                             }
-                        </For>
-                    </tbody>
-                </table>
-            </div>
-            <div class="form-actions">
-                <button
-                    type="button"
-                    class="btn"
-                    on:click=move |_| rows.update(|r| {
-                        let category = r.last().map(|l| l.category.clone()).unwrap_or_default();
-                        r.push(TemplateItem { category, ..Default::default() });
-                    })
-                >
-                    "Add item"
-                </button>
-                <span class="muted builder-count" aria-live="polite">{move || item_count(rows.with(Vec::len) as i64)}</span>
-            </div>
-            {move || {
-                attempted
-                    .get()
-                    .then(problem)
-                    .flatten()
-                    .map(|p| view! { <p class="form-error" role="alert">{p}</p> })
-            }}
-            {form_status(save.value(), Some("Checklist saved."))}
-            <div class="form-actions">
-                <button
-                    type="button"
-                    class="btn primary"
-                    on:click=submit
-                    disabled=move || save.pending().get()
-                    aria-busy=move || save.pending().get().to_string()
-                >
-                    {move || {
-                        if save.pending().get() {
-                            "Saving…"
-                        } else if editing.get().is_some() {
-                            "Save changes"
-                        } else {
-                            "Create checklist"
-                        }
-                    }}
-                </button>
-            </div>
+                        }}
+                    </button>
+                </div>
+            </form>
         </section>
     }
 }

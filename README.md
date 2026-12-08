@@ -19,7 +19,8 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 
 ### Findings and evidence
 - Findings with severity, target, description, impact, remediation and references, scored with CVSS 3.1, a risk matrix, OWASP risk rating or DREAD. Scores are computed from the stored vector, never stored themselves.
-- Evidence of three kinds: HTTP request/response pairs, command or tool output, and screenshots. Every item gets a SHA-256 hash at upload. Captured HTTP is always shown as inert text.
+- Findings track a fix status (`Pending fix`, `Partially fixed`, `Not fixed`, `Fixed` or `Risk accepted`) with an optional retest note and date, so retests can filter directly to open findings.
+- Evidence of four kinds: HTTP request/response pairs, command or tool output, screenshots and other files (captures, archives, recordings), which are only offered as downloads. Files can also be uploaded through the API (`POST /api/v1/engagements/{id}/findings/{finding_id}/files`). Every item gets a SHA-256 hash at upload. Captured HTTP is always shown as inert text.
 - A finding library of approved write-ups that new findings start from.
 - The findings list shows which findings have no evidence yet, with search, a severity filter and sorting.
 

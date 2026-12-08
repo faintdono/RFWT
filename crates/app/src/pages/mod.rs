@@ -216,6 +216,25 @@ where
     })
 }
 
+/// Latest error message from a [`ServerAction`], or `None` while pending, idle, or `Ok(_)`.
+#[allow(dead_code)] // Consumed by M2/M3 ConfirmDelete callers.
+pub fn action_error<I, T>(action: ServerAction<I>) -> Signal<Option<String>>
+where
+    I: server_fn::ServerFn<Output = T, Error = ServerFnError> + Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    Signal::derive(move || {
+        if action.pending().get() {
+            return None;
+        }
+        action.value().with(|val| {
+            val.as_ref()
+                .and_then(|res| res.as_ref().err())
+                .map(err_text)
+        })
+    })
+}
+
 /// Two-step destructive action: the submit button only appears once opened.
 /// `aria_label` names the target ("Delete Invoice IDOR") when the visible label
 /// alone is ambiguous; the confirm button is the caller's child, so it goes on
@@ -228,9 +247,19 @@ pub fn ConfirmDelete(
     /// or if the server returns an error, and closes once the action succeeds.
     #[prop(optional)]
     close_on: Option<Signal<usize>>,
+    /// Optional error signal (e.g. from [`action_error`]) rendered inside the
+    /// dialog above the action buttons when a submission from this dialog fails.
+    #[prop(optional)]
+    error: Option<Signal<Option<String>>>,
     children: Children,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
+    let submitted_here = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !open.get() {
+            submitted_here.set(false);
+        }
+    });
     if let Some(done) = close_on {
         Effect::new(move |prev: Option<usize>| {
             let v = done.get();
@@ -256,8 +285,20 @@ pub fn ConfirmDelete(
             {label}
         </button>
         <modal::Modal open=open title=title danger=true>
-            <div class="confirm-dialog">
+            <div
+                class="confirm-dialog"
+                on:submit=move |_| submitted_here.set(true)
+            >
                 {children()}
+                {error.map(|err| {
+                    move || {
+                        submitted_here
+                            .get()
+                            .then(|| err.get())
+                            .flatten()
+                            .map(|msg| view! { <p class="form-error" role="alert">{msg}</p> })
+                    }
+                })}
                 // Focus starts on the safe choice.
                 <button type="button" class="btn" autofocus on:click=move |_| open.set(false)>
                     "Cancel"
