@@ -31,8 +31,8 @@ Done and removed from the table: any file can be attached as evidence (50 MB by 
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
-| Tool import | None | Burp, Nmap, Nessus and Nuclei files import after a preview; the original file is kept as evidence | L | General attachments |
-| Capture helpers | No clients; API tokens can upload files but cannot download them | A Burp or Caido extension sends evidence; a shell hook writes oplog entries | M | API file upload |
+| Tool import | Nmap and Burp XML import; no Nessus or Nuclei | Nessus and Nuclei files import after a preview | M | |
+| Capture helpers | `tools/rfwt-run` logs shell commands; no proxy extension | A Burp or Caido extension sends evidence | M | |
 
 ## Phase 3: accounts and data protection
 

@@ -1034,3 +1034,30 @@ async fn cleanup_list_over_the_api_and_mcp() {
         "{text}"
     );
 }
+
+/// A Burp report is far larger than the default server function body limit.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn large_scan_files_can_be_previewed() {
+    let _serial = serial();
+    let dir = TempDir::new("scan");
+    let (router, _, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let content = format!(
+        "%3Cissues%3E%3Cissue%3E%3Cname%3EBig%3C%2Fname%3E%3CissueBackground%3E{}%3C%2FissueBackground%3E%3C%2Fissue%3E%3C%2Fissues%3E",
+        "x".repeat(3 * 1024 * 1024)
+    );
+    let response = send(
+        &router,
+        Request::post("/api/scan_preview")
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("id={engagement}&content={content}")))
+            .unwrap(),
+    )
+    .await;
+    let status = response.status();
+    let body = body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Big"), "{body}");
+}

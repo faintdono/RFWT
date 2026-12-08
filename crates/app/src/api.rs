@@ -2980,3 +2980,25 @@ pub async fn delete_cleanup_item(id: i64, item_id: i64) -> Result<(), ServerFnEr
     })
     .await
 }
+
+// Scan import ----------------------------------------------------------------
+
+#[server(endpoint = "scan_preview")]
+pub async fn preview_scan(id: i64, content: String) -> Result<ScanSummary, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        backend::scan::import(&state.pool, &state.files_dir, id, &user, &content, false).await
+    })
+    .await
+}
+
+#[server(endpoint = "scan_apply")]
+pub async fn apply_scan(id: i64, content: String) -> Result<ScanSummary, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        backend::scan::import(&state.pool, &state.files_dir, id, &user, &content, true).await
+    })
+    .await
+}

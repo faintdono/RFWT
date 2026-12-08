@@ -5825,6 +5825,13 @@
     background: var(--color-panel);
   }
 
+  .scan-preview {
+    max-height: 16rem;
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+  }
+
   .cleanup-row {
     display: flex;
     flex-direction: column;

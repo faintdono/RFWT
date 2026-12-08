@@ -3,6 +3,7 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
+use super::scan::ImportScan;
 use super::{
     Avatar, ConfirmDelete, Loading, action_error, error_view, findings::ok_trigger, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
@@ -36,8 +37,10 @@ pub fn OplogPage() -> impl IntoView {
     let remove = ServerAction::<DeleteOplogEntry>::new();
     let ok_add = ok_trigger(add);
     let ok_remove = ok_trigger(remove);
+    let importing = RwSignal::new(false);
+    let imported = RwSignal::new(0_usize);
     let entries = Resource::new(
-        move || (id.get(), ok_add.get(), ok_remove.get()),
+        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
         |(id, ..)| with_id(id, list_oplog),
     );
     let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
@@ -118,6 +121,11 @@ pub fn OplogPage() -> impl IntoView {
                                                                     </a>
                                                                 }
                                                             })}
+                                                        {can_log.then(|| view! {
+                                                            <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| importing.set(true)>
+                                                                "Import scan"
+                                                            </button>
+                                                        })}
                                                         {can_log
                                                             .then(|| {
                                                                 view! {
@@ -220,6 +228,7 @@ pub fn OplogPage() -> impl IntoView {
                             })
                         }}
                     </Transition>
+                    <ImportScan engagement=Signal::derive(move || id.get()) open=importing imported=imported/>
                     {can_log
                         .then(|| {
                             view! {

@@ -597,6 +597,19 @@ pub struct OplogEntry {
 }
 
 /// One line of an engagement's activity log.
+/// What importing a scan file would add (preview) or did add.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ScanSummary {
+    /// `Nmap` or `Burp`.
+    pub tool: String,
+    /// `findings` or `log entries`.
+    pub kind: String,
+    /// One line per new item.
+    pub new: Vec<String>,
+    /// Already on the engagement, so left alone.
+    pub skipped: usize,
+}
+
 /// A deleted finding or piece of evidence that can still be restored.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct DeletedItem {

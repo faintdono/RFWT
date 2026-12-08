@@ -69,6 +69,22 @@ async fn favicon() -> Response {
 
 /// The whole HTTP application: pages, uploads, file downloads, exports,
 /// REST API and MCP, wrapped in the security headers. Used by the binary and
+/// A scan file travels inside a form-encoded server function call, which can
+/// triple its size. Only these two calls get the room.
+async fn allow_scan_upload(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if matches!(
+        request.uri().path(),
+        "/api/scan_preview" | "/api/scan_apply"
+    ) {
+        DefaultBodyLimit::max(3 * rfwt_app::backend::scan::MAX_SCAN_BYTES + 64 * 1024)
+            .apply(&mut request);
+    }
+    next.run(request).await
+}
+
 /// by the integration tests, so tests exercise the exact production router.
 pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
     let routes = generate_route_list(App);
@@ -148,6 +164,7 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
             },
             shell,
         ))
+        .layer(axum::middleware::from_fn(allow_scan_upload))
         .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }

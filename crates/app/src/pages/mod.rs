@@ -23,6 +23,7 @@ pub use admin::{GroupsPage, UsersPage};
 pub use api_access::ApiPage;
 pub use checklist::ChecklistPage;
 pub use cleanup::CleanupPage;
+mod scan;
 pub use customization::CustomizationPage;
 pub use engagements::{EngagementsPage, OverviewPage};
 pub use findings::{FindingPage, FindingsPage};
