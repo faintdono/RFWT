@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Run a command and record it in an RFWT operation log.
+
+    export RFWT_URL=https://rfwt.example.internal
+    export RFWT_ENGAGEMENT=1
+    export RFWT_TOKEN=rfwt_...          # read-write token for that engagement
+    rfwt-run -d dc01 -- nxc smb dc01 -u alice -p ...
+
+Output is shown as usual and the command's exit code is returned. Everything on
+the command line and in the output is stored, passwords included. If RFWT cannot
+be reached the command still runs and a warning is printed.
+Standard library only. Output goes through a pipe, so use it for commands that
+do not need an interactive terminal.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MAX_OUTPUT = 500_000
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+def warn(message):
+    print(f"rfwt-run: {message}", file=sys.stderr)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect must not carry the token somewhere else."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="rfwt-run", description="Run a command and log it to RFWT.")
+    parser.add_argument("-d", "--destination", default="", help="target of the action")
+    parser.add_argument("-u", "--user-context", default="", help="account it runs as")
+    parser.add_argument("-n", "--note", default="")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="-- command to run")
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("give a command after --")
+
+    url = os.environ.get("RFWT_URL", "").rstrip("/")
+    token = os.environ.get("RFWT_TOKEN", "")
+    engagement = os.environ.get("RFWT_ENGAGEMENT", "")
+    if not (url and token and engagement.isdigit()):
+        sys.exit("rfwt-run: set RFWT_URL, RFWT_TOKEN and RFWT_ENGAGEMENT")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in LOOPBACK):
+        sys.exit("rfwt-run: RFWT_URL must use https (http only for localhost)")
+
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    captured, size = [], 0
+    # The token is for RFWT, not for the command being run.
+    env = {k: v for k, v in os.environ.items() if k != "RFWT_TOKEN"}
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        try:
+            for chunk in iter(lambda: process.stdout.read1(65536), b""):
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                if size < MAX_OUTPUT:
+                    captured.append(chunk[: MAX_OUTPUT - size])
+                    size += len(captured[-1])
+        except KeyboardInterrupt:
+            process.terminate()
+        code = process.wait()
+    except OSError as error:
+        warn(str(error))
+        captured, code = [str(error).encode()], 127
+
+    entry = {
+        "at": started,
+        "source": socket.gethostname(),
+        "destination": args.destination,
+        "user_context": args.user_context,
+        "tool": os.path.basename(command[0])[:100],
+        "command": shlex.join(command)[:20_000],
+        # Cut by characters, as the server counts them.
+        "output": b"".join(captured).decode("utf-8", "replace")[:MAX_OUTPUT],
+        "note": (args.note + f" (exit {code})").strip(),
+    }
+    request = urllib.request.Request(
+        f"{url}/api/v1/engagements/{engagement}/oplog",
+        data=json.dumps(entry).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.build_opener(NoRedirect).open(request, timeout=15).close()
+    except urllib.error.HTTPError as error:
+        warn(f"not logged: RFWT answered {error.code}")
+    except (urllib.error.URLError, OSError) as error:
+        warn(f"not logged: {error}")
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+if __name__ == "__main__":
+    main()

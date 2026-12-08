@@ -23,6 +23,7 @@ pub use admin::{GroupsPage, UsersPage};
 pub use api_access::ApiPage;
 pub use checklist::ChecklistPage;
 pub use cleanup::CleanupPage;
+mod scan;
 pub use customization::CustomizationPage;
 pub use engagements::{EngagementsPage, OverviewPage};
 pub use findings::{FindingPage, FindingsPage};
@@ -416,6 +417,18 @@ pub fn LoginPage() -> impl IntoView {
                             autocomplete="current-password"
                             required
                         />
+                    </div>
+                    <div class="field">
+                        <label for="code">"Authentication code"</label>
+                        <input
+                            id="code"
+                            name="code"
+                            class="mono"
+                            autocomplete="one-time-code"
+                            spellcheck="false"
+                            aria-describedby="code-help"
+                        />
+                        <p id="code-help" class="help">"Only if you turned on two-step sign-in."</p>
                     </div>
                     {form_status(login.value(), None)}
                     <button

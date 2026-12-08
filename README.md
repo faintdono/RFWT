@@ -26,6 +26,8 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 
 ### Methodology and records
 - Checklists copied from templates (OWASP WSTG, OWASP API Security Top 10 2023, OWASP MASVS v2, internal network and others), with a status per item (not started, no issue, finding, N/A), notes and comments. Editing a template never changes an engagement that already copied it.
+- Import Nmap XML (hosts become operation log entries) and Burp XML issue reports (findings with their requests), with a preview first.
+- `tools/rfwt-run`: run a command and record it, with its output, in the operation log.
 - Cleanup list: accounts, files and persistence left on targets, each marked still there, removed or left for the client.
 - Operation log (oplog): UTC time, operator, source, destination, user context, tool, command, output and a linked finding, to rebuild the timeline and deconflict with the client's defenders.
 - Append-only activity log per engagement, enforced by the database and hash-chained (`rfwt-server verify` recomputes the chains), as the chain-of-custody record. Exportable as CSV.
@@ -45,7 +47,7 @@ RFWT holds sensitive client data, so the application has to be at least as caref
 
 - **Dependency hygiene:** `cargo audit` (RustSec) and `cargo deny` run in CI on every PR and daily. Dependencies are kept to a minimum and pinned through `Cargo.lock`.
 - **Memory safety:** `unsafe_code` is forbidden across the workspace.
-- **Authentication:** Argon2id password hashing; session and API tokens are stored only as SHA-256 hashes; cookies are `HttpOnly`, `Secure` and `SameSite=Strict`; repeated failed sign-ins are locked out without revealing which accounts exist.
+- **Authentication:** Argon2id password hashing; optional two-step sign-in with authenticator app codes and recovery codes; session and API tokens are stored only as SHA-256 hashes; cookies are `HttpOnly`, `Secure` and `SameSite=Strict`; repeated failed sign-ins are locked out without revealing which accounts exist.
 - **Authorization:** checked on the server for every request and scoped to the engagement. Users never see engagements they are not assigned to.
 - **Input handling:** parameterised SQL only. Uploaded files are stored outside the web root under server-generated names and served with safe `Content-Type` and `Content-Disposition` headers.
 - **Transport and headers:** TLS through a reverse proxy, a strict per-request CSP with nonces, and HSTS.

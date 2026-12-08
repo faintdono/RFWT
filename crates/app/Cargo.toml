@@ -25,6 +25,10 @@ tokio = { workspace = true, optional = true }
 # Browser-only: reading a picked CSV file.
 web-sys = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
+roxmltree = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+qrcodegen = { workspace = true, optional = true }
 
 [features]
 hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen-futures"]
@@ -44,6 +48,10 @@ ssr = [
     "dep:ed25519-dalek",
     "dep:chacha20poly1305",
     "dep:tokio",
+    "dep:roxmltree",
+    "dep:hmac",
+    "dep:sha1",
+    "dep:qrcodegen",
 ]
 
 [lints]

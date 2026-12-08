@@ -18,6 +18,7 @@ pub fn UsersPage() -> impl IntoView {
     let me = expect_context::<CurrentUser>().id;
     let create = ServerAction::<CreateUser>::new();
     let reset = ServerAction::<ResetPassword>::new();
+    let reset_mfa = ServerAction::<ResetTotp>::new();
     let enable = ServerAction::<SetUserDisabled>::new();
     let disable = ServerAction::<SetUserDisabled>::new();
     let refresh = RwSignal::new(0usize);
@@ -29,7 +30,10 @@ pub fn UsersPage() -> impl IntoView {
         }
         cur
     });
-    let users = Resource::new(move || refresh.get(), |_| list_users());
+    let users = Resource::new(
+        move || (refresh.get(), reset_mfa.version().get()),
+        |_| list_users(),
+    );
     // The dialog lives outside the list's Transition, so a failed create keeps
     // the form and its error; a successful one closes and clears it.
     let new_open = RwSignal::new(false);
@@ -143,6 +147,7 @@ pub fn UsersPage() -> impl IntoView {
                                                             }}
                                                         </td>
                                                         <td data-label="Status">
+                                                            {u.mfa.then(|| view! { <span class="tag" data-account="admin">"Two-step"</span> })}
                                                             {if u.disabled {
                                                                 view! { <span class="tag" data-account="disabled">"Disabled"</span> }.into_any()
                                                             } else {
@@ -161,6 +166,23 @@ pub fn UsersPage() -> impl IntoView {
                                                                         label=reset_label
                                                                         action=reset
                                                                     />
+                                                                    }
+                                                                })}
+                                                            {(u.mfa && uid != me)
+                                                                .then(|| {
+                                                                    view! {
+                                                                        <ConfirmDelete
+                                                                            label="Reset two-step"
+                                                                            aria_label=format!("Reset two-step sign-in of {name}")
+                                                                            close_on=ok_version(reset_mfa)
+                                                                            error=action_error(reset_mfa)
+                                                                        >
+                                                                            <ActionForm action=reset_mfa>
+                                                                                <input type="hidden" name="user_id" value=uid/>
+                                                                                <p class="muted">"Their password alone will sign them in until they set it up again. Confirm it is really them asking."</p>
+                                                                                <button class="btn danger small" type="submit">"Reset two-step"</button>
+                                                                            </ActionForm>
+                                                                        </ConfirmDelete>
                                                                     }
                                                                 })}
                                                             {match (u.disabled, uid == me) {

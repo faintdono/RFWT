@@ -31,16 +31,17 @@ Done and removed from the table: any file can be attached as evidence (50 MB by 
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
-| Tool import | None | Burp, Nmap, Nessus and Nuclei files import after a preview; the original file is kept as evidence | L | General attachments |
-| Capture helpers | No clients; API tokens can upload files but cannot download them | A Burp or Caido extension sends evidence; a shell hook writes oplog entries | M | API file upload |
+| Tool import | Nmap and Burp XML import; no Nessus or Nuclei | Nessus and Nuclei files import after a preview | M | |
+| Capture helpers | `tools/rfwt-run` logs shell commands; no proxy extension | A Burp or Caido extension sends evidence | M | |
 
 ## Phase 3: accounts and data protection
 
-Each of the first three items needs an architecture decision record in `docs/adr/`.
+Done: two-step sign-in with time-based codes ([ADR-0003](adr/0003-two-step-sign-in.md)).
+
+Each of the first two items needs an architecture decision record in `docs/adr/`.
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
-| Multi-factor sign-in | Password only, with lockout | TOTP works offline, with recovery codes | M | |
 | OIDC or LDAP | None | A firm's directory can sign users in; engagement roles stay in RFWT | L | |
 | Encryption at rest | Field packages are encrypted and signed; the server database and files folder are not encrypted by the application | Database and files are unreadable without the key | M | |
 | Redaction | None | A redacted copy can be made; the original and its hash are kept | M | |

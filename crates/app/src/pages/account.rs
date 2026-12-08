@@ -2,7 +2,10 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::{Avatar, form_status};
-use crate::{api::ChangePassword, model::CurrentUser};
+use crate::{
+    api::{ChangePassword, ConfirmTotp, DisableTotp, StartTotp, totp_status},
+    model::CurrentUser,
+};
 
 /// The signed-in user's own account.
 #[component]
@@ -45,6 +48,7 @@ pub fn AccountPage() -> impl IntoView {
                 <dd>{if me.is_admin { "Administrator" } else { "User" }}</dd>
             </div>
         </dl>
+        <TwoStep/>
         <section class="section panel-static account-password" aria-labelledby="pw-h">
             <h2 id="pw-h">"Change password"</h2>
             <p class="muted">"Other devices signed in to this account are signed out. This one stays signed in."</p>
@@ -89,6 +93,92 @@ pub fn AccountPage() -> impl IntoView {
                     {move || if change.pending().get() { "Changing…" } else { "Change password" }}
                 </button>
             </ActionForm>
+        </section>
+    }
+}
+
+/// Turning two-step sign-in on and off.
+#[component]
+fn TwoStep() -> impl IntoView {
+    let start = ServerAction::<StartTotp>::new();
+    let confirm = ServerAction::<ConfirmTotp>::new();
+    let disable = ServerAction::<DisableTotp>::new();
+    let status = Resource::new(
+        move || (confirm.version().get(), disable.version().get()),
+        |_| totp_status(),
+    );
+    // Recovery codes stay on screen until the page is left.
+    let codes = move || confirm.value().get().and_then(Result::ok);
+
+    view! {
+        <section class="section panel-static account-password" aria-labelledby="mfa-h">
+            <h2 id="mfa-h">"Two-step sign-in"</h2>
+            {move || codes().map(|codes| view! {
+                <p class="form-ok" role="status">
+                    "Two-step sign-in is on. Save these recovery codes now: each works once, and they are not shown again."
+                </p>
+                <ul class="plain recovery-codes mono">
+                    {codes.into_iter().map(|c| view! { <li>{c}</li> }).collect_view()}
+                </ul>
+            })}
+            <Transition>
+                {move || Suspend::new(async move {
+                    match status.await {
+                        Ok(Some(left)) => view! {
+                            <p class="muted">"On. Recovery codes left: " <span class="num">{left}</span></p>
+                            <ActionForm action=disable>
+                                <div class="form-grid account-form">
+                                    <div class="field">
+                                        <label for="mfa-off-pw">"Current password"</label>
+                                        <input id="mfa-off-pw" name="current" type="password" autocomplete="current-password" required/>
+                                    </div>
+                                    <div class="field">
+                                        <label for="mfa-off-code">"Authentication or recovery code"</label>
+                                        <input id="mfa-off-code" name="code" class="mono" autocomplete="one-time-code" required/>
+                                    </div>
+                                </div>
+                                {form_status(disable.value(), None)}
+                                <button class="btn danger" type="submit">"Turn off"</button>
+                            </ActionForm>
+                        }
+                            .into_any(),
+                        Ok(None) => view! {
+                            <p class="muted">"Ask for a code from an authenticator app as well as your password. It works offline."</p>
+                            {move || match start.value().get() {
+                                Some(Ok(e)) => view! {
+                                    <p>"Scan this with your authenticator app, or type the key, then enter the code it shows."</p>
+                                    <svg class="qr" viewBox=format!("-4 -4 {0} {0}", e.qr_size + 8) role="img" aria-label="QR code for your authenticator app">
+                                        <path d=e.qr_path/>
+                                    </svg>
+                                    <p class="mono qr-key" translate="no">{e.secret}</p>
+                                    <ActionForm action=confirm>
+                                        <div class="field">
+                                            <label for="mfa-code">"Code from the app"</label>
+                                            <input id="mfa-code" name="code" class="mono" inputmode="numeric" autocomplete="one-time-code" required/>
+                                        </div>
+                                        {form_status(confirm.value(), None)}
+                                        <button class="btn primary" type="submit">"Turn on"</button>
+                                    </ActionForm>
+                                }
+                                    .into_any(),
+                                _ => view! {
+                                    <ActionForm action=start>
+                                        <div class="field">
+                                            <label for="mfa-pw">"Current password"</label>
+                                            <input id="mfa-pw" name="current" type="password" autocomplete="current-password" required/>
+                                        </div>
+                                        {form_status(start.value(), None)}
+                                        <button class="btn" type="submit">"Set up"</button>
+                                    </ActionForm>
+                                }
+                                    .into_any(),
+                            }}
+                        }
+                            .into_any(),
+                        Err(_) => view! { <p class="form-error" role="alert">"Could not load this setting."</p> }.into_any(),
+                    }
+                })}
+            </Transition>
         </section>
     }
 }

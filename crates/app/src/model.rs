@@ -219,6 +219,18 @@ pub struct UserSummary {
     pub is_admin: bool,
     pub disabled: bool,
     pub created_at: String,
+    /// Two-step sign-in is on.
+    pub mfa: bool,
+}
+
+/// What an authenticator app needs, shown once during setup.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TotpEnrollment {
+    /// Base32, for typing in by hand.
+    pub secret: String,
+    pub qr_size: i32,
+    /// SVG path of the QR code's dark squares.
+    pub qr_path: String,
 }
 
 /// A user as listed inside a group.
@@ -597,6 +609,19 @@ pub struct OplogEntry {
 }
 
 /// One line of an engagement's activity log.
+/// What importing a scan file would add (preview) or did add.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ScanSummary {
+    /// `Nmap` or `Burp`.
+    pub tool: String,
+    /// `findings` or `log entries`.
+    pub kind: String,
+    /// One line per new item.
+    pub new: Vec<String>,
+    /// Already on the engagement, so left alone.
+    pub skipped: usize,
+}
+
 /// A deleted finding or piece of evidence that can still be restored.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct DeletedItem {

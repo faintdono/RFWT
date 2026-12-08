@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
+use super::scan::ImportScan;
 use super::{
     ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
@@ -193,9 +194,11 @@ pub fn FindingsPage() -> impl IntoView {
     let create = ServerAction::<CreateFinding>::new();
     let ok_create = ok_trigger(create);
     let engagement = use_engagement();
+    let importing = RwSignal::new(false);
+    let imported = RwSignal::new(0_usize);
     let findings = Resource::new(
-        move || (id.get(), ok_create.get()),
-        |(id, _)| with_id(id, list_findings),
+        move || (id.get(), ok_create.get(), imported.get()),
+        |(id, ..)| with_id(id, list_findings),
     );
     let library = Resource::new(|| (), |_| list_finding_templates());
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
@@ -352,6 +355,9 @@ pub fn FindingsPage() -> impl IntoView {
                             .then(|| {
                                 view! {
                                     <div class="page-actions">
+                                        <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| importing.set(true)>
+                                            "Import scan"
+                                        </button>
                                         <button
                                             type="button"
                                             class="btn primary"
@@ -573,6 +579,7 @@ pub fn FindingsPage() -> impl IntoView {
                     .into_any()
             })}
         </Transition>
+        <ImportScan engagement=Signal::derive(move || id.get()) open=importing imported=imported/>
         <Modal open=creating title="New finding" xl=true>
             {move || {
                 creating.get().then(|| {

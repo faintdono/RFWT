@@ -29,6 +29,12 @@ ed25519-dalek = "3.0.0"
 # Engagement package encryption (server only); nonces come from getrandom.
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 wasm-bindgen = "0.2.130"
+# Server only: reading Nmap and Burp XML. Does not fetch external entities.
+roxmltree = "0.21.2"
+# Server only: two-step sign-in codes and the QR code that enrolls them.
+hmac = "0.13.0"
+sha1 = "0.11.0"
+qrcodegen = "1.8.0"
 # Browser-only: reading a picked CSV file (both already in the tree through leptos).
 web-sys = { version = "0.3.107", features = ["Blob", "File", "FileList", "Navigator", "Clipboard", "ClipboardEvent", "DataTransfer", "DragEvent", "HtmlInputElement"] }
 wasm-bindgen-futures = "0.4.80"

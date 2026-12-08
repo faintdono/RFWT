@@ -14,8 +14,10 @@ pub mod oplog;
 pub mod package;
 pub mod report;
 pub mod rest_api;
+pub mod scan;
 pub mod security;
 pub mod tokens;
+pub mod totp;
 pub mod trash;
 
 use std::{fmt, path::PathBuf, str::FromStr};
