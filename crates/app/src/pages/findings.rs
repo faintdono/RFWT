@@ -2037,10 +2037,9 @@ pub fn FindingPage() -> impl IntoView {
     let adding = RwSignal::new(had_upload.get_untracked());
     let link_open = RwSignal::new(false);
     let editing = RwSignal::new(false);
-    let edit_seed = RwSignal::new(None::<(i64, i64, Draft, Vec<ChecklistEntry>)>);
+    let edit_seed = RwSignal::new(None::<(i64, i64, String, Draft, Vec<ChecklistEntry>)>);
     let edit_gen = RwSignal::new(0_usize);
 
-    let ok_update = ok_trigger(update);
     let ok_add_text = ok_trigger(add_text);
     let ok_remove_evidence = ok_trigger(remove_evidence);
     let ok_fix = ok_trigger(fix);
@@ -2053,7 +2052,8 @@ pub fn FindingPage() -> impl IntoView {
             (
                 id.get(),
                 fid.get(),
-                ok_update.get(),
+                // Any outcome: a save refused as stale must load the newer version.
+                update.version().get(),
                 ok_add_text.get(),
                 ok_remove_evidence.get(),
                 links.version(),
@@ -2066,6 +2066,16 @@ pub fn FindingPage() -> impl IntoView {
         },
     );
 
+    // The evidence form is built on first open and then kept, so a closed dialog
+    // still holds what was typed. Set from an effect, never during server
+    // rendering: building the form while hydrating crashes the page, which
+    // happened on the way back from an upload.
+    let evidence_opened = RwSignal::new(false);
+    Effect::new(move |_| {
+        if adding.get() && !evidence_opened.get_untracked() {
+            evidence_opened.set(true);
+        }
+    });
     let modal_target = Memo::new(move |_| match (engagement.get(), finding.get()) {
         (Some(Ok(ref e)), Some(Ok(ref f)))
             if e.role.can_contribute() && !f.handoff.as_ref().is_some_and(|h| h.foreign) =>
@@ -2224,6 +2234,7 @@ pub fn FindingPage() -> impl IntoView {
                                                             edit_seed.set(Some((
                                                                 eid,
                                                                 finding_id,
+                                                                editable.get_value().revision,
                                                                 Draft::from(editable.get_value()),
                                                                 checklist_items.get_value(),
                                                             )));
@@ -2624,11 +2635,12 @@ pub fn FindingPage() -> impl IntoView {
             {move || {
                 editing.get().then(|| {
                     let _g = edit_gen.get();
-                    edit_seed.get().map(|(eid, finding_id, draft, chk)| {
+                    edit_seed.get().map(|(eid, finding_id, revision, draft, chk)| {
                         view! {
                             <ActionForm action=update>
                                 <input type="hidden" name="id" value=eid/>
                                 <input type="hidden" name="finding_id" value=finding_id/>
+                                <input type="hidden" name="revision" value=revision/>
                                 <FindingFields checklist=Some(chk) draft=draft/>
                                 {form_status(update.value(), None)}
                                 <div class="modal-actions">
@@ -2656,8 +2668,7 @@ pub fn FindingPage() -> impl IntoView {
         </Modal>
         <Modal open=adding title="Add evidence" wide=true>
             {move || {
-                adding.get().then(|| {
-                    modal_target.get().map(|(eid, owner)| {
+                    evidence_opened.get().then(|| modal_target.get()).flatten().map(|(eid, owner)| {
                         view! {
                             <AddEvidence
                                 engagement=eid
@@ -2668,7 +2679,6 @@ pub fn FindingPage() -> impl IntoView {
                             />
                         }
                     })
-                })
             }}
         </Modal>
         <super::evidence::LinkModal
@@ -2902,33 +2912,30 @@ pub(super) fn AddEvidence(
             None
         }
     });
-    // Reset the inputs after a successful save or when the modal closes.
+    // What was typed survives closing the dialog (Escape, a click outside), so
+    // it is cleared only by a successful save or by Cancel.
     let form = NodeRef::<leptos::html::Form>::new();
     let upload_form = NodeRef::<leptos::html::Form>::new();
-    Effect::new(move |prev: Option<usize>| {
-        let v = action.version().get();
-        if prev.is_some_and(|p| p != v)
-            && submitted_here.get_untracked()
-            && matches!(action.value().get_untracked(), Some(Ok(())))
-            && let Some(form) = form.get_untracked()
-        {
-            form.reset();
+    let discard = move || {
+        if let Some(f) = form.get_untracked() {
+            f.reset();
         }
-        v
+        if let Some(f) = upload_form.get_untracked() {
+            f.reset();
+        }
+        kind.set(EvidenceKind::Http);
+    };
+    Effect::new(move |_| {
+        if matches!(action.value().get(), Some(Ok(()))) && submitted_here.get_untracked() {
+            discard();
+            submitted_here.set(false);
+        }
     });
     if let Some(open_sig) = open {
         Effect::new(move |prev: Option<bool>| {
             let now = open_sig.get();
             if prev == Some(true) && !now {
-                submitted_here.set(false);
                 uploading.set(false);
-                if let Some(f) = form.get_untracked() {
-                    f.reset();
-                }
-                if let Some(uf) = upload_form.get_untracked() {
-                    uf.reset();
-                }
-                kind.set(EvidenceKind::Http);
             }
             now
         });
@@ -3045,6 +3052,7 @@ pub(super) fn AddEvidence(
                                     type="button"
                                     class="btn"
                                     on:click=move |_| {
+                                        discard();
                                         if let Some(o) = open {
                                             o.set(false);
                                         }
@@ -3116,6 +3124,7 @@ pub(super) fn AddEvidence(
                                 type="button"
                                 class="btn"
                                 on:click=move |_| {
+                                    discard();
                                     if let Some(o) = open {
                                         o.set(false);
                                     }

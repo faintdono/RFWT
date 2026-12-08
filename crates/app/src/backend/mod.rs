@@ -6,6 +6,7 @@ pub mod checklists;
 pub mod evidence;
 pub mod example;
 pub mod files;
+pub mod findings;
 pub mod identity;
 pub mod mcp;
 pub mod oplog;

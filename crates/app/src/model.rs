@@ -403,6 +403,8 @@ pub struct Finding {
     pub checklist_title: Option<String>,
     pub created_by: String,
     pub created_at: String,
+    /// Sent back by the edit form so a stale save is refused.
+    pub revision: String,
     pub updated_at: String,
     pub evidence: Vec<Evidence>,
     /// Review and ownership, only on engagements handed off with packages.

@@ -423,7 +423,9 @@ pub async fn get_finding(
         e.links = links.remove(&e.id).unwrap_or_default();
     }
 
+    let revision = super::findings::revision(pool, id).await?;
     Ok(Finding {
+        revision,
         id,
         title,
         severity: Severity::from_key(&severity).ok_or(AppError::Internal)?,
