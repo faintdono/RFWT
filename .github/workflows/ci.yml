@@ -20,6 +20,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Debug info and incremental data made the debug build outgrow the runners'
+  # disk ("No space left on device"). CI needs neither.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 # Third-party actions are pinned to commit SHAs (tag in the comment); Dependabot
 # keeps them current. A tool that holds client evidence should not run CI code
