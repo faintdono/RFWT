@@ -56,7 +56,7 @@ Each of the first two items needs an architecture decision record in `docs/adr/`
 | CWE, OWASP and ATT&CK fields | Free-text references | Structured fields on findings, and ATT&CK techniques on oplog entries | M | |
 | Assignee and live updates | Neither | Findings have an owner; others' changes appear without a reload and do not get overwritten | M | |
 | Search | Per-page filters | One search covers the user's engagements, including oplog and evidence text, respecting roles | M | |
-| SysReptor compatibility | JSON export exists; compatibility not checked, and API tokens cannot download evidence files | A documented, tested import path | S–M | |
+| SysReptor compatibility | JSON export exists; compatibility not checked | A documented, tested import path | S–M | |
 
 ## Phase 5: red team
 

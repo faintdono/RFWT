@@ -13,6 +13,9 @@ use crate::{
     model::{CurrentUser, FindingSummary, OplogEntry, Role},
 };
 
+/// Entries rendered at once; a long engagement has thousands.
+const PAGE: usize = 100;
+
 fn matches(e: &OplogEntry, q: &str) -> bool {
     let q = q.trim().to_lowercase();
     q.is_empty()
@@ -45,6 +48,9 @@ pub fn OplogPage() -> impl IntoView {
     );
     let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
     let query = RwSignal::new(String::new());
+    super::url_filter("q", move || query.get(), move |v| query.set(v));
+    // Newest entries first on screen; older ones on request.
+    let shown_limit = RwSignal::new(PAGE);
     let adding = RwSignal::new(false);
     Effect::new(move |prev: Option<Option<i64>>| {
         let cur = id.get();
@@ -204,10 +210,17 @@ pub fn OplogPage() -> impl IntoView {
                                                     }
                                                         .into_any();
                                                 }
+                                                let older = shown.len().saturating_sub(shown_limit.get());
                                                 view! {
+                                                    {(older > 0).then(|| view! {
+                                                        <button type="button" class="btn" on:click=move |_| shown_limit.update(|n| *n += PAGE)>
+                                                            {format!("Show older ({older} hidden)")}
+                                                        </button>
+                                                    })}
                                                     <ol class="plain oplog-list">
                                                         {shown
                                                             .into_iter()
+                                                            .skip(older)
                                                             .map(|entry| {
                                                                 let evidence = entry.finding.as_ref().and_then(|(fid, _)| {
                                                                     evidence_counts
@@ -331,6 +344,7 @@ fn OplogRow(
             // Inert text: the command and its output are never interpreted.
             <span class="visually-hidden">"Command"</span>
             <pre class="code oplog-command">{e.command.clone()}</pre>
+            <super::CopyButton text=e.command.clone() label="command"/>
             {(!e.output.is_empty())
                 .then(|| {
                     view! {
@@ -339,6 +353,7 @@ fn OplogRow(
                             <section class="viewer">
                                 <header class="viewer-head">
                                     <div class="viewer-title">"Output"</div>
+                                    <super::CopyButton text=e.output.clone() label="output"/>
                                 </header>
                                 <pre class="code">{e.output.clone()}</pre>
                             </section>

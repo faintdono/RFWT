@@ -1009,13 +1009,59 @@ pub async fn list_activity(
     activity::list(pool, engagement_id, None, lim).await
 }
 
+/// Where a token fetches an evidence file.
+fn api_file_path(engagement_id: i64, evidence_id: &str) -> String {
+    format!("/api/v1/engagements/{engagement_id}/evidence/{evidence_id}/file")
+}
+
+/// (stored name, type, original name) of one evidence file, for the server to
+/// send. Logged like a download from the web interface.
+pub async fn evidence_file(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    evidence_id: i64,
+) -> Result<(String, String, Option<String>), AppError> {
+    token.require_engagement(engagement_id)?;
+    ensure_engagement_exists(pool, engagement_id).await?;
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT file_name, mime, original_name FROM evidence WHERE id = ? AND engagement_id = ?",
+    )
+    .bind(evidence_id)
+    .bind(engagement_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(file_name), Some(mime), original)) = row else {
+        return Err(AppError::NotFound);
+    };
+    let label = activity::evidence_label(pool, evidence_id).await?;
+    activity::record(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        "evidence.downloaded",
+        format!("Downloaded {label}"),
+    )
+    .await?;
+    Ok((file_name, mime, original))
+}
+
 pub async fn export_engagement_json(
     pool: &SqlitePool,
     token: &AuthenticatedToken,
     engagement_id: i64,
 ) -> Result<report::Export, AppError> {
     token.require_engagement(engagement_id)?;
-    let data = report::collect(pool, engagement_id).await?;
+    let mut data = report::collect(pool, engagement_id).await?;
+    // The web paths need a signed-in browser; point a token at its own.
+    let findings = data.findings.iter_mut().flat_map(|f| &mut f.evidence);
+    let checklist = data.checklist.iter_mut().flat_map(|c| &mut c.evidence);
+    for e in findings.chain(checklist) {
+        if let Some(path) = &e.download {
+            let id = path.split('/').nth(2).unwrap_or_default();
+            e.download = Some(api_file_path(engagement_id, id));
+        }
+    }
     let actor = token.actor_user();
     activity::record(
         pool,

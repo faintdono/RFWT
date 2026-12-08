@@ -1001,21 +1001,7 @@ async fn serve_file(
     let (Some(file_name), Some(mime)) = (file_name, mime) else {
         return Err(AppError::NotFound);
     };
-    // Stored names are server-generated hex; anything else is never opened.
-    if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(AppError::NotFound);
-    }
-    // Only the four image types are ever shown in the browser. Everything else,
-    // including whatever type an imported package claims, is a plain download.
-    let image = matches!(
-        mime.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    );
-    let (mime, disposition) = if image {
-        (mime, disposition)
-    } else {
-        ("application/octet-stream".to_owned(), Disposition::Download)
-    };
+    let (mime, disposition) = safe_type(mime, disposition);
     if disposition == Disposition::Download {
         let label = activity::evidence_label(&app.pool, id).await?;
         activity::record(
@@ -1027,7 +1013,35 @@ async fn serve_file(
         )
         .await?;
     }
-    let bytes = tokio::fs::read(app.files_dir.join(&file_name)).await?;
+    send_file(app, id, &file_name, mime, original, disposition).await
+}
+
+/// Only the four image types are ever shown in the browser. Everything else,
+/// including whatever type an imported package claims, is a plain download.
+fn safe_type(mime: String, disposition: Disposition) -> (String, Disposition) {
+    if matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        (mime, disposition)
+    } else {
+        ("application/octet-stream".to_owned(), Disposition::Download)
+    }
+}
+
+async fn send_file(
+    app: &AppState,
+    id: i64,
+    file_name: &str,
+    mime: String,
+    original: Option<String>,
+    disposition: Disposition,
+) -> Result<Response, AppError> {
+    // Stored names are server-generated hex; anything else is never opened.
+    if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::NotFound);
+    }
+    let bytes = tokio::fs::read(app.files_dir.join(file_name)).await?;
     let mime = HeaderValue::from_str(&mime).map_err(|_| AppError::Internal)?;
     let content_disposition = match disposition {
         Disposition::Inline => format!("inline; filename=\"evidence-{id}\""),
@@ -1057,6 +1071,16 @@ async fn serve_file(
         Body::from(bytes),
     )
         .into_response())
+}
+
+/// The same file for a bearer token, always as a download.
+pub(crate) async fn token_file_response(
+    app: &AppState,
+    id: i64,
+    (file_name, mime, original): (String, String, Option<String>),
+) -> Result<Response, AppError> {
+    let (mime, _) = safe_type(mime, Disposition::Download);
+    send_file(app, id, &file_name, mime, original, Disposition::Download).await
 }
 
 #[cfg(test)]

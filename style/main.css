@@ -5845,6 +5845,11 @@
     gap: var(--space-2);
   }
 
+  .copy-button {
+    align-self: flex-start;
+    margin-block-end: var(--space-1);
+  }
+
   .scan-preview {
     max-height: 16rem;
     overflow: auto;

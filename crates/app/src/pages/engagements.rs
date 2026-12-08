@@ -1361,6 +1361,9 @@ pub(super) fn EngagementForm(
     let custom_values = RwSignal::new(initial);
     let form = NodeRef::<leptos::html::Form>::new();
     let show_status = RwSignal::new(false);
+    // Items still on targets, looked up when "Closed" is chosen.
+    let left_behind = RwSignal::new(0_usize);
+    let engagement_id = e.id;
     if let Some(cancel) = cancel {
         Effect::new(move |prev: Option<bool>| {
             let is_open = cancel.get();
@@ -1370,6 +1373,7 @@ pub(super) fn EngagementForm(
                 }
                 custom_values.set(initial_stored.get_value());
                 show_status.set(false);
+                left_behind.set(0);
             }
             is_open
         });
@@ -1397,7 +1401,22 @@ pub(super) fn EngagementForm(
                     </div>
                     <div class="field">
                         <label for="ee-status">"Status"</label>
-                        <select id="ee-status" name="status">
+                        <select
+                            id="ee-status"
+                            name="status"
+                            on:change=move |ev| {
+                                left_behind.set(0);
+                                if event_target_value(&ev) == EngagementStatus::Closed.key() {
+                                    leptos::task::spawn_local(async move {
+                                        if let Ok(items) = crate::api::list_cleanup(engagement_id).await {
+                                            left_behind.set(
+                                                items.iter().filter(|i| i.status == crate::model::CleanupStatus::Present).count(),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        >
                             {EngagementStatus::ALL
                                 .iter()
                                 .map(|s| {
@@ -1409,6 +1428,11 @@ pub(super) fn EngagementForm(
                                 })
                                 .collect_view()}
                         </select>
+                        {move || (left_behind.get() > 0).then(|| view! {
+                            <p class="form-error" role="alert">
+                                {format!("{} item(s) on the Cleanup page are still on targets. Closing makes the list read-only.", left_behind.get())}
+                            </p>
+                        })}
                     </div>
                     <div class="field-row">
                         <div class="field">
