@@ -57,6 +57,10 @@ pub fn router() -> Router<ServerState> {
             "/api/v1/engagements/{id}/cleanup/{item_id}",
             patch(update_cleanup),
         )
+        .route(
+            "/api/v1/engagements/{id}/evidence/{evidence_id}/file",
+            get(download_evidence),
+        )
         .route("/api/v1/engagements/{id}/checklist", get(get_checklist))
         .route(
             "/api/v1/engagements/{id}/checklist/{item_id}",
@@ -329,6 +333,20 @@ async fn add_finding_file(
         Ok(v) => json_ok(StatusCode::CREATED, v),
         Err(e) => api_error(e),
     }
+}
+
+async fn download_evidence(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, evidence_id)): Path<(i64, i64)>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        let file = rest_api::evidence_file(&state.app.pool, &tok, id, evidence_id).await?;
+        crate::token_file_response(&state.app, evidence_id, file).await
+    }
+    .await;
+    result.unwrap_or_else(api_error)
 }
 
 async fn get_checklist(

@@ -139,6 +139,15 @@ rsync -a /var/lib/rfwt/files/ /backup/files/
 Encrypt backups at rest, and delete them on the same schedule as the
 engagement data retention you agreed with clients.
 
+The server can make the copy for you, also while running:
+
+```sh
+rfwt-server backup /backups/rfwt-2026-12-08
+rfwt-server restore /backups/rfwt-2026-12-08   # only where no database exists
+```
+
+Both read `RFWT_DATABASE_URL` and `RFWT_FILES_DIR`, or take `--workspace <dir>`.
+
 ### Restore
 
 1. Stop the service.

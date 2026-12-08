@@ -540,3 +540,70 @@ pub fn ProgressMeter(statuses: Vec<ItemStatus>) -> impl IntoView {
         </div>
     }
 }
+
+/// Keeps one filter in the address bar, so Back and shared links keep it.
+/// Runs in the browser only, so server rendering never differs.
+pub(crate) fn url_filter(
+    name: &'static str,
+    get: impl Fn() -> String + 'static,
+    set: impl Fn(String) + 'static,
+) {
+    Effect::new(move |ran: Option<()>| {
+        let value = get();
+        #[cfg(feature = "hydrate")]
+        {
+            let location = window().location();
+            let search = location.search().unwrap_or_default();
+            let Ok(params) = leptos::web_sys::UrlSearchParams::new_with_str(&search) else {
+                return;
+            };
+            if ran.is_none() {
+                if let Some(v) = params.get(name) {
+                    set(v);
+                }
+                return;
+            }
+            if value.is_empty() {
+                params.delete(name);
+            } else {
+                params.set(name, &value);
+            }
+            let query = String::from(params.to_string());
+            let mut url = location.pathname().unwrap_or_default();
+            if !query.is_empty() {
+                url = format!("{url}?{query}");
+            }
+            if let Ok(history) = window().history() {
+                let state = history.state().unwrap_or_default();
+                let _ = history.replace_state_with_url(&state, "", Some(&url));
+            }
+        }
+        #[cfg(not(feature = "hydrate"))]
+        let _ = (value, ran, name, &set);
+    });
+}
+
+/// Copies the text of a captured block.
+#[component]
+pub(crate) fn CopyButton(text: String, #[prop(into)] label: String) -> impl IntoView {
+    let copied = RwSignal::new(false);
+    let text = StoredValue::new(text);
+    view! {
+        <button
+            type="button"
+            class="btn small copy-button"
+            aria-label=format!("Copy {label}")
+            on:click=move |_| {
+                #[cfg(feature = "hydrate")]
+                {
+                    let _ = window().navigator().clipboard().write_text(&text.get_value());
+                    copied.set(true);
+                }
+                #[cfg(not(feature = "hydrate"))]
+                let _ = text;
+            }
+        >
+            <span aria-live="polite">{move || if copied.get() { "Copied" } else { "Copy" }}</span>
+        </button>
+    }
+}

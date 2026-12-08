@@ -220,6 +220,25 @@ pub fn FindingsPage() -> impl IntoView {
     let fix_filter = RwSignal::new(None::<FixStatus>);
     let sort = RwSignal::new(SortKey::Severity);
     let sort_dir = RwSignal::new(SortDir::Desc);
+    super::url_filter("q", move || query.get(), move |v| query.set(v));
+    super::url_filter(
+        "severity",
+        move || {
+            severity_filter
+                .get()
+                .map_or_else(String::new, |s| s.key().to_owned())
+        },
+        move |v| severity_filter.set(Severity::from_key(&v)),
+    );
+    super::url_filter(
+        "fix",
+        move || {
+            fix_filter
+                .get()
+                .map_or_else(String::new, |s| s.key().to_owned())
+        },
+        move |v| fix_filter.set(FixStatus::from_key(&v)),
+    );
     let navigate = use_navigate();
 
     Effect::new(move |_| {
@@ -2737,10 +2756,12 @@ pub(super) fn EvidenceBlock(
         EvidenceKind::Http => view! {
             <div class="evidence-part">
                 <h4 class="evidence-part-label">"Request"</h4>
+                <super::CopyButton text=ev.body.clone() label="request"/>
                 <pre class="code">{ev.body.clone()}</pre>
             </div>
             <div class="evidence-part">
                 <h4 class="evidence-part-label">"Response"</h4>
+                <super::CopyButton text=ev.body2.clone() label="response"/>
                 {if ev.body2.is_empty() {
                     view! { <p class="muted evidence-part-empty">"No response captured."</p> }.into_any()
                 } else {
@@ -2749,7 +2770,11 @@ pub(super) fn EvidenceBlock(
             </div>
         }
         .into_any(),
-        EvidenceKind::Output => view! { <pre class="code">{ev.body.clone()}</pre> }.into_any(),
+        EvidenceKind::Output => view! {
+            <super::CopyButton text=ev.body.clone() label="output"/>
+            <pre class="code">{ev.body.clone()}</pre>
+        }
+        .into_any(),
         EvidenceKind::Screenshot => view! {
             <figure class="screenshot">
                 <a href=format!("/files/{}", ev.id) target="_blank" rel="noopener">

@@ -17,6 +17,10 @@ Server (shared or cloud deployment; settings from environment variables,
 see docs/deployment.md):
     rfwt-server                    start the server
     rfwt-server --seed-example     add the example engagement and exit
+    rfwt-server backup <new-dir> [--workspace <dir>]
+                                   copy the database and evidence files
+    rfwt-server restore <backup-dir> [--workspace <dir>]
+                                   put a backup where no database exists yet
 
 Local workspace (one machine, loopback only, everything in one folder):
     rfwt-server init <dir> [--port N]     create a workspace (PM hub)
@@ -64,6 +68,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("init") => exit_on_error(init(&args[1..]).await),
         Some("open") => exit_on_error(open(&args[1..]).await),
         Some("verify") => exit_on_error(verify(&args[1..]).await),
+        Some("backup") => exit_on_error(backup(&args[1..]).await),
+        Some("restore") => exit_on_error(restore(&args[1..])),
         Some("wipe") => exit_on_error(wipe(&args[1..]).await),
         Some("package") => exit_on_error(package(&args[1..]).await),
         _ => serve(&args).await,
@@ -432,6 +438,118 @@ async fn wipe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 /// `verify [<dir>]`: read-only check of every activity hash chain.
 /// Exits with status 1 if any chain is broken.
+/// The database file and files folder that `backup` and `restore` work on.
+fn data_paths(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    if let Some(dir) = flag_value(args, "--workspace") {
+        let ws = Workspace::load(Path::new(dir))?;
+        return Ok((ws.database_file(), ws.files_dir()));
+    }
+    let url = env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db");
+    let path = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .unwrap_or(&url);
+    let path = path.split('?').next().unwrap_or(path);
+    Ok((
+        PathBuf::from(path),
+        PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
+    ))
+}
+
+/// The folder named on the command line, skipping `--workspace <dir>`.
+fn backup_dir(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if a == "--workspace" {
+            rest.next();
+        } else if !a.starts_with("--") {
+            return Ok(PathBuf::from(a));
+        }
+    }
+    Err(format!("missing backup folder\n\n{USAGE}").into())
+}
+
+/// Creates `dir` for this user only: a backup holds everything the server does.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+fn copy_files(from: &Path, to: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    private_dir(to)?;
+    if !from.is_dir() {
+        return Ok(0);
+    }
+    let mut copied = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// `backup <new-dir>`: safe while the server runs. The database is copied first,
+/// so every file it refers to is already on disk when the files are copied.
+async fn backup(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    let (database, files) = data_paths(args)?;
+    let dir = backup_dir(args)?;
+    if !database.is_file() {
+        return Err(format!("no database at {}", database.display()).into());
+    }
+    private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let target = dir.join("rfwt.db");
+    let target = target
+        .to_str()
+        .ok_or("the folder name is not valid UTF-8")?;
+    let pool =
+        sqlx::SqlitePool::connect_with(SqliteConnectOptions::new().filename(&database)).await?;
+    sqlx::query("VACUUM INTO ?")
+        .bind(target)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let copied = copy_files(&files, &dir.join("files"))?;
+    println!(
+        "backed up the database and {copied} files to {}\nIt is not encrypted: protect it like the server.",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// `restore <backup-dir>`: never overwrites. Move the old data away first.
+fn restore(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (database, files) = data_paths(args)?;
+    let dir = backup_dir(args)?;
+    let source = dir.join("rfwt.db");
+    if !source.is_file() {
+        return Err(format!("{} is not a backup folder", dir.display()).into());
+    }
+    let occupied = |p: &Path| p.is_dir() && p.read_dir().is_ok_and(|mut d| d.next().is_some());
+    let sidecar = |suffix: &str| PathBuf::from(format!("{}{suffix}", database.display()));
+    if database.exists() || sidecar("-wal").exists() || occupied(&files) {
+        return Err(format!(
+            "{} or {} already holds data. Stop the server and move them away first.",
+            database.display(),
+            files.display()
+        )
+        .into());
+    }
+    std::fs::copy(&source, &database)?;
+    if files.is_dir() {
+        std::fs::remove_dir(&files)?;
+    }
+    let copied = copy_files(&dir.join("files"), &files)?;
+    println!("restored the database and {copied} files. Check with: rfwt-server verify");
+    Ok(())
+}
+
 async fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::str::FromStr;

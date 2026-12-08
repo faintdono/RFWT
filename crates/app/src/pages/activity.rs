@@ -62,6 +62,14 @@ pub fn ActivityPage() -> impl IntoView {
     let loading_more = RwSignal::new(false);
     let load_error = RwSignal::new(None::<String>);
     let filter = RwSignal::new(0usize);
+    super::url_filter(
+        "show",
+        move || match filter.get() {
+            0 => String::new(),
+            i => FILTERS[i].0.to_owned(),
+        },
+        move |v| filter.set(FILTERS.iter().position(|f| f.0 == v).unwrap_or(0)),
+    );
     let load_seq = RwSignal::new(0usize);
     Effect::new(move |prev: Option<Option<i64>>| {
         let now = id.get();

@@ -960,6 +960,40 @@ async fn api_file_upload_is_only_ever_a_download() {
         .fetch_one(&pool)
         .await
         .unwrap();
+    // A token can fetch it too, from the path the export gives, and only on the
+    // engagement it belongs to.
+    let path = format!("/api/v1/engagements/{engagement}/evidence/{id}/file");
+    let export = send(
+        &router,
+        bearer_get(&format!("/api/v1/engagements/{engagement}/export"), &reader),
+    )
+    .await;
+    assert!(body_string(export).await.contains(&path));
+    let fetched = send(&router, bearer_get(&path, &reader)).await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(
+        fetched.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert!(
+        fetched.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(body_bytes(fetched).await, html);
+    for (uri, token) in [
+        (path.clone(), scoped.as_str()),
+        (
+            format!("/api/v1/engagements/{other}/evidence/{id}/file"),
+            writer.as_str(),
+        ),
+        (path.clone(), "rfwt_wrong"),
+    ] {
+        let refused = send(&router, bearer_get(&uri, token)).await;
+        assert!(refused.status().is_client_error(), "{uri}");
+    }
+
     let cookie = sign_in(&router).await;
     for uri in [format!("/files/{id}"), format!("/files/{id}/download")] {
         let r = send(&router, get(&uri, Some(&cookie))).await;
@@ -1030,7 +1064,7 @@ async fn cleanup_list_over_the_api_and_mcp() {
     assert_eq!(listed.status(), StatusCode::OK);
     let text = body_string(listed).await;
     assert!(
-        text.contains("svc_tmp") && text.contains("Removed"),
+        text.contains("svc_tmp") && text.contains("removed"),
         "{text}"
     );
 }
