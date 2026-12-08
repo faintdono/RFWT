@@ -829,7 +829,8 @@ pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), Serv
         }
         let mut tx = state.pool.begin().await?;
         let files: Vec<(String,)> = sqlx::query_as(
-            "SELECT file_name FROM evidence WHERE engagement_id = ? AND file_name IS NOT NULL",
+            "SELECT file_name FROM evidence WHERE engagement_id = ?1 AND file_name IS NOT NULL
+             UNION SELECT file_name FROM deleted_items WHERE engagement_id = ?1 AND file_name IS NOT NULL",
         )
         .bind(id)
         .fetch_all(&mut *tx)
@@ -841,6 +842,8 @@ pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), Serv
         count("DELETE FROM checklist_items WHERE engagement_id = ?").execute(&mut *tx).await?;
         count("DELETE FROM oplog_entries WHERE engagement_id = ?").execute(&mut *tx).await?;
         count("DELETE FROM members WHERE engagement_id = ?").execute(&mut *tx).await?;
+        count("DELETE FROM cleanup_items WHERE engagement_id = ?").execute(&mut *tx).await?;
+        count("DELETE FROM deleted_items WHERE engagement_id = ?").execute(&mut *tx).await?;
         count(
             "UPDATE api_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE engagement_id = ? AND revoked_at IS NULL",
@@ -1348,7 +1351,9 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             }),
             None => None,
         };
+        let revision = backend::findings::revision(&state.pool, finding_id).await?;
         Ok(Finding {
+            revision,
             id: finding_id,
             title,
             severity: parse("severity", &severity, Severity::from_key)?,
@@ -1541,11 +1546,27 @@ pub async fn update_finding(
     refs: String,
     cvss_vector: String,
     checklist_ref: String,
+    revision: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         auth::ensure_local(&state.pool, auth::Owned::Finding, finding_id).await?;
+        let checklist_ref = self::checklist_ref(&state.pool, id, &checklist_ref).await?;
+        // IMMEDIATE: nobody can save between the comparison and the update.
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let found: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM findings WHERE id = ? AND engagement_id = ?")
+                .bind(finding_id)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        found.ok_or(AppError::NotFound)?;
+        if backend::findings::revision(&mut *tx, finding_id).await? != revision {
+            return Err(AppError::invalid(
+                "Someone else changed this finding while you were editing. Copy your text, then close and reopen the form to see their version.",
+            ));
+        }
         let done = sqlx::query(
             "UPDATE findings SET title = ?, severity = ?, target = ?, description = ?, impact = ?,
                     remediation = ?, refs = ?, cvss_vector = ?, checklist_ref = ?,
@@ -1560,14 +1581,15 @@ pub async fn update_finding(
         .bind(limit("Remediation", &remediation, 50_000)?)
         .bind(limit("References", refs.trim(), 10_000)?)
         .bind(cvss(&cvss_vector)?)
-        .bind(self::checklist_ref(&state.pool, id, &checklist_ref).await?)
+        .bind(checklist_ref)
         .bind(finding_id)
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
             return Err(AppError::NotFound);
         }
+        tx.commit().await?;
         backend::activity::record(
             &state.pool,
             id,
@@ -1600,7 +1622,7 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
         // Evidence also linked elsewhere stays; the rest goes with the finding.
         let files = backend::evidence::prune(&mut *tx, id).await?;
         tx.commit().await?;
-        backend::files::remove(&state.files_dir, files).await;
+        backend::trash::remove_unkept(&state.pool, &state.files_dir, files).await?;
         leptos_axum::redirect(&format!("/engagements/{id}/findings"));
         backend::activity::record(
             &state.pool,
@@ -1704,7 +1726,7 @@ pub async fn delete_evidence(id: i64, evidence_id: i64) -> Result<(), ServerFnEr
         auth::authorize(&state.pool, &user, id, Need::Manage).await?;
         let label = backend::activity::evidence_label(&state.pool, evidence_id).await?;
         let file = backend::evidence::delete(&state.pool, id, evidence_id).await?;
-        backend::files::remove(&state.files_dir, file).await;
+        backend::trash::remove_unkept(&state.pool, &state.files_dir, file).await?;
         backend::activity::record(
             &state.pool,
             id,
@@ -2197,7 +2219,7 @@ pub async fn remove_checklist_from_engagement(
         // Evidence also linked to a finding stays; the rest goes with the items.
         let files = backend::evidence::prune(&mut *tx, id).await?;
         tx.commit().await?;
-        backend::files::remove(&state.files_dir, files).await;
+        backend::trash::remove_unkept(&state.pool, &state.files_dir, files).await?;
         backend::activity::record(&state.pool, id, &user, "checklist.removed", format!("Removed the checklist {source} ({removed} items, with their notes, comments and the evidence linked only to them)")).await?;
         Ok(removed as i64)
     })
@@ -2846,6 +2868,115 @@ pub async fn delete_engagement_field_def(field_id: i64) -> Result<(), ServerFnEr
             .execute(&state.pool)
             .await?;
         Ok(())
+    })
+    .await
+}
+
+// Deleted items ---------------------------------------------------------------
+
+/// What a PM can restore; empty for everyone else.
+#[server]
+pub async fn list_deleted(id: i64) -> Result<Vec<DeletedItem>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        let role = auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        if !role.can_manage() {
+            return Ok(Vec::new());
+        }
+        backend::trash::list(&state.pool, id).await
+    })
+    .await
+}
+
+#[server]
+pub async fn restore_deleted(id: i64, item_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let (kind, title) = backend::trash::restore(&state.pool, id, item_id).await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            &format!("{kind}.restored"),
+            format!("Restored the deleted {kind} \"{title}\""),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+#[server]
+pub async fn purge_deleted(id: i64, item_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Manage).await?;
+        let (kind, title) =
+            backend::trash::purge(&state.pool, &state.files_dir, id, item_id).await?;
+        backend::activity::record(
+            &state.pool,
+            id,
+            &user,
+            &format!("{kind}.purged"),
+            format!("Permanently removed the deleted {kind} \"{title}\""),
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+// Cleanup list ----------------------------------------------------------------
+
+#[server]
+pub async fn list_cleanup(id: i64) -> Result<Vec<CleanupItem>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        backend::cleanup::list(&state.pool, id).await
+    })
+    .await
+}
+
+#[server]
+pub async fn add_cleanup_item(
+    id: i64,
+    kind: String,
+    location: String,
+    detail: String,
+    note: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        backend::cleanup::add(&state.pool, id, &user, &kind, &location, &detail, &note).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[server]
+pub async fn set_cleanup_status(
+    id: i64,
+    item_id: i64,
+    status: String,
+    note: String,
+) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        backend::cleanup::set_status(&state.pool, id, &user, item_id, &status, &note).await
+    })
+    .await
+}
+
+#[server]
+pub async fn delete_cleanup_item(id: i64, item_id: i64) -> Result<(), ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        backend::cleanup::delete(&state.pool, id, &user, item_id).await
     })
     .await
 }

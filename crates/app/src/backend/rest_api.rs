@@ -98,6 +98,22 @@ pub struct UpdateChecklistItemInput {
 }
 
 #[derive(Deserialize)]
+pub struct AddCleanupInput {
+    pub kind: String,
+    pub location: String,
+    pub detail: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateCleanupInput {
+    pub status: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Deserialize)]
 pub struct AddOplogInput {
     #[serde(default)]
     pub at: String,
@@ -423,7 +439,9 @@ pub async fn get_finding(
         e.links = links.remove(&e.id).unwrap_or_default();
     }
 
+    let revision = super::findings::revision(pool, id).await?;
     Ok(Finding {
+        revision,
         id,
         title,
         severity: Severity::from_key(&severity).ok_or(AppError::Internal)?,
@@ -855,6 +873,65 @@ pub async fn list_oplog(
     token.require_engagement(engagement_id)?;
     ensure_engagement_exists(pool, engagement_id).await?;
     oplog::list(pool, engagement_id).await
+}
+
+pub async fn list_cleanup(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<Vec<crate::model::CleanupItem>, AppError> {
+    token.require_engagement(engagement_id)?;
+    ensure_engagement_exists(pool, engagement_id).await?;
+    super::cleanup::list(pool, engagement_id).await
+}
+
+async fn writable(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<(), AppError> {
+    token.require_engagement(engagement_id)?;
+    token.require_write()?;
+    super::auth::ensure_open(pool, engagement_id).await?;
+    ensure_engagement_exists(pool, engagement_id).await
+}
+
+pub async fn add_cleanup(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    input: AddCleanupInput,
+) -> Result<i64, AppError> {
+    writable(pool, token, engagement_id).await?;
+    super::cleanup::add(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        &input.kind,
+        &input.location,
+        &input.detail,
+        &input.note,
+    )
+    .await
+}
+
+pub async fn update_cleanup(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    item_id: i64,
+    input: UpdateCleanupInput,
+) -> Result<(), AppError> {
+    writable(pool, token, engagement_id).await?;
+    super::cleanup::set_status(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        item_id,
+        &input.status,
+        &input.note,
+    )
+    .await
 }
 
 pub async fn add_oplog_entry(

@@ -2037,10 +2037,9 @@ pub fn FindingPage() -> impl IntoView {
     let adding = RwSignal::new(had_upload.get_untracked());
     let link_open = RwSignal::new(false);
     let editing = RwSignal::new(false);
-    let edit_seed = RwSignal::new(None::<(i64, i64, Draft, Vec<ChecklistEntry>)>);
+    let edit_seed = RwSignal::new(None::<(i64, i64, String, Draft, Vec<ChecklistEntry>)>);
     let edit_gen = RwSignal::new(0_usize);
 
-    let ok_update = ok_trigger(update);
     let ok_add_text = ok_trigger(add_text);
     let ok_remove_evidence = ok_trigger(remove_evidence);
     let ok_fix = ok_trigger(fix);
@@ -2053,7 +2052,8 @@ pub fn FindingPage() -> impl IntoView {
             (
                 id.get(),
                 fid.get(),
-                ok_update.get(),
+                // Any outcome: a save refused as stale must load the newer version.
+                update.version().get(),
                 ok_add_text.get(),
                 ok_remove_evidence.get(),
                 links.version(),
@@ -2066,6 +2066,16 @@ pub fn FindingPage() -> impl IntoView {
         },
     );
 
+    // The evidence form is built on first open and then kept, so a closed dialog
+    // still holds what was typed. Set from an effect, never during server
+    // rendering: building the form while hydrating crashes the page, which
+    // happened on the way back from an upload.
+    let evidence_opened = RwSignal::new(false);
+    Effect::new(move |_| {
+        if adding.get() && !evidence_opened.get_untracked() {
+            evidence_opened.set(true);
+        }
+    });
     let modal_target = Memo::new(move |_| match (engagement.get(), finding.get()) {
         (Some(Ok(ref e)), Some(Ok(ref f)))
             if e.role.can_contribute() && !f.handoff.as_ref().is_some_and(|h| h.foreign) =>
@@ -2224,6 +2234,7 @@ pub fn FindingPage() -> impl IntoView {
                                                             edit_seed.set(Some((
                                                                 eid,
                                                                 finding_id,
+                                                                editable.get_value().revision,
                                                                 Draft::from(editable.get_value()),
                                                                 checklist_items.get_value(),
                                                             )));
@@ -2590,7 +2601,7 @@ pub fn FindingPage() -> impl IntoView {
                                     view! {
                                         <section class="danger-zone finding-delete" aria-labelledby="danger-h">
                                             <h2 id="danger-h">"Delete finding"</h2>
-                                            <p class="muted">"Removes the finding and all of its evidence, including uploaded files."</p>
+                                            <p class="muted">"Removes the finding and the evidence only on it. A PM can restore them from the Activity page."</p>
                                             <ConfirmDelete
                                                 label="Delete finding"
                                                 aria_label=delete_label.clone()
@@ -2606,7 +2617,7 @@ pub fn FindingPage() -> impl IntoView {
                                                         disabled=move || remove.pending().get()
                                                         aria-busy=move || remove.pending().get().to_string()
                                                     >
-                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete permanently" }}
+                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete finding" }}
                                                     </button>
                                                 </ActionForm>
                                             </ConfirmDelete>
@@ -2624,11 +2635,12 @@ pub fn FindingPage() -> impl IntoView {
             {move || {
                 editing.get().then(|| {
                     let _g = edit_gen.get();
-                    edit_seed.get().map(|(eid, finding_id, draft, chk)| {
+                    edit_seed.get().map(|(eid, finding_id, revision, draft, chk)| {
                         view! {
                             <ActionForm action=update>
                                 <input type="hidden" name="id" value=eid/>
                                 <input type="hidden" name="finding_id" value=finding_id/>
+                                <input type="hidden" name="revision" value=revision/>
                                 <FindingFields checklist=Some(chk) draft=draft/>
                                 {form_status(update.value(), None)}
                                 <div class="modal-actions">
@@ -2656,8 +2668,7 @@ pub fn FindingPage() -> impl IntoView {
         </Modal>
         <Modal open=adding title="Add evidence" wide=true>
             {move || {
-                adding.get().then(|| {
-                    modal_target.get().map(|(eid, owner)| {
+                    evidence_opened.get().then(|| modal_target.get()).flatten().map(|(eid, owner)| {
                         view! {
                             <AddEvidence
                                 engagement=eid
@@ -2668,7 +2679,6 @@ pub fn FindingPage() -> impl IntoView {
                             />
                         }
                     })
-                })
             }}
         </Modal>
         <super::evidence::LinkModal
@@ -2902,33 +2912,34 @@ pub(super) fn AddEvidence(
             None
         }
     });
-    // Reset the inputs after a successful save or when the modal closes.
+    // What was typed survives closing the dialog (Escape, a click outside), so
+    // it is cleared only by a successful save or by Cancel.
     let form = NodeRef::<leptos::html::Form>::new();
     let upload_form = NodeRef::<leptos::html::Form>::new();
-    Effect::new(move |prev: Option<usize>| {
-        let v = action.version().get();
-        if prev.is_some_and(|p| p != v)
-            && submitted_here.get_untracked()
-            && matches!(action.value().get_untracked(), Some(Ok(())))
-            && let Some(form) = form.get_untracked()
-        {
-            form.reset();
+    // Name of the file waiting to be uploaded, shown in the drop zone.
+    let chosen = RwSignal::new(None::<String>);
+    let dragging = RwSignal::new(false);
+    let discard = move || {
+        chosen.set(None);
+        if let Some(f) = form.get_untracked() {
+            f.reset();
         }
-        v
+        if let Some(f) = upload_form.get_untracked() {
+            f.reset();
+        }
+        kind.set(EvidenceKind::Http);
+    };
+    Effect::new(move |_| {
+        if matches!(action.value().get(), Some(Ok(()))) && submitted_here.get_untracked() {
+            discard();
+            submitted_here.set(false);
+        }
     });
     if let Some(open_sig) = open {
         Effect::new(move |prev: Option<bool>| {
             let now = open_sig.get();
             if prev == Some(true) && !now {
-                submitted_here.set(false);
                 uploading.set(false);
-                if let Some(f) = form.get_untracked() {
-                    f.reset();
-                }
-                if let Some(uf) = upload_form.get_untracked() {
-                    uf.reset();
-                }
-                kind.set(EvidenceKind::Http);
             }
             now
         });
@@ -2949,6 +2960,7 @@ pub(super) fn AddEvidence(
             return false;
         };
         input.set_files(Some(&files));
+        chosen.set(Some(file.name()));
         if let Some(title) = title_input.get_untracked()
             && title.value().is_empty()
         {
@@ -2984,14 +2996,15 @@ pub(super) fn AddEvidence(
     let on_drop = move |ev: leptos::ev::DragEvent| {
         // Without this the browser would navigate away to a dropped file.
         ev.prevent_default();
+        dragging.set(false);
         #[cfg(feature = "hydrate")]
         take_image(ev.data_transfer());
     };
 
     let body = view! {
         <div on:paste=on_paste on:drop=on_drop on:dragover=move |ev: leptos::ev::DragEvent| ev.prevent_default()>
-            {upload}
-            <fieldset class="segmented">
+        <div class="evidence-layout">
+            <fieldset class="segmented evidence-types">
                 <legend class="visually-hidden">"Evidence type"</legend>
                 {EvidenceKind::ALL
                     .iter()
@@ -3012,6 +3025,8 @@ pub(super) fn AddEvidence(
                     })
                     .collect_view()}
             </fieldset>
+            <div class="evidence-pane">
+            {upload}
             <div hidden=move || kind.get().has_file()>
                 <ActionForm
                     action=action
@@ -3045,6 +3060,7 @@ pub(super) fn AddEvidence(
                                     type="button"
                                     class="btn"
                                     on:click=move |_| {
+                                        discard();
                                         if let Some(o) = open {
                                             o.set(false);
                                         }
@@ -3095,19 +3111,38 @@ pub(super) fn AddEvidence(
                         <label for="up-title">"Title"</label>
                         <input node_ref=title_input id="up-title" name="title" required maxlength="300" autocomplete="off"/>
                     </div>
-                    <div class="field wide">
-                        <label for="up-file">{move || if kind.get() == EvidenceKind::File { "File" } else { "Screenshot" }}</label>
+                    <label
+                        class="dropzone field wide"
+                        class:dragging=move || dragging.get()
+                        on:dragover=move |_| dragging.set(true)
+                        on:dragleave=move |_| dragging.set(false)
+                    >
                         <input
                             node_ref=file_input
                             id="up-file"
+                            class="visually-hidden"
                             name="file"
                             type="file"
                             accept=move || (kind.get() != EvidenceKind::File).then_some("image/png,image/jpeg,image/gif,image/webp")
                             required
                             aria-describedby="up-file-help"
+                            on:change=move |_| {
+                                // The browser's value is a fake path ending in the file name.
+                                let value = file_input.get_untracked().map(|i| i.value()).unwrap_or_default();
+                                let name = value.rsplit(['\\', '/']).next().unwrap_or_default();
+                                chosen.set((!name.is_empty()).then(|| name.to_owned()));
+                            }
                         />
-                        <p id="up-file-help" class="help">{move || if kind.get() == EvidenceKind::File { "Any file, such as a capture or archive. It is hashed and only offered as a download." } else { "PNG, JPEG, GIF or WebP. You can also paste or drop an image here." }}</p>
-                    </div>
+                        <span class="dropzone-text">
+                            {move || if kind.get() == EvidenceKind::File { "Drop or paste your file here. " } else { "Drop or paste your image here. " }}
+                            <span class="dropzone-link">"Select a file"</span>
+                            " from your computer."
+                        </span>
+                        {move || chosen.get().map(|name| view! { <span class="dropzone-file mono">{name}</span> })}
+                        <span id="up-file-help" class="help">
+                            {move || if kind.get() == EvidenceKind::File { "Any file. It is hashed and only offered as a download." } else { "PNG, JPEG, GIF or WebP." }}
+                        </span>
+                    </label>
                 </div>
                 {if in_modal {
                     view! {
@@ -3116,6 +3151,7 @@ pub(super) fn AddEvidence(
                                 type="button"
                                 class="btn"
                                 on:click=move |_| {
+                                    discard();
                                     if let Some(o) = open {
                                         o.set(false);
                                     }
@@ -3126,7 +3162,7 @@ pub(super) fn AddEvidence(
                             <button
                                 class="btn primary"
                                 type="submit"
-                                disabled=move || uploading.get()
+                                disabled=move || uploading.get() || chosen.with(Option::is_none)
                                 aria-busy=move || uploading.get().to_string()
                             >
                                 {move || if uploading.get() { "Uploading…" } else { "Upload" }}
@@ -3139,7 +3175,7 @@ pub(super) fn AddEvidence(
                         <button
                             class="btn primary"
                             type="submit"
-                            disabled=move || uploading.get()
+                            disabled=move || uploading.get() || chosen.with(Option::is_none)
                             aria-busy=move || uploading.get().to_string()
                         >
                             {move || if uploading.get() { "Uploading…" } else { "Upload" }}
@@ -3148,6 +3184,8 @@ pub(super) fn AddEvidence(
                     .into_any()
                 }}
             </form>
+            </div>
+        </div>
         </div>
     };
 

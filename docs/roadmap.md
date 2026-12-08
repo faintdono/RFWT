@@ -27,13 +27,12 @@ Done and removed from the table: deleted oplog entries are kept whole in the act
 
 ## Phase 2: capture during the work
 
-Done and removed from the table: any file can be attached as evidence (50 MB by default, download only), and the API accepts file uploads.
+Done and removed from the table: any file can be attached as evidence (50 MB by default, download only), the API accepts file uploads, and each engagement has a cleanup list.
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
 | Tool import | None | Burp, Nmap, Nessus and Nuclei files import after a preview; the original file is kept as evidence | L | General attachments |
 | Capture helpers | No clients; API tokens can upload files but cannot download them | A Burp or Caido extension sends evidence; a shell hook writes oplog entries | M | API file upload |
-| Cleanup list | None | Accounts, files and persistence left on targets are listed with removal status | S–M | |
 
 ## Phase 3: accounts and data protection
 

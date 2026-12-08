@@ -3,16 +3,23 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
-use super::{Avatar, Loading, err_text, error_view, use_engagement, use_id, with_id};
-use crate::{api::list_activity, model::ActivityEntry};
+use super::{
+    Avatar, ConfirmDelete, Loading, action_error, err_text, error_view, form_status, ok_version,
+    use_engagement, use_id, with_id,
+};
+use crate::{
+    api::{PurgeDeleted, RestoreDeleted, list_activity, list_deleted},
+    model::{ActivityEntry, DeletedItem},
+};
 
 /// Filter chips: label and the action prefixes it covers.
-const FILTERS: [(&str, &[&str]); 7] = [
+const FILTERS: [(&str, &[&str]); 8] = [
     ("All", &[]),
     ("Evidence", &["evidence."]),
     ("Findings", &["finding."]),
     ("Checklist", &["checklist."]),
     ("Operation log", &["oplog."]),
+    ("Cleanup", &["cleanup."]),
     ("Team", &["member.", "engagement."]),
     ("Exports", &["export."]),
 ];
@@ -27,6 +34,7 @@ fn category(action: &str) -> &'static str {
         "engagement" => "Engagement",
         "export" => "Export",
         "oplog" => "Operation log",
+        "cleanup" => "Cleanup",
         _ => "Other",
     }
 }
@@ -37,9 +45,15 @@ const PAGE: usize = 100;
 pub fn ActivityPage() -> impl IntoView {
     let id = use_id("id");
     let engagement = use_engagement();
+    let restore = ServerAction::<RestoreDeleted>::new();
+    let purge = ServerAction::<PurgeDeleted>::new();
     let first = Resource::new(
-        move || id.get(),
-        |id| with_id(id, |id| list_activity(id, None)),
+        move || (id.get(), restore.version().get(), purge.version().get()),
+        |(id, ..)| with_id(id, |id| list_activity(id, None)),
+    );
+    let deleted = Resource::new(
+        move || (id.get(), restore.version().get(), purge.version().get()),
+        |(id, ..)| with_id(id, list_deleted),
     );
     // Older pages appended by "Load older".
     let older = RwSignal::new(Vec::<ActivityEntry>::new());
@@ -117,6 +131,7 @@ pub fn ActivityPage() -> impl IntoView {
                             </a>
                         </div>
                     </header>
+                    <DeletedItems items=deleted restore=restore purge=purge/>
                     <div class="filter-chips" role="group" aria-label="Filter activity">
                         {FILTERS
                             .iter()
@@ -239,5 +254,72 @@ pub fn ActivityPage() -> impl IntoView {
                     .into_any()
             })}
         </Suspense>
+    }
+}
+
+/// Deleted findings and evidence, for PMs. Absent when there is nothing to restore.
+#[component]
+fn DeletedItems(
+    items: Resource<Result<Vec<DeletedItem>, ServerFnError>>,
+    restore: ServerAction<RestoreDeleted>,
+    purge: ServerAction<PurgeDeleted>,
+) -> impl IntoView {
+    let id = use_id("id");
+    view! {
+        <Transition>
+            {move || Suspend::new(async move {
+                let (Ok(list), Some(eid)) = (items.await, id.get_untracked()) else {
+                    return None;
+                };
+                (!list.is_empty())
+                    .then(|| {
+                        view! {
+                            <section class="section panel-static" aria-labelledby="deleted-h">
+                                <h2 id="deleted-h">"Recently deleted"</h2>
+                                {form_status(restore.value(), None)}
+                                <ul class="plain">
+                                    {list
+                                        .into_iter()
+                                        .map(|item| {
+                                            let label = format!("{} {}", item.kind, item.title);
+                                            let restore_label = format!("Restore {label}");
+                                            let purge_label = format!("Remove {label} for good");
+                                            view! {
+                                                <li class="deleted-row">
+                                                    <span class="chip neutral">{item.kind}</span>
+                                                    <span class="deleted-title">{item.title}</span>
+                                                    <time class="mono muted" datetime=item.deleted_at.clone()>
+                                                        {item.deleted_at.get(..16).unwrap_or_default().replace('T', " ")}
+                                                    </time>
+                                                    <ActionForm action=restore>
+                                                        <input type="hidden" name="id" value=eid/>
+                                                        <input type="hidden" name="item_id" value=item.id/>
+                                                        <button class="btn small" type="submit" aria-label=restore_label>
+                                                            "Restore"
+                                                        </button>
+                                                    </ActionForm>
+                                                    <ConfirmDelete
+                                                        label="Remove for good"
+                                                        aria_label=purge_label
+                                                        close_on=ok_version(purge)
+                                                        error=action_error(purge)
+                                                    >
+                                                        <ActionForm action=purge>
+                                                            <input type="hidden" name="id" value=eid/>
+                                                            <input type="hidden" name="item_id" value=item.id/>
+                                                            <p class="help">"This cannot be undone."</p>
+                                                            <button class="btn danger small" type="submit">"Remove for good"</button>
+                                                        </ActionForm>
+                                                    </ConfirmDelete>
+                                                </li>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </ul>
+                            </section>
+                        }
+                    })
+            })}
+        </Transition>
     }
 }

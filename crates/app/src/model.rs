@@ -94,6 +94,38 @@ keyed_enum! {
 }
 
 keyed_enum! {
+    /// Something testing left on a target.
+    CleanupKind {
+        Account => "account", "Account";
+        File => "file", "File";
+        Persistence => "persistence", "Persistence";
+        Other => "other", "Other";
+    }
+}
+
+keyed_enum! {
+    CleanupStatus {
+        Present => "present", "Still there";
+        Removed => "removed", "Removed";
+        Left => "left", "Left for client";
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CleanupItem {
+    pub id: i64,
+    pub kind: CleanupKind,
+    pub location: String,
+    pub detail: String,
+    pub status: CleanupStatus,
+    pub note: String,
+    pub added_by: String,
+    pub created_at: String,
+    /// Owned by another RFWT (arrived in a package), so read-only here.
+    pub foreign: bool,
+}
+
+keyed_enum! {
     EvidenceKind {
         Http => "http", "HTTP";
         Output => "output", "Tool output";
@@ -403,6 +435,8 @@ pub struct Finding {
     pub checklist_title: Option<String>,
     pub created_by: String,
     pub created_at: String,
+    /// Sent back by the edit form so a stale save is refused.
+    pub revision: String,
     pub updated_at: String,
     pub evidence: Vec<Evidence>,
     /// Review and ownership, only on engagements handed off with packages.
@@ -563,6 +597,16 @@ pub struct OplogEntry {
 }
 
 /// One line of an engagement's activity log.
+/// A deleted finding or piece of evidence that can still be restored.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct DeletedItem {
+    pub id: i64,
+    /// `finding` or `evidence`.
+    pub kind: String,
+    pub title: String,
+    pub deleted_at: String,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ActivityEntry {
     pub id: i64,

@@ -977,3 +977,60 @@ async fn api_file_upload_is_only_ever_a_download() {
         assert_eq!(body_bytes(r).await, html);
     }
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn cleanup_list_over_the_api_and_mcp() {
+    let _serial = serial();
+    let dir = TempDir::new("cleanup");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let make = |scope| tokens::create(&pool, admin_id, "ci", scope, None, None);
+    let writer = make(TokenScope::ReadWrite).await.unwrap().token;
+    let reader = make(TokenScope::Read).await.unwrap().token;
+    let call = |method: &str, uri: String, token: &str, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let base = format!("/api/v1/engagements/{engagement}/cleanup");
+    let item = r#"{"kind":"account","location":"dc01","detail":"svc_tmp"}"#.to_owned();
+
+    let refused = send(&router, call("POST", base.clone(), &reader, item.clone())).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let created = send(&router, call("POST", base.clone(), &writer, item)).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let (id,): (i64,) = sqlx::query_as("SELECT id FROM cleanup_items")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let done = send(
+        &router,
+        call(
+            "PATCH",
+            format!("{base}/{id}"),
+            &writer,
+            r#"{"status":"removed"}"#.to_owned(),
+        ),
+    )
+    .await;
+    assert_eq!(done.status(), StatusCode::OK);
+
+    let mcp = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_cleanup","arguments":{{"engagement_id":{engagement}}}}}}}"#
+    );
+    let listed = send(&router, call("POST", "/mcp".to_owned(), &reader, mcp)).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let text = body_string(listed).await;
+    assert!(
+        text.contains("svc_tmp") && text.contains("Removed"),
+        "{text}"
+    );
+}

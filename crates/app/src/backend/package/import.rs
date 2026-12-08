@@ -73,6 +73,7 @@ pub struct Changes {
     pub checklist: Count,
     pub comments: Count,
     pub oplog: Count,
+    pub cleanup: Count,
     pub activity: u32,
     /// Findings whose PM review changed (issue packages).
     pub reviews: u32,
@@ -89,6 +90,7 @@ impl fmt::Display for Changes {
             ("checklist items", self.checklist),
             ("checklist comments", self.comments),
             ("log entries", self.oplog),
+            ("cleanup items", self.cleanup),
         ] {
             if !c.is_empty() {
                 parts.push(format!("{name} +{} ~{} -{}", c.added, c.changed, c.removed));
@@ -416,6 +418,8 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
         "UPDATE evidence SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE oplog_entries SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE cleanup_items SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE evidence_links SET origin_instance = NULL
          WHERE origin_instance = ?2
@@ -760,6 +764,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.checklist().await?;
         self.evidence(files).await?;
         self.oplog().await?;
+        self.cleanup().await?;
         self.deletions(files).await?;
         self.activity().await?;
         Ok(())
@@ -1341,6 +1346,63 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    async fn cleanup(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for c in &pkg.contents.cleanup {
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM cleanup_items
+                     WHERE uuid = ? AND engagement_id = ?",
+                    &c.uuid,
+                )
+                .await?;
+            let owner = self.owner(&c.origin).to_owned();
+            match self.decide("a cleanup item", local, &c.origin) {
+                Act::Insert => {
+                    sqlx::query(
+                        "INSERT INTO cleanup_items (uuid, engagement_id, kind, location, detail,
+                             status, note, added_by, created_at, updated_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&c.uuid)
+                    .bind(self.eid)
+                    .bind(&c.kind)
+                    .bind(&c.location)
+                    .bind(&c.detail)
+                    .bind(&c.status)
+                    .bind(&c.note)
+                    .bind(&c.added_by)
+                    .bind(&c.created_at)
+                    .bind(&c.updated_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.cleanup.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE cleanup_items SET kind = ?1, location = ?2, detail = ?3,
+                                status = ?4, note = ?5, updated_at = ?6
+                         WHERE id = ?7 AND (kind IS NOT ?1 OR location IS NOT ?2
+                             OR detail IS NOT ?3 OR status IS NOT ?4 OR note IS NOT ?5)",
+                    )
+                    .bind(&c.kind)
+                    .bind(&c.location)
+                    .bind(&c.detail)
+                    .bind(&c.status)
+                    .bind(&c.note)
+                    .bind(&c.updated_at)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.cleanup.changed += changed.rows_affected() as u32;
+                }
+                Act::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Rows the signer owns here that its snapshot no longer has. From the
     /// PM's RFWT this also removes checklist items it took off.
     async fn deletions(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
@@ -1354,6 +1416,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         );
         let evidence = keep(c.evidence.iter().map(|v| &v.uuid).collect());
         let oplog = keep(c.oplog.iter().map(|o| &o.uuid).collect());
+        let cleanup = keep(c.cleanup.iter().map(|x| &x.uuid).collect());
         let comments = keep(
             c.checklist
                 .iter()
@@ -1370,7 +1433,14 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 5] = [
+        let plan: [Step; 6] = [
+            (
+                "SELECT id, uuid FROM cleanup_items
+                 WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM cleanup_items WHERE id = ?",
+                &cleanup,
+                Some(|c| &mut c.cleanup.removed),
+            ),
             (
                 "SELECT l.id, l.uuid FROM evidence_links l JOIN evidence v ON v.id = l.evidence_id
                  WHERE v.engagement_id = ?1 AND l.origin_instance = ?2",
