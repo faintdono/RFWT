@@ -1678,6 +1678,79 @@
     outline-offset: 2px;
   }
 
+  /* Add evidence: types in a side menu, the chosen form beside it. */
+  .evidence-layout {
+    display: grid;
+    grid-template-columns: 10rem minmax(0, 1fr);
+    gap: var(--space-4);
+    align-items: stretch;
+  }
+
+  .evidence-layout > .evidence-types {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-self: stretch;
+    justify-content: flex-start;
+    border: 0;
+    border-inline-end: 1px solid var(--color-rule);
+    border-radius: 0;
+    padding: 0 var(--space-3) 0 0;
+  }
+
+  .evidence-pane {
+    min-width: 0;
+  }
+
+  .dropzone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    min-height: 14rem;
+    padding: var(--space-4);
+    border: 1px dashed var(--color-control-edge);
+    border-radius: var(--radius);
+    background: var(--color-ground);
+    text-align: center;
+    cursor: pointer;
+  }
+
+  .dropzone:hover,
+  .dropzone.dragging {
+    border-color: var(--color-action);
+    background: var(--color-action-soft);
+  }
+
+  .dropzone:has(input:focus-visible) {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  .dropzone-link {
+    color: var(--color-action);
+    text-decoration: underline;
+  }
+
+  .dropzone-file {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    font-weight: 600;
+  }
+
+  @media (max-width: 40rem) {
+    .evidence-layout {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .evidence-layout > .evidence-types {
+      flex-direction: row;
+      flex-wrap: wrap;
+      border-inline-end: 0;
+      padding: 0;
+    }
+  }
+
   /* Checklist tabs: one per checklist on the engagement. Pill tabs wrap onto
      more rows cleanly, so every tab and the active one stay visible. */
   .tabbar {

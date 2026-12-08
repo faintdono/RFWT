@@ -2916,7 +2916,11 @@ pub(super) fn AddEvidence(
     // it is cleared only by a successful save or by Cancel.
     let form = NodeRef::<leptos::html::Form>::new();
     let upload_form = NodeRef::<leptos::html::Form>::new();
+    // Name of the file waiting to be uploaded, shown in the drop zone.
+    let chosen = RwSignal::new(None::<String>);
+    let dragging = RwSignal::new(false);
     let discard = move || {
+        chosen.set(None);
         if let Some(f) = form.get_untracked() {
             f.reset();
         }
@@ -2956,6 +2960,7 @@ pub(super) fn AddEvidence(
             return false;
         };
         input.set_files(Some(&files));
+        chosen.set(Some(file.name()));
         if let Some(title) = title_input.get_untracked()
             && title.value().is_empty()
         {
@@ -2991,14 +2996,15 @@ pub(super) fn AddEvidence(
     let on_drop = move |ev: leptos::ev::DragEvent| {
         // Without this the browser would navigate away to a dropped file.
         ev.prevent_default();
+        dragging.set(false);
         #[cfg(feature = "hydrate")]
         take_image(ev.data_transfer());
     };
 
     let body = view! {
         <div on:paste=on_paste on:drop=on_drop on:dragover=move |ev: leptos::ev::DragEvent| ev.prevent_default()>
-            {upload}
-            <fieldset class="segmented">
+        <div class="evidence-layout">
+            <fieldset class="segmented evidence-types">
                 <legend class="visually-hidden">"Evidence type"</legend>
                 {EvidenceKind::ALL
                     .iter()
@@ -3019,6 +3025,8 @@ pub(super) fn AddEvidence(
                     })
                     .collect_view()}
             </fieldset>
+            <div class="evidence-pane">
+            {upload}
             <div hidden=move || kind.get().has_file()>
                 <ActionForm
                     action=action
@@ -3103,19 +3111,38 @@ pub(super) fn AddEvidence(
                         <label for="up-title">"Title"</label>
                         <input node_ref=title_input id="up-title" name="title" required maxlength="300" autocomplete="off"/>
                     </div>
-                    <div class="field wide">
-                        <label for="up-file">{move || if kind.get() == EvidenceKind::File { "File" } else { "Screenshot" }}</label>
+                    <label
+                        class="dropzone field wide"
+                        class:dragging=move || dragging.get()
+                        on:dragover=move |_| dragging.set(true)
+                        on:dragleave=move |_| dragging.set(false)
+                    >
                         <input
                             node_ref=file_input
                             id="up-file"
+                            class="visually-hidden"
                             name="file"
                             type="file"
                             accept=move || (kind.get() != EvidenceKind::File).then_some("image/png,image/jpeg,image/gif,image/webp")
                             required
                             aria-describedby="up-file-help"
+                            on:change=move |_| {
+                                // The browser's value is a fake path ending in the file name.
+                                let value = file_input.get_untracked().map(|i| i.value()).unwrap_or_default();
+                                let name = value.rsplit(['\\', '/']).next().unwrap_or_default();
+                                chosen.set((!name.is_empty()).then(|| name.to_owned()));
+                            }
                         />
-                        <p id="up-file-help" class="help">{move || if kind.get() == EvidenceKind::File { "Any file, such as a capture or archive. It is hashed and only offered as a download." } else { "PNG, JPEG, GIF or WebP. You can also paste or drop an image here." }}</p>
-                    </div>
+                        <span class="dropzone-text">
+                            {move || if kind.get() == EvidenceKind::File { "Drop or paste your file here. " } else { "Drop or paste your image here. " }}
+                            <span class="dropzone-link">"Select a file"</span>
+                            " from your computer."
+                        </span>
+                        {move || chosen.get().map(|name| view! { <span class="dropzone-file mono">{name}</span> })}
+                        <span id="up-file-help" class="help">
+                            {move || if kind.get() == EvidenceKind::File { "Any file. It is hashed and only offered as a download." } else { "PNG, JPEG, GIF or WebP." }}
+                        </span>
+                    </label>
                 </div>
                 {if in_modal {
                     view! {
@@ -3135,7 +3162,7 @@ pub(super) fn AddEvidence(
                             <button
                                 class="btn primary"
                                 type="submit"
-                                disabled=move || uploading.get()
+                                disabled=move || uploading.get() || chosen.with(Option::is_none)
                                 aria-busy=move || uploading.get().to_string()
                             >
                                 {move || if uploading.get() { "Uploading…" } else { "Upload" }}
@@ -3148,7 +3175,7 @@ pub(super) fn AddEvidence(
                         <button
                             class="btn primary"
                             type="submit"
-                            disabled=move || uploading.get()
+                            disabled=move || uploading.get() || chosen.with(Option::is_none)
                             aria-busy=move || uploading.get().to_string()
                         >
                             {move || if uploading.get() { "Uploading…" } else { "Upload" }}
@@ -3157,6 +3184,8 @@ pub(super) fn AddEvidence(
                     .into_any()
                 }}
             </form>
+            </div>
+        </div>
         </div>
     };
 
