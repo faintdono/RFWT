@@ -6857,3 +6857,23 @@
     align-self: flex-end;
   }
 }
+
+/* CVSS 4.0 */
+@layer pages {
+  .cvss4-optional > summary {
+    min-height: var(--control-h);
+    padding: var(--space-2) 0;
+    color: var(--color-ink);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .cvss4-optional[open] > summary {
+    margin-bottom: var(--space-3);
+  }
+
+  .cvss-vector {
+    overflow-wrap: anywhere;
+  }
+}
