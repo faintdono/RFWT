@@ -780,15 +780,17 @@ impl From<FindingTemplate> for Draft {
 enum CalcMode {
     None,
     Cvss31,
+    Cvss40,
     RiskMatrix,
     Owasp,
     Dread,
 }
 
 impl CalcMode {
-    const ALL: [CalcMode; 5] = [
+    const ALL: [CalcMode; 6] = [
         CalcMode::None,
         CalcMode::Cvss31,
+        CalcMode::Cvss40,
         CalcMode::RiskMatrix,
         CalcMode::Owasp,
         CalcMode::Dread,
@@ -798,6 +800,7 @@ impl CalcMode {
         match self {
             Self::None => "Unscored",
             Self::Cvss31 => "CVSS 3.1",
+            Self::Cvss40 => "CVSS 4.0",
             Self::RiskMatrix => "Risk Matrix",
             Self::Owasp => "OWASP Risk",
             Self::Dread => "DREAD",
@@ -805,13 +808,14 @@ impl CalcMode {
     }
 }
 
-/// Interactive multi-scheme score calculator (CVSS 3.1, 5x5 Risk Matrix,
+/// Interactive multi-scheme score calculator (CVSS 3.1 and 4.0, 5x5 Risk Matrix,
 /// OWASP Risk Assessment in 3 Levels & 5 Levels, and DREAD) bound to a hidden
 /// `cvss_vector` input.
 #[component]
 fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl IntoView {
     use crate::cvss::{
-        CalcKind, CvssMetrics, DreadMetrics, OwaspMetrics, OwaspScale, RiskMatrixMetrics,
+        CalcKind, Cvss4Metrics, CvssMetrics, DreadMetrics, OwaspMetrics, OwaspScale,
+        RiskMatrixMetrics,
     };
 
     let trimmed = initial_vector.trim().to_owned();
@@ -819,6 +823,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         CalcMode::None
     } else {
         match crate::cvss::parse(&trimmed).map(|p| p.kind) {
+            Ok(CalcKind::Cvss40) => CalcMode::Cvss40,
+            // A stored 4.0 vector that no longer parses stays in its own box.
+            Err(_) if trimmed.starts_with("CVSS:4") => CalcMode::Cvss40,
             Ok(CalcKind::RiskMatrix) => CalcMode::RiskMatrix,
             Ok(CalcKind::Owasp) => CalcMode::Owasp,
             Ok(CalcKind::Dread) => CalcMode::Dread,
@@ -829,6 +836,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
     let initial_owasp = OwaspMetrics::from_vector(&trimmed).unwrap_or_default();
     let mode = RwSignal::new(initial_mode);
     let cvss_m = RwSignal::new(CvssMetrics::from_vector(&trimmed).unwrap_or_default());
+    let cvss4_m = RwSignal::new(Cvss4Metrics::from_vector(&trimmed).unwrap_or_default());
     let risk_m = RwSignal::new(RiskMatrixMetrics::from_vector(&trimmed).unwrap_or_default());
     let owasp_m = RwSignal::new(initial_owasp);
     let owasp_vec_text = RwSignal::new(initial_owasp.to_bare_vector());
@@ -846,6 +854,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         let next_vec = match next {
             CalcMode::None => String::new(),
             CalcMode::Cvss31 => cvss_m.get_untracked().to_vector(),
+            CalcMode::Cvss40 => cvss4_m.get_untracked().to_vector(),
             CalcMode::RiskMatrix => risk_m.get_untracked().to_vector(),
             CalcMode::Owasp => {
                 let cur = owasp_m.get_untracked();
@@ -1130,6 +1139,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                         let val = event_target_value(&ev);
                                         if let Some(parsed) = CvssMetrics::from_vector(&val) {
                                             cvss_m.set(parsed);
+                                        } else if let Some(parsed) = Cvss4Metrics::from_vector(&val) {
+                                            cvss4_m.set(parsed);
+                                            mode.set(CalcMode::Cvss40);
                                         }
                                         vector.set(val);
                                     }
@@ -1137,6 +1149,11 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                             </div>
                         </div>
                     </div>
+                </div>
+
+                // CVSS 4.0 calculator + two-way vector box
+                <div class="calc-body" hidden=move || mode.get() != CalcMode::Cvss40>
+                    <Cvss4Calculator metrics=cvss4_m vector=vector scored=scored/>
                 </div>
 
                 // 2. 5x5 Risk Matrix (Likelihood x Impact)
@@ -1800,6 +1817,109 @@ fn CvssMetricRow(
                             >
                                 <span>{name}</span>
                                 <span class="mono muted calc-pill-code">{code.to_string()}</span>
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        </div>
+    }
+}
+
+/// The CVSS 4.0 metric buttons and vector box, driven by the metric table.
+#[component]
+fn Cvss4Calculator(
+    metrics: RwSignal<crate::cvss::Cvss4Metrics>,
+    vector: RwSignal<String>,
+    scored: Memo<Option<Result<crate::cvss::Cvss, String>>>,
+) -> impl IntoView {
+    use crate::cvss::{CVSS4_BASE, CVSS4_METRICS, Cvss4Metrics};
+
+    let group = move |title: &'static str, range: std::ops::Range<usize>| {
+        view! {
+            <div class="calc-group">
+                <h4 class="calc-group-title">{title}</h4>
+                {range
+                    .map(|index| view! { <Cvss4MetricRow index metrics vector/> })
+                    .collect_view()}
+            </div>
+        }
+    };
+    // Open the optional metrics when the stored vector already uses them.
+    let initial = metrics.get_untracked();
+    let uses_optional = (CVSS4_BASE..CVSS4_METRICS.len()).any(|i| initial.code(i) != "X");
+
+    view! {
+        <div class="calc-columns">
+            {group("Exploitability", 0..5)}
+            <div class="calc-group">
+                {group("Vulnerable system impact", 5..8)}
+                {group("Subsequent system impact", 8..CVSS4_BASE)}
+            </div>
+        </div>
+        <details class="cvss4-optional" open=uses_optional>
+            <summary>"Threat, environmental and supplemental metrics"</summary>
+            <div class="calc-columns">
+                <div class="calc-group">
+                    {group("Threat", 11..12)}
+                    {group("Security requirements", 12..15)}
+                    {group("Supplemental (no effect on the score)", 26..32)}
+                </div>
+                {group("Modified base metrics", 15..26)}
+            </div>
+        </details>
+        <div class="field calc-vector-field">
+            <label for="f-cvss4">"CVSS 4.0 vector (click metrics or paste)"</label>
+            <input
+                id="f-cvss4"
+                class="mono"
+                maxlength="300"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+                aria-describedby="f-cvss-help"
+                aria-invalid=move || matches!(scored.get(), Some(Err(_))).then_some("true")
+                prop:value=move || vector.get()
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    if let Some(parsed) = Cvss4Metrics::from_vector(&val) {
+                        metrics.set(parsed);
+                    }
+                    vector.set(val);
+                }
+            />
+        </div>
+    }
+}
+
+#[component]
+fn Cvss4MetricRow(
+    index: usize,
+    metrics: RwSignal<crate::cvss::Cvss4Metrics>,
+    vector: RwSignal<String>,
+) -> impl IntoView {
+    let spec = &crate::cvss::CVSS4_METRICS[index];
+    let label = format!("{} ({})", spec.label, spec.key);
+    view! {
+        <div class="calc-metric">
+            <span class="calc-metric-label">{label.clone()}</span>
+            <div class="calc-pills" role="group" aria-label=label>
+                {spec
+                    .values
+                    .iter()
+                    .map(|&(code, name)| {
+                        view! {
+                            <button
+                                type="button"
+                                class="calc-pill"
+                                aria-pressed=move || (metrics.get().code(index) == code).to_string()
+                                on:click=move |_| {
+                                    metrics.update(|m| m.set(index, code));
+                                    vector.set(metrics.get_untracked().to_vector());
+                                }
+                            >
+                                <span>{name}</span>
+                                <span class="mono muted calc-pill-code">{code}</span>
                             </button>
                         }
                     })
