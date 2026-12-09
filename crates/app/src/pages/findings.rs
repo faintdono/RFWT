@@ -2498,6 +2498,8 @@ pub fn FindingPage() -> impl IntoView {
                                                             remove=remove_evidence
                                                             owner=EvidenceOwner::Finding(finding_id)
                                                             unlinkable=can_edit
+                                                            redactable=can_edit
+                                                            pm=role.can_manage()
                                                         />
                                                     }
                                                 })
@@ -2863,6 +2865,10 @@ pub(super) fn EvidenceBlock(
     #[prop(optional)]
     owner: Option<EvidenceOwner>,
     #[prop(optional)] unlinkable: bool,
+    /// Show Redact (anyone who can add evidence here) and, with `pm`, the original.
+    #[prop(optional)]
+    redactable: bool,
+    #[prop(optional)] pm: bool,
 ) -> impl IntoView {
     let ev = evidence;
     let elsewhere: Vec<String> = owner
@@ -3009,8 +3015,17 @@ pub(super) fn EvidenceBlock(
                     }
                 })}
             {body}
+            <super::redaction::RedactionPanel
+                evidence=ev.clone()
+                engagement=engagement
+                can_redact=redactable
+                pm=pm
+            />
             <footer class="viewer-foot hash mono" title="SHA-256 recorded when the evidence was added">
                 "sha256 " {ev.sha256.clone()}
+                {ev.redaction
+                    .as_ref()
+                    .map(|r| view! { <span class="muted">" · redacted copy sha256 " {r.redacted_sha256.clone()}</span> })}
             </footer>
         </section>
     }

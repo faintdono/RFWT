@@ -348,6 +348,27 @@ pub struct CleanupData {
     pub origin: String,
 }
 
+// Redaction ----------------------------------------------------------------
+
+/// A redacted copy of text evidence, in `redactions.json`. The original text
+/// and hash always travel in `evidence.json`; this adds the derived copy.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RedactionData {
+    pub uuid: String,
+    pub evidence_uuid: String,
+    pub body: String,
+    pub body2: String,
+    pub original_sha256: String,
+    pub redacted_sha256: String,
+    /// Offsets into the original; never the removed text.
+    pub spans: Vec<crate::redact::Span>,
+    pub created_by: String,
+    pub created_at: String,
+    /// Instance that owns this row (only it changes or deletes it).
+    #[serde(default)]
+    pub origin: String,
+}
+
 // Scope ----------------------------------------------------------------
 
 /// The rules of engagement, in `scope.json`. PM-owned: replaced as a whole.
@@ -403,6 +424,8 @@ pub struct Contents {
     pub oplog: Vec<OplogData>,
     /// In `cleanup.json`, written only when there is something to carry.
     pub cleanup: Vec<CleanupData>,
+    /// In `redactions.json`, written only when there is something to carry.
+    pub redactions: Vec<RedactionData>,
     /// In `scope.json`, written only when there is something to carry.
     pub scope: ScopeData,
     pub activity: Vec<ActivityData>,
@@ -584,6 +607,9 @@ pub fn build(
     if !contents.cleanup.is_empty() {
         entries.push(("cleanup.json".into(), to_json(&contents.cleanup)?));
     }
+    if !contents.redactions.is_empty() {
+        entries.push(("redactions.json".into(), to_json(&contents.redactions)?));
+    }
     if contents.scope != ScopeData::default() {
         entries.push(("scope.json".into(), to_json(&contents.scope)?));
     }
@@ -705,6 +731,7 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
             blobs.insert(sha.to_owned(), bytes.clone());
         } else if !JSON_ENTRIES.contains(&name.as_str())
             && name != "cleanup.json"
+            && name != "redactions.json"
             && name != "scope.json"
         {
             return Err(PackageError::format(format!("unknown entry {name}")));
@@ -714,12 +741,17 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         Some(bytes) => from_json("cleanup.json", bytes)?,
         None => Vec::new(),
     };
+    let redactions = match entries.get("redactions.json") {
+        Some(bytes) => from_json("redactions.json", bytes)?,
+        None => Vec::new(),
+    };
     let scope = match entries.get("scope.json") {
         Some(bytes) => from_json("scope.json", bytes)?,
         None => ScopeData::default(),
     };
     let contents = Contents {
         scope,
+        redactions,
         cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,
         evidence: from_json("evidence.json", &entries["evidence.json"])?,

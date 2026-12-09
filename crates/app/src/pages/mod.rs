@@ -15,6 +15,7 @@ mod members;
 pub(crate) mod modal;
 mod oplog;
 mod picker;
+mod redaction;
 mod templates;
 
 pub use account::AccountPage;

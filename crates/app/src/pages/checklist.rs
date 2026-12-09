@@ -976,6 +976,8 @@ fn CheckDetail(
                                                                     remove=remove_evidence
                                                                     owner=EvidenceOwner::ChecklistItem(item_id)
                                                                     unlinkable=unlinkable
+                                                                    redactable=role.can_contribute()
+                                                                    pm=role.can_manage()
                                                                 />
                                                             </details>
                                                         </li>

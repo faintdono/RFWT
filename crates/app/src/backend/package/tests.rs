@@ -1536,3 +1536,124 @@ async fn scope_travels_from_the_pm_only() {
     let empty = scope::get(&field, eid).await.unwrap();
     assert!(empty.entries.is_empty() && empty.rules.is_empty());
 }
+
+// Redaction ----
+
+#[tokio::test]
+async fn redactions_travel_with_the_original_and_are_owned_by_their_maker() {
+    use crate::{
+        backend::{evidence, redaction},
+        model::EvidenceKind,
+        redact::Rules,
+    };
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("redact-hub");
+    let field_dir = TempDir::new("redact-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let field = empty_instance().await;
+    let issued = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    // Nothing redacted: no redactions.json, so the file set is what it was.
+    assert!(!entries_of(&issued.file).contains_key("redactions.json"));
+    let done = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&issued.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap();
+    let (eid, tess) = (done.engagement_id, user(done.user_id, "tess"));
+
+    let (finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by, updated_at)
+         VALUES (?, 'Leaky login', 'high', ?, '2099-01-01 10:00') RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess.id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let saved = evidence::add_text(
+        &field,
+        eid,
+        EvidenceOwner::Finding(finding),
+        EvidenceKind::Http,
+        "Login",
+        "POST /login\r\nAuthorization: Bearer abc.def\r\n\r\npassword=hunter2",
+        "HTTP/1.1 200 OK",
+        tess.id,
+    )
+    .await
+    .unwrap();
+    redaction::save(
+        &field,
+        eid,
+        &tess,
+        false,
+        saved.id,
+        &Rules::parse("", "authorization,password").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let entries = entries_of(&back.file);
+    let as_text = |name: &str| String::from_utf8(entries[name].clone()).unwrap();
+    // The original still travels in evidence.json; redactions.json holds only the copy.
+    assert!(as_text("evidence.json").contains("hunter2"));
+    assert!(as_text("redactions.json").contains("[REDACTED]"));
+    assert!(!as_text("redactions.json").contains("hunter2"));
+    assert!(!as_text("redactions.json").contains("abc.def"));
+
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.redactions.added, 1, "{}", applied.changes);
+    let (hub_ev,): (i64,) = sqlx::query_as("SELECT id FROM evidence WHERE sha256 = ?")
+        .bind(&saved.sha256)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    let on_hub = redaction::get(&hub, hub_ev).await.unwrap().unwrap();
+    assert!(
+        on_hub.foreign,
+        "the tester made it, so the PM cannot change it"
+    );
+    assert!(on_hub.body.contains("Authorization: [REDACTED]"));
+    assert_eq!(on_hub.original_sha256, saved.sha256);
+    let (original,): (String,) = sqlx::query_as("SELECT body FROM evidence WHERE id = ?")
+        .bind(hub_ev)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    assert!(
+        original.contains("hunter2"),
+        "the original arrived untouched"
+    );
+    let rules = Rules::parse("hunter2", "").unwrap();
+    assert!(
+        redaction::save(&hub, hub_eid, &pm(), true, hub_ev, &rules)
+            .await
+            .is_err()
+    );
+
+    // The tester removes it; the next return takes it off the PM's side too.
+    redaction::remove(&field, eid, &tess, false, saved.id)
+        .await
+        .unwrap();
+    let after = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&after.file).contains_key("redactions.json"));
+    let applied = apply(&hub, &hub_dir.0, &open(&after.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.redactions.removed, 1, "{}", applied.changes);
+    assert!(redaction::get(&hub, hub_ev).await.unwrap().is_none());
+}

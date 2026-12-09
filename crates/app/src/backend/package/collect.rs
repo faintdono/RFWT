@@ -434,6 +434,44 @@ pub async fn collect(
         });
     }
 
+    // Redacted copies of text evidence.
+    type RedactionRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+    );
+    let redaction_rows: Vec<RedactionRow> = sqlx::query_as(
+        "SELECT r.uuid, v.uuid, r.body, r.body2, r.original_sha256, r.redacted_sha256, r.spans,
+                r.created_by, r.created_at, COALESCE(r.origin_instance, (SELECT id FROM instance))
+         FROM evidence_redactions r JOIN evidence v ON v.id = r.evidence_id
+         WHERE v.engagement_id = ? ORDER BY r.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut redactions = Vec::new();
+    for r in redaction_rows {
+        redactions.push(super::RedactionData {
+            uuid: r.0,
+            evidence_uuid: r.1,
+            body: r.2,
+            body2: r.3,
+            original_sha256: r.4,
+            redacted_sha256: r.5,
+            spans: serde_json::from_str(&r.6).map_err(|_| PackageError::Internal)?,
+            created_by: people.uuid(r.7)?,
+            created_at: r.8,
+            origin: r.9,
+        });
+    }
+
     // Operation log.
     type OplogRow = (
         String,
@@ -633,6 +671,7 @@ pub async fn collect(
     tx.commit().await?;
     Ok(Contents {
         scope: roe,
+        redactions,
         cleanup,
         engagement: Some(EngagementData {
             uuid,

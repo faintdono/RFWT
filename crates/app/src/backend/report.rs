@@ -78,9 +78,19 @@ pub struct Evidence {
     pub file_name: Option<String>,
     /// Path to fetch a screenshot with the same session.
     pub download: Option<String>,
+    /// SHA-256 of the original, also when a redacted copy is exported.
     pub sha256: String,
     pub added_by: String,
     pub added_at: String,
+    /// A redacted copy exists, and `body`/`body2` are that copy.
+    #[serde(skip_serializing_if = "is_false")]
+    pub redacted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redacted_sha256: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Serialize)]
@@ -156,22 +166,30 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
     .bind(engagement_id)
     .fetch_all(pool)
     .await?;
+    // Exports carry the redacted text wherever a redaction exists, for every
+    // caller; the original stays out of reports, JSON and the API.
+    let redactions = super::redaction::for_engagement(pool, engagement_id).await?;
     let evidence_for = |owner: &dyn Fn(Option<i64>, Option<i64>) -> bool| -> Vec<Evidence> {
         evidence
             .iter()
             .filter(|r| owner(r.9, r.10))
-            .map(|r| Evidence {
-                id: r.0,
-                kind: r.1.clone(),
-                title: r.2.clone(),
-                body: r.3.clone(),
-                body2: r.4.clone(),
-                file_name: r.5.clone(),
-                download: matches!(r.1.as_str(), "screenshot" | "file")
-                    .then(|| format!("/files/{}/download", r.0)),
-                sha256: r.6.clone(),
-                added_by: r.7.clone(),
-                added_at: r.8.clone(),
+            .map(|r| {
+                let red = redactions.get(&r.0);
+                Evidence {
+                    id: r.0,
+                    kind: r.1.clone(),
+                    title: r.2.clone(),
+                    body: red.map_or_else(|| r.3.clone(), |x| x.body.clone()),
+                    body2: red.map_or_else(|| r.4.clone(), |x| x.body2.clone()),
+                    file_name: r.5.clone(),
+                    download: matches!(r.1.as_str(), "screenshot" | "file")
+                        .then(|| format!("/files/{}/download", r.0)),
+                    sha256: r.6.clone(),
+                    added_by: r.7.clone(),
+                    added_at: r.8.clone(),
+                    redacted: red.is_some(),
+                    redacted_sha256: red.map(|x| x.redacted_sha256.clone()),
+                }
             })
             .collect()
     };
@@ -480,7 +498,7 @@ pub fn markdown(export: &Export) -> String {
                         v.file_name.as_deref().unwrap_or("file")
                     )),
                     "http" => {
-                        line(&format!("**{}** (sha256 `{short}…`)", v.title));
+                        line(&format!("**{}** ({})", v.title, hashes(v)));
                         line("");
                         line(&fenced("http", &v.body));
                         if !v.body2.trim().is_empty() {
@@ -488,7 +506,7 @@ pub fn markdown(export: &Export) -> String {
                         }
                     }
                     _ => {
-                        line(&format!("**{}** (sha256 `{short}…`)", v.title));
+                        line(&format!("**{}** ({})", v.title, hashes(v)));
                         line("");
                         line(&fenced("text", &v.body));
                     }
@@ -534,6 +552,20 @@ pub fn markdown(export: &Export) -> String {
 /// Table cell text: no pipes or line breaks.
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// The hashes of an evidence item for a report line. A redacted copy says so
+/// and gives both, so a reader can tell it is not the captured original.
+fn hashes(v: &Evidence) -> String {
+    let short = |h: &str| h.get(..12).unwrap_or(h).to_owned();
+    match &v.redacted_sha256 {
+        Some(red) => format!(
+            "redacted copy, sha256 `{}…`; original sha256 `{}…`",
+            short(red),
+            short(&v.sha256)
+        ),
+        None => format!("sha256 `{}…`", short(&v.sha256)),
+    }
 }
 
 /// A code block whose fence is longer than any backtick run inside it.

@@ -8,6 +8,8 @@ pub mod backend;
 pub mod cvss;
 pub mod model;
 mod pages;
+pub mod redact;
+pub mod redaction_api;
 pub mod scope_api;
 
 use leptos::prelude::*;
