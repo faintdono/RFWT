@@ -9,6 +9,7 @@ use super::{
     ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use crate::scope_api::get_scope;
 use crate::{
     api::*,
     model::{
@@ -201,6 +202,10 @@ pub fn FindingsPage() -> impl IntoView {
         |(id, ..)| with_id(id, list_findings),
     );
     let library = Resource::new(|| (), |_| list_finding_templates());
+    let roe = Resource::new(
+        move || (id.get(), ok_create.get(), imported.get()),
+        |(id, ..)| with_id(id, get_scope),
+    );
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     // The new-finding form remounts with these values when a library entry is picked.
     let seed = RwSignal::new((0_i64, Draft::default()));
@@ -335,6 +340,7 @@ pub fn FindingsPage() -> impl IntoView {
                     })
                     .collect();
                 let rows = StoredValue::new(items);
+                let scope_flags = StoredValue::new(roe.await.unwrap_or_default().findings);
                 let shown = Memo::new(move |_| {
                     rows.with_value(|list| {
                         shown_findings(
@@ -570,6 +576,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                         <td class="mono num cell-cvss" data-label="Score">{score}</td>
                                                                         <th scope="row" class="finding-title-cell">
                                                                             <a href=href>{f.title}</a>
+                                                                            {scope_flags.with_value(|s| super::scope::chip_for(s, f.id))}
                                                                         </th>
                                                                         <td class="cell-fix" data-label="Status">
                                                                             <span class=fix_chip>{f.fix_status.label()}</span>
@@ -2073,6 +2080,10 @@ pub fn FindingPage() -> impl IntoView {
 
     let engagement = use_engagement();
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
+    let roe = Resource::new(
+        move || (id.get(), fid.get(), update.version().get()),
+        |(id, ..)| with_id(id, get_scope),
+    );
     let finding = Resource::new(
         move || {
             (
@@ -2202,6 +2213,7 @@ pub fn FindingPage() -> impl IntoView {
                     (Err(err), _) | (_, Err(err)) => return error_view(err),
                 };
                 let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
+                let scope_flags = roe.await.unwrap_or_default().findings;
                 let eid = e.id;
                 let role = e.role;
                 // Offline handoff: a finding written on the other RFWT is
@@ -2241,6 +2253,7 @@ pub fn FindingPage() -> impl IntoView {
                                 } else {
                                     view! { <span class="mono finding-target">{f.target.clone()}</span> }.into_any()
                                 }}
+                                {super::scope::chip_for(&scope_flags, f.id)}
                             </p>
                         </div>
                         {(can_edit || is_admin)

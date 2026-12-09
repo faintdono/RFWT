@@ -24,6 +24,7 @@ pub use api_access::ApiPage;
 pub use checklist::ChecklistPage;
 pub use cleanup::CleanupPage;
 mod scan;
+mod scope;
 mod search;
 pub use customization::CustomizationPage;
 pub use engagements::{EngagementsPage, OverviewPage};
@@ -32,6 +33,7 @@ pub use layouts::{AdminLayout, EngagementContext, EngagementLayout, SidebarUser,
 pub use library::LibraryPage;
 pub use members::MembersPage;
 pub use oplog::OplogPage;
+pub use scope::ScopePage;
 pub use search::SearchPage;
 pub use templates::ChecklistsPage;
 

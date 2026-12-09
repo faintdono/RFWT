@@ -8,9 +8,10 @@ use super::{
     Avatar, ConfirmDelete, Loading, action_error, error_view, findings::ok_trigger, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use crate::scope_api::get_scope;
 use crate::{
     api::*,
-    model::{CurrentUser, FindingSummary, OplogEntry, Role},
+    model::{CurrentUser, FindingSummary, OplogEntry, Role, ScopeVerdict},
 };
 
 /// Entries rendered at once; a long engagement has thousands.
@@ -47,6 +48,10 @@ pub fn OplogPage() -> impl IntoView {
         |(id, ..)| with_id(id, list_oplog),
     );
     let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
+    let roe = Resource::new(
+        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
+        |(id, ..)| with_id(id, get_scope),
+    );
     let query = RwSignal::new(String::new());
     super::url_filter("q", move || query.get(), move |v| query.set(v));
     // Newest entries first on screen; older ones on request.
@@ -101,6 +106,7 @@ pub fn OplogPage() -> impl IntoView {
                                     Ok(l) => l,
                                     Err(err) => return error_view(err),
                                 };
+                                let scope_flags = StoredValue::new(roe.await.unwrap_or_default().oplog);
                                 let empty = list.is_empty();
                                 let total = list.len();
                                 let list = StoredValue::new(list);
@@ -226,7 +232,8 @@ pub fn OplogPage() -> impl IntoView {
                                                                     evidence_counts
                                                                         .with_value(|c| c.iter().find(|(id, _)| id == fid).map(|(_, n)| *n))
                                                                 });
-                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence remove=remove/> }
+                                                                let flag = scope_flags.with_value(|f| f.iter().find(|f| f.id == entry.id).map(|f| f.verdict));
+                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag remove=remove/> }
                                                             })
                                                             .collect_view()}
                                                     </ol>
@@ -269,6 +276,8 @@ fn OplogRow(
     entry: OplogEntry,
     /// Evidence count of the linked finding, when the finding is loaded.
     evidence: Option<i64>,
+    /// Set when the destination is outside the scope.
+    flag: Option<ScopeVerdict>,
     remove: ServerAction<DeleteOplogEntry>,
 ) -> impl IntoView {
     let me = expect_context::<CurrentUser>();
@@ -304,6 +313,7 @@ fn OplogRow(
                     <span>{e.operator.clone()}</span>
                 </span>
                 {route.map(|r| view! { <span class="mono oplog-route">{r}</span> })}
+                {flag.map(super::scope::chip)}
                 {(!e.user_context.is_empty())
                     .then(|| {
                         view! {

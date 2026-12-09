@@ -1467,3 +1467,72 @@ async fn returns_reviews_and_reissues_round_the_loop() {
         );
     }
 }
+
+// Scope ----------------------------------------------------------------
+
+#[tokio::test]
+async fn scope_travels_from_the_pm_only() {
+    use crate::backend::scope;
+    use import::apply;
+    let hub_dir = TempDir::new("scope-hub");
+    let field_dir = TempDir::new("scope-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    scope::add(&hub, hub_eid, &pm(), "in", "*.example.test", "", "")
+        .await
+        .unwrap();
+    scope::set_rules(&hub, hub_eid, &pm(), "No DoS.")
+        .await
+        .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let field = empty_instance().await;
+    let opened = open(&issue.file, PASS).unwrap();
+    let eid = import::import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let got = scope::get(&field, eid).await.unwrap();
+    assert_eq!(got.entries[0].value, "*.example.test");
+    assert_eq!(got.rules, "No DoS.");
+
+    // A return that carries different rules changes nothing on the PM's side.
+    sqlx::query("UPDATE scope_entries SET value = 'evil.test'")
+        .execute(&field)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE scope_rules SET rules = 'Anything goes.'")
+        .execute(&field)
+        .await
+        .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    let kept = scope::get(&hub, hub_eid).await.unwrap();
+    assert_eq!(kept.entries[0].value, "*.example.test");
+    assert_eq!(kept.rules, "No DoS.");
+
+    // The PM empties the scope: the package has no scope.json, and the field
+    // copy follows.
+    scope::remove(&hub, hub_eid, &pm(), kept.entries[0].id)
+        .await
+        .unwrap();
+    scope::set_rules(&hub, hub_eid, &pm(), "").await.unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&again.file).contains_key("scope.json"));
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let empty = scope::get(&field, eid).await.unwrap();
+    assert!(empty.entries.is_empty() && empty.rules.is_empty());
+}

@@ -1219,3 +1219,93 @@ async fn search_over_the_api_and_page_stays_in_scope() {
     let page = send(&router, get("/search", Some(&cookie))).await;
     assert_eq!(page.status(), StatusCode::OK);
 }
+
+// Scope ----------------------------------------------------------------
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn scope_is_read_over_the_api_and_deleted_with_the_engagement() {
+    let _serial = serial();
+    let dir = TempDir::new("scope");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let post = |path: &str, body: String| {
+        Request::post(path)
+            .header(header::COOKIE, cookie.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for (path, body) in [
+        (
+            rfwt_app::scope_api::AddScopeEntry::PATH,
+            format!("id={engagement}&section=out&value=legacy.example.test"),
+        ),
+        (
+            rfwt_app::scope_api::SaveScopeRules::PATH,
+            format!("id={engagement}&rules=No+denial+of+service"),
+        ),
+    ] {
+        let response = send(&router, post(path, body)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let reader = tokens::create(&pool, admin_id, "ci", TokenScope::Read, None, None)
+        .await
+        .unwrap()
+        .token;
+    let call = |method: &str, uri: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/scope");
+    let mcp = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_scope","arguments":{{"engagement_id":{engagement}}}}}}}"#
+    );
+    for request in [
+        call("GET", rest, String::new()),
+        call("POST", "/mcp".to_owned(), mcp),
+    ] {
+        let response = send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(
+            text.contains("legacy.example.test") && text.contains("No denial of service"),
+            "{text}"
+        );
+    }
+
+    // Deleting needs the name typed back, so give it one that needs no escaping.
+    sqlx::query("UPDATE engagements SET name = 'Gone' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    send(
+        &router,
+        post(
+            rfwt_app::api::DeleteEngagement::PATH,
+            format!("id={engagement}&confirm_name=Gone"),
+        ),
+    )
+    .await;
+    let (left, deleted): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM scope_entries) + (SELECT COUNT(*) FROM scope_rules),
+                (SELECT deleted_at IS NOT NULL FROM engagements WHERE id = ?)",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(deleted);
+    assert_eq!(left, 0);
+}

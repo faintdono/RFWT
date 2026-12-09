@@ -15,6 +15,8 @@ pub mod package;
 pub mod report;
 pub mod rest_api;
 pub mod scan;
+pub mod scope;
+pub mod scope_match;
 pub mod search;
 pub mod security;
 pub mod tokens;

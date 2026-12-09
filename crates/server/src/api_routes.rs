@@ -49,6 +49,7 @@ pub fn router() -> Router<ServerState> {
             "/api/v1/engagements/{id}/findings/{finding_id}/files",
             post(add_finding_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
+        .route("/api/v1/engagements/{id}/scope", get(get_scope))
         .route(
             "/api/v1/engagements/{id}/cleanup",
             get(list_cleanup).post(add_cleanup),
@@ -566,4 +567,22 @@ async fn mcp_get() -> Response {
 /// `DELETE /mcp`: stateless session teardown acknowledgement.
 async fn mcp_delete() -> Response {
     StatusCode::OK.into_response()
+}
+
+// Scope ----------------------------------------------------------------
+
+async fn get_scope(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::get_scope(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
 }

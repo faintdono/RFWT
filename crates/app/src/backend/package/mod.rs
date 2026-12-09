@@ -348,6 +348,25 @@ pub struct CleanupData {
     pub origin: String,
 }
 
+// Scope ----------------------------------------------------------------
+
+/// The rules of engagement, in `scope.json`. PM-owned: replaced as a whole.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScopeData {
+    pub rules: String,
+    pub entries: Vec<ScopeEntryData>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ScopeEntryData {
+    pub section: String,
+    pub value: String,
+    pub detail: String,
+    pub note: String,
+    pub added_by: String,
+    pub created_at: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ActivityData {
     pub uuid: String,
@@ -384,6 +403,8 @@ pub struct Contents {
     pub oplog: Vec<OplogData>,
     /// In `cleanup.json`, written only when there is something to carry.
     pub cleanup: Vec<CleanupData>,
+    /// In `scope.json`, written only when there is something to carry.
+    pub scope: ScopeData,
     pub activity: Vec<ActivityData>,
     /// The finding library; filled in issue packages only.
     pub library: Vec<FindingTemplateData>,
@@ -563,6 +584,9 @@ pub fn build(
     if !contents.cleanup.is_empty() {
         entries.push(("cleanup.json".into(), to_json(&contents.cleanup)?));
     }
+    if contents.scope != ScopeData::default() {
+        entries.push(("scope.json".into(), to_json(&contents.scope)?));
+    }
     for (sha, bytes) in &contents.blobs {
         entries.push((format!("blobs/{sha}"), bytes.clone()));
     }
@@ -679,7 +703,10 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
                 return Err(PackageError::format(format!("bad file name {name}")));
             }
             blobs.insert(sha.to_owned(), bytes.clone());
-        } else if !JSON_ENTRIES.contains(&name.as_str()) && name != "cleanup.json" {
+        } else if !JSON_ENTRIES.contains(&name.as_str())
+            && name != "cleanup.json"
+            && name != "scope.json"
+        {
             return Err(PackageError::format(format!("unknown entry {name}")));
         }
     }
@@ -687,7 +714,12 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         Some(bytes) => from_json("cleanup.json", bytes)?,
         None => Vec::new(),
     };
+    let scope = match entries.get("scope.json") {
+        Some(bytes) => from_json("scope.json", bytes)?,
+        None => ScopeData::default(),
+    };
     let contents = Contents {
+        scope,
         cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,
         evidence: from_json("evidence.json", &entries["evidence.json"])?,

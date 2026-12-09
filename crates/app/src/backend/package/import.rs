@@ -74,6 +74,7 @@ pub struct Changes {
     pub comments: Count,
     pub oplog: Count,
     pub cleanup: Count,
+    pub scope: Count,
     pub activity: u32,
     /// Findings whose PM review changed (issue packages).
     pub reviews: u32,
@@ -91,6 +92,7 @@ impl fmt::Display for Changes {
             ("checklist comments", self.comments),
             ("log entries", self.oplog),
             ("cleanup items", self.cleanup),
+            ("scope entries", self.scope),
         ] {
             if !c.is_empty() {
                 parts.push(format!("{name} +{} ~{} -{}", c.added, c.changed, c.removed));
@@ -615,6 +617,7 @@ impl<'c, 'p> Merge<'c, 'p> {
 
     /// Engagement details, team, custom fields and library: the PM's.
     async fn managed(&mut self) -> Result<(), PackageError> {
+        self.scope().await?;
         let e = self
             .pkg
             .contents
@@ -1399,6 +1402,80 @@ impl<'c, 'p> Merge<'c, 'p> {
                 }
                 Act::Skip => {}
             }
+        }
+        Ok(())
+    }
+
+    // Scope ----------------------------------------------------------------
+
+    /// Replaces the rules of engagement with the PM's. Only called for
+    /// packages from the manager; one without `scope.json` means none.
+    async fn scope(&mut self) -> Result<(), PackageError> {
+        let new = &self.pkg.contents.scope;
+        let conn = &mut *self.conn;
+        let old: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT section, value, detail, note FROM scope_entries WHERE engagement_id = ?",
+        )
+        .bind(self.eid)
+        .fetch_all(&mut *conn)
+        .await?;
+        let old: BTreeSet<_> = old.into_iter().collect();
+        let now: BTreeSet<_> = new
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.section.clone(),
+                    e.value.clone(),
+                    e.detail.clone(),
+                    e.note.clone(),
+                )
+            })
+            .collect();
+        self.changes.scope.added = now.difference(&old).count() as u32;
+        self.changes.scope.removed = old.difference(&now).count() as u32;
+        let rules: Option<(String,)> =
+            sqlx::query_as("SELECT rules FROM scope_rules WHERE engagement_id = ?")
+                .bind(self.eid)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if rules.map(|(r,)| r).unwrap_or_default() != new.rules {
+            self.changes.scope.changed = 1;
+        }
+        for sql in [
+            "DELETE FROM scope_entries WHERE engagement_id = ?",
+            "DELETE FROM scope_rules WHERE engagement_id = ?",
+        ] {
+            sqlx::query(sql).bind(self.eid).execute(&mut *conn).await?;
+        }
+        for e in &new.entries {
+            if crate::model::ScopeSection::from_key(&e.section).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown scope section {}",
+                    e.section
+                )));
+            }
+            sqlx::query(
+                "INSERT INTO scope_entries (engagement_id, section, value, detail, note,
+                                            added_by, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(self.eid)
+            .bind(&e.section)
+            .bind(&e.value)
+            .bind(&e.detail)
+            .bind(&e.note)
+            .bind(&e.added_by)
+            .bind(&e.created_at)
+            .execute(&mut *conn)
+            .await?;
+        }
+        if !new.rules.is_empty() {
+            sqlx::query("INSERT INTO scope_rules (engagement_id, rules) VALUES (?, ?)")
+                .bind(self.eid)
+                .bind(&new.rules)
+                .execute(&mut *conn)
+                .await?;
         }
         Ok(())
     }

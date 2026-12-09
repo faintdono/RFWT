@@ -885,6 +885,18 @@ pub async fn list_cleanup(
     super::cleanup::list(pool, engagement_id).await
 }
 
+// Scope ----------------------------------------------------------------
+
+pub async fn get_scope(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<crate::model::RulesOfEngagement, AppError> {
+    token.require_engagement(engagement_id)?;
+    ensure_engagement_exists(pool, engagement_id).await?;
+    super::scope::get(pool, engagement_id).await
+}
+
 async fn writable(
     pool: &SqlitePool,
     token: &AuthenticatedToken,
