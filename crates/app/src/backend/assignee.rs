@@ -17,7 +17,7 @@ use super::{
     rest_api::{self},
     tokens::AuthenticatedToken,
 };
-use crate::model::{Assignee, CurrentUser, Finding, FindingAssignment, FindingSummary};
+use crate::model::{Assignee, CurrentUser, FindingAssignment, FindingSummary};
 
 /// Shown when a field copy is asked to assign.
 pub const MSG_PM_ASSIGNS: &str = "This is a field copy. The PM assigns findings on their RFWT, \
@@ -306,7 +306,7 @@ pub async fn api_finding(
     token: &AuthenticatedToken,
     engagement_id: i64,
     finding_id: i64,
-) -> Result<WithAssignee<Finding>, AppError> {
+) -> Result<WithAssignee<rest_api::ApiFinding>, AppError> {
     let finding = rest_api::get_finding(pool, token, engagement_id, finding_id).await?;
     Ok(WithAssignee {
         assignee: of_finding(pool, engagement_id, finding_id).await?,

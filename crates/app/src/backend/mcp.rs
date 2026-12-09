@@ -194,7 +194,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
         }),
         json!({
             "name": "get_finding",
-            "description": "Get full details of a finding including description, impact, remediation, CVSS vector, references, assignee, and all attached evidence.",
+            "description": "Get full details of a finding including description, impact, remediation, CVSS vector, references, assignee, CWE and MITRE ATT&CK ids, and all attached evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -254,7 +254,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
         }),
         json!({
             "name": "get_oplog",
-            "description": "Get an engagement's operation log (timeline of operator commands, tools, targets, outputs, and notes).",
+            "description": "Get an engagement's operation log (timeline of operator commands, tools, targets, outputs, notes, and MITRE ATT&CK techniques).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -322,7 +322,9 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "remediation": { "type": "string" },
                         "refs": { "type": "string", "description": "One URL, CWE, or CVE per line" },
                         "cvss_vector": { "type": "string", "description": "Optional score vector (CVSS:4.0/..., CVSS:3.1/..., RISK:1.0/..., OWASP:5L/SL:..., OWASP:3L/SL:..., bare SL:..., or DREAD:1.0/...)" },
-                        "checklist_ref": { "type": "string", "description": "Optional checklist item ref on this engagement" }
+                        "checklist_ref": { "type": "string", "description": "Optional checklist item ref on this engagement" },
+                        "cwe": { "type": "array", "items": { "type": "string" }, "description": "CWE ids from the bundled CWE list, for example CWE-79" },
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "MITRE ATT&CK technique ids, for example T1059.001" }
                     },
                     "required": ["engagement_id", "title", "severity"],
                     "additionalProperties": false
@@ -345,7 +347,9 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "remediation": { "type": "string" },
                         "refs": { "type": "string" },
                         "cvss_vector": { "type": "string" },
-                        "checklist_ref": { "type": "string" }
+                        "checklist_ref": { "type": "string" },
+                        "cwe": { "type": "array", "items": { "type": "string" }, "description": "Replaces the CWE ids when given" },
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "Replaces the ATT&CK technique ids when given" }
                     },
                     "required": ["engagement_id", "finding_id"],
                     "additionalProperties": false
@@ -435,7 +439,8 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "tool": { "type": "string" },
                         "output": { "type": "string" },
                         "note": { "type": "string" },
-                        "finding_id": { "type": "integer" }
+                        "finding_id": { "type": "integer" },
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "MITRE ATT&CK technique ids, for example T1059.001" }
                     },
                     "required": ["engagement_id", "command"],
                     "additionalProperties": false

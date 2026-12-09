@@ -7,6 +7,7 @@ use sqlx::SqlitePool;
 
 use super::AppError;
 use crate::model::{FixStatus, ItemStatus, Severity};
+use crate::taxonomy_data::Kind;
 
 #[derive(Serialize)]
 pub struct Export {
@@ -81,8 +82,16 @@ pub struct Finding {
     /// Who the finding is assigned to; left out when nobody.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<AssigneeRef>,
+    /// Structured CWE ids with their names (`references` stays free text).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cwe: Vec<Tag>,
+    /// MITRE ATT&CK technique ids with their names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<Tag>,
     pub evidence: Vec<Evidence>,
 }
+
+pub use super::taxonomy::Ref as Tag;
 
 #[derive(Serialize)]
 pub struct AssigneeRef {
@@ -140,6 +149,9 @@ pub struct OplogEntry {
     pub output: String,
     pub note: String,
     pub finding_id: Option<i64>,
+    /// MITRE ATT&CK techniques of the action.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<Tag>,
 }
 
 /// id, kind, title, body, body2, original_name, sha256, added_by, created_at, finding_id, item_id
@@ -247,9 +259,11 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
     .fetch_all(pool)
     .await?;
     let assignees = super::assignee::by_finding(pool, engagement_id).await?;
+    let mut finding_tags = super::taxonomy::finding_map(pool, engagement_id).await?;
     let mut findings = Vec::with_capacity(rows.len());
     for r in rows {
         let fid = r.0;
+        let tags = finding_tags.remove(&fid).unwrap_or_default();
         let fix_status = FixStatus::from_key(&r.3).ok_or(AppError::Internal)?;
         findings.push(Finding {
             id: fid,
@@ -275,6 +289,8 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
                 username: a.username.clone(),
                 display_name: a.display_name.clone(),
             }),
+            cwe: super::taxonomy::refs(Kind::Cwe, &tags.cwe),
+            attack: super::taxonomy::refs(Kind::Attack, &tags.attack),
             evidence: evidence_for(&|f, _| f == Some(fid)),
         });
     }
@@ -305,10 +321,15 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         });
     }
 
+    let mut oplog_tags = super::taxonomy::oplog_map(pool, engagement_id).await?;
     let oplog = super::oplog::list(pool, engagement_id)
         .await?
         .into_iter()
         .map(|e| OplogEntry {
+            attack: super::taxonomy::refs(
+                Kind::Attack,
+                &oplog_tags.remove(&e.id).unwrap_or_default().attack,
+            ),
             at: e.at,
             operator: e.operator,
             source: e.source,
@@ -504,6 +525,12 @@ pub fn markdown(export: &Export) -> String {
         if let Some(r) = &f.checklist_ref {
             line(&format!("- **Checklist:** {r}"));
         }
+        for (label, tags) in [("CWE", &f.cwe), ("ATT&CK", &f.attack)] {
+            if !tags.is_empty() {
+                let list: Vec<String> = tags.iter().map(tag_text).collect();
+                line(&format!("- **{label}:** {}", list.join("; ")));
+            }
+        }
         line("");
         for (heading, text) in [
             ("Description", &f.description),
@@ -616,6 +643,15 @@ pub fn markdown(export: &Export) -> String {
 }
 
 /// Table cell text: no pipes or line breaks.
+/// `CWE-79 Improper Neutralization of Input ...`, or just the id.
+fn tag_text(tag: &Tag) -> String {
+    if tag.name.is_empty() {
+        tag.id.clone()
+    } else {
+        cell(&format!("{} {}", tag.id, tag.name))
+    }
+}
+
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
@@ -698,6 +734,8 @@ mod tests {
                     username: "tess".into(),
                     display_name: "Tess".into(),
                 }),
+                cwe: super::super::taxonomy::refs(Kind::Cwe, &["CWE-79".to_owned()]),
+                attack: vec![],
                 evidence: vec![],
             }],
             checklist: vec![],
@@ -718,5 +756,11 @@ mod tests {
         assert!(md.contains("- **Assignee:** Tess"), "{md}");
         assert!(j.contains("\"assignee\""), "{j}");
         assert!(j.contains("\"username\": \"tess\""), "{j}");
+        assert!(
+            md.contains("- **CWE:** CWE-79 Improper Neutralization"),
+            "{md}"
+        );
+        assert!(j.contains("\"id\": \"CWE-79\""), "{j}");
+        assert!(!j.contains("\"attack\""), "empty lists are left out: {j}");
     }
 }

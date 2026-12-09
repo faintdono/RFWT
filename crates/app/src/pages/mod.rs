@@ -30,6 +30,7 @@ mod scan;
 mod scope;
 mod search;
 pub use assets::AssetsPage;
+mod taxonomy;
 pub use customization::CustomizationPage;
 pub use engagements::{EngagementsPage, OverviewPage};
 pub use findings::{FindingPage, FindingsPage};

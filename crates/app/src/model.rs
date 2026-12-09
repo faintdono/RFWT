@@ -1192,3 +1192,29 @@ pub struct OriginalText {
     pub body: String,
     pub body2: String,
 }
+
+// Taxonomy --------------------------------------------------------------------
+
+/// CWE and MITRE ATT&CK ids on one finding or operation log entry, in the
+/// canonical form (`CWE-79`, `T1059.001`). Log entries only use `attack`.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Taxonomy {
+    #[serde(default)]
+    pub cwe: Vec<String>,
+    #[serde(default)]
+    pub attack: Vec<String>,
+}
+
+impl Taxonomy {
+    pub fn is_empty(&self) -> bool {
+        self.cwe.is_empty() && self.attack.is_empty()
+    }
+}
+
+/// The ids of every finding and log entry on an engagement, by row id. Rows
+/// without any are left out.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EngagementTaxonomy {
+    pub findings: Vec<(i64, Taxonomy)>,
+    pub oplog: Vec<(i64, Taxonomy)>,
+}
