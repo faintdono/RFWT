@@ -1,4 +1,5 @@
-//! The "Import scan" dialog: pick an Nmap or Burp XML file, see what it would add, add it.
+//! The "Import scan" dialog: pick a scanner's output file, see what it
+//! would add, add it.
 
 use leptos::prelude::*;
 
@@ -85,9 +86,9 @@ pub fn ImportScan(
     view! {
         <Modal open=open title="Import scan" wide=true>
             <div class="field">
-                <label for="scan-file">"Nmap XML (-oX) or Burp XML issue report"</label>
-                <input node_ref=input id="scan-file" type="file" accept=".xml,text/xml,application/xml" on:change=picked/>
-                <p class="help">"Nmap hosts become operation log entries. Burp issues become findings with their requests."</p>
+                <label for="scan-file">"Nmap XML (-oX), Burp XML issue report, Nessus (.nessus) or Nuclei JSON Lines"</label>
+                <input node_ref=input id="scan-file" type="file" accept=".xml,.nessus,.jsonl,.ndjson,.json,text/xml,application/xml,application/json" on:change=picked/>
+                <p class="help">"Nmap hosts become operation log entries. Burp issues, Nessus plugin results and Nuclei matches become findings with their evidence."</p>
             </div>
             {move || read_error.get().map(|e| view! { <p class="form-error" role="alert">{e}</p> })}
             {move || {
