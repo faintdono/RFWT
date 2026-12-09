@@ -23,7 +23,8 @@ use model::{BrandConfig, CurrentUser};
 use pages::{
     AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage, CleanupPage,
     CustomizationPage, EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage,
-    LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SidebarUser, UsersPage,
+    LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SearchPage,
+    SidebarUser, UsersPage,
 };
 
 /// The HTML document the server renders around [`App`].
@@ -122,6 +123,7 @@ pub fn App() -> impl IntoView {
                     </ParentRoute>
                     <Route path=path!("ai-access") view=|| view! { <Redirect path="/admin/api"/> }/>
                     <Route path=path!("account") view=AccountPage/>
+                    <Route path=path!("search") view=SearchPage/>
                 </ParentRoute>
             </Routes>
         </Router>
@@ -230,6 +232,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
             </div>
             <nav id="workspace-nav" aria-label="Workspace" on:click=move |_| menu_open.set(false)>
                 <A href="/" exact=true>"Engagements"</A>
+                <A href="/search">"Search"</A>
                 {move || {
                     engagement
                         .get()

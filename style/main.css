@@ -6857,3 +6857,40 @@
     align-self: flex-end;
   }
 }
+
+/* search */
+@layer pages {
+  .search-form {
+    display: flex;
+    gap: var(--space-2);
+    margin-bottom: var(--space-5);
+  }
+
+  .search-form input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .search-group {
+    margin-bottom: var(--space-6);
+  }
+
+  .search-hit {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-3) 0;
+    border-top: 1px solid var(--color-rule);
+  }
+
+  .search-title,
+  .search-snippet {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .search-snippet {
+    margin: 0;
+    white-space: pre-wrap;
+  }
+}

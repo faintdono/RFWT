@@ -72,6 +72,7 @@ pub fn router() -> Router<ServerState> {
         )
         .route("/api/v1/engagements/{id}/activity", get(list_activity))
         .route("/api/v1/library", get(list_library))
+        .route("/api/v1/search", get(search))
         .route("/api/v1/checklists", get(list_checklist_templates))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
 }
@@ -506,6 +507,30 @@ async fn list_checklist_templates(
     let result = async {
         let _tok = auth(&state.app, &headers).await?;
         rest_api::list_checklist_templates(&state.app.pool).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+// Search ---------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<SearchQuery>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rfwt_app::backend::search::for_token(&state.app.pool, &tok, &params.q).await
     }
     .await;
     match result {
