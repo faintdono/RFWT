@@ -81,8 +81,15 @@ const SOURCES: [Source; 5] = [
         list: first_item!("c.source"),
         fields: &[
             ("Title", "x.title"),
-            ("Text", "x.body"),
-            ("Response", "x.body2"),
+            // Redacted evidence is searched, and shown, as its redacted copy.
+            (
+                "Text",
+                "COALESCE((SELECT r.body FROM evidence_redactions r WHERE r.evidence_id = x.id), x.body)",
+            ),
+            (
+                "Response",
+                "COALESCE((SELECT r.body2 FROM evidence_redactions r WHERE r.evidence_id = x.id), x.body2)",
+            ),
         ],
     },
     Source {
@@ -400,6 +407,29 @@ mod tests {
         assert_eq!(engagements(&scoped), [2]);
         let all = for_token(&pool, &token(None), "needle").await.unwrap();
         assert_eq!(engagements(&all), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn redacted_evidence_is_found_by_its_redacted_text_only() {
+        let pool = pool().await;
+        run(
+            &pool,
+            "UPDATE evidence SET body = 'token hunter2 needle' WHERE id = 1;
+             INSERT INTO evidence_redactions
+               (evidence_id, body, original_sha256, redacted_sha256, created_by)
+               VALUES (1, 'token [REDACTED] needle', 'x', 'y', 1);",
+        )
+        .await;
+        assert!(
+            for_user(&pool, 2, "hunter2")
+                .await
+                .unwrap()
+                .hits
+                .iter()
+                .all(|h| h.kind != SearchKind::Evidence)
+        );
+        let hits = for_user(&pool, 2, "REDACTED").await.unwrap().hits;
+        assert!(hits.iter().any(|h| h.kind == SearchKind::Evidence));
     }
 
     #[tokio::test]
