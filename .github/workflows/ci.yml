@@ -60,7 +60,8 @@ jobs:
   windows:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
-    timeout-minutes: 60
+    # The two release builds take about an hour here with a cold cache.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -80,8 +81,12 @@ jobs:
       - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
       - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
-      - run: cargo leptos build --release
+      # Pull requests stop here: the Linux build job already builds the site, and
+      # the release binary is only published from main and tags.
+      - if: github.event_name != 'pull_request'
+        run: cargo leptos build --release
       - name: Build standalone rfwt-server.exe with the site embedded
+        if: github.event_name != 'pull_request'
         env:
           LEPTOS_OUTPUT_NAME: rfwt
           RFWT_EMBED_SITE: target/site
@@ -89,6 +94,7 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p rfwt-server --release --locked --target x86_64-pc-windows-msvc
       - name: Smoke test and checksum
+        if: github.event_name != 'pull_request'
         run: |
           bin=target/x86_64-pc-windows-msvc/release/rfwt-server.exe
           "$bin" --help
