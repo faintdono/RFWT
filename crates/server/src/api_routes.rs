@@ -10,7 +10,7 @@ use axum::{
 };
 use rfwt_app::{
     backend::{
-        AppError, AppState,
+        AppError, AppState, assignee,
         files::max_attachment_bytes,
         mcp,
         rest_api::{
@@ -48,6 +48,10 @@ pub fn router() -> Router<ServerState> {
         .route(
             "/api/v1/engagements/{id}/findings/{finding_id}/files",
             post(add_finding_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
+        )
+        .route(
+            "/api/v1/engagements/{id}/findings/{finding_id}/assignee",
+            get(get_finding_assignee).put(set_finding_assignee),
         )
         .route("/api/v1/engagements/{id}/scope", get(get_scope))
         .route(
@@ -206,7 +210,7 @@ async fn list_findings(
 ) -> Response {
     let result = async {
         let tok = auth(&state.app, &headers).await?;
-        rest_api::list_findings(
+        assignee::api_findings(
             &state.app.pool,
             &tok,
             id,
@@ -229,7 +233,41 @@ async fn get_finding(
 ) -> Response {
     let result = async {
         let tok = auth(&state.app, &headers).await?;
-        rest_api::get_finding(&state.app.pool, &tok, id, finding_id).await
+        assignee::api_finding(&state.app.pool, &tok, id, finding_id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn get_finding_assignee(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        assignee::api_get(&state.app.pool, &tok, id, finding_id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+/// Body: `{"assignee": "username"}`, or `null` to clear.
+async fn set_finding_assignee(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+    Json(input): Json<assignee::SetAssigneeInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        assignee::api_set(&state.app.pool, &tok, id, finding_id, input).await
     }
     .await;
     match result {

@@ -104,6 +104,8 @@ async fn restore_finding(
     .bind(id)
     .fetch_one(&mut *conn)
     .await?;
+    // The assignee comes back too, if they are still on the team.
+    super::assignee::restore(conn, finding, id).await?;
     let evidence: Vec<(String,)> = sqlx::query_as(
         "SELECT e.value FROM deleted_items d, json_each(d.data, '$.evidence') e WHERE d.id = ?",
     )

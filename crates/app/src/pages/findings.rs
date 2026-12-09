@@ -192,20 +192,23 @@ fn shown_findings(
 #[component]
 pub fn FindingsPage() -> impl IntoView {
     let id = use_id("id");
+    let live = super::live::use_live(id);
     let create = ServerAction::<CreateFinding>::new();
     let ok_create = ok_trigger(create);
     let engagement = use_engagement();
     let importing = RwSignal::new(false);
     let imported = RwSignal::new(0_usize);
     let findings = Resource::new(
-        move || (id.get(), ok_create.get(), imported.get()),
+        move || (id.get(), ok_create.get(), imported.get(), live.tick()),
         |(id, ..)| with_id(id, list_findings),
     );
     let library = Resource::new(|| (), |_| list_finding_templates());
     let roe = Resource::new(
-        move || (id.get(), ok_create.get(), imported.get()),
+        move || (id.get(), ok_create.get(), imported.get(), live.tick()),
         |(id, ..)| with_id(id, get_scope),
     );
+    let assigned = super::live::use_assignments(id, live);
+    let assignee_filter = super::live::use_assignee_filter();
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     // The new-finding form remounts with these values when a library entry is picked.
     let seed = RwSignal::new((0_i64, Draft::default()));
@@ -259,6 +262,7 @@ pub fn FindingsPage() -> impl IntoView {
             query.set(String::new());
             severity_filter.set(None);
             fix_filter.set(None);
+            assignee_filter.set(String::new());
             sort.set(SortKey::Severity);
             sort_dir.set(SortDir::Desc);
             let next_from = query_map
@@ -317,6 +321,7 @@ pub fn FindingsPage() -> impl IntoView {
     let aria_sort = move |k: SortKey| (sort.get() == k).then(|| sort_dir.get().aria());
 
     view! {
+        <super::live::LiveNote live=live/>
         <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, items) = match (engagement.await, findings.await) {
@@ -341,8 +346,11 @@ pub fn FindingsPage() -> impl IntoView {
                     .collect();
                 let rows = StoredValue::new(items);
                 let scope_flags = StoredValue::new(roe.await.unwrap_or_default().findings);
+                let assignments = StoredValue::new(super::live::Assignments::new(
+                    assigned.await.unwrap_or_default(),
+                ));
                 let shown = Memo::new(move |_| {
-                    rows.with_value(|list| {
+                    let list = rows.with_value(|list| {
                         shown_findings(
                             list,
                             &query.get(),
@@ -351,7 +359,8 @@ pub fn FindingsPage() -> impl IntoView {
                             sort.get(),
                             sort_dir.get(),
                         )
-                    })
+                    });
+                    assignments.with_value(|a| a.retain(list, &assignee_filter.get()))
                 });
                 view! {
                     <Title text=format!("Findings | {} | RFWT", e.name)/>
@@ -481,6 +490,7 @@ pub fn FindingsPage() -> impl IntoView {
                                         })
                                         .collect_view()}
                                 </select>
+                                {assignments.with_value(|a| a.filter_select(assignee_filter))}
                                 <select
                                     class="toolbar-select"
                                     aria-label="Sort findings"
@@ -514,6 +524,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                     query.set(String::new());
                                                     severity_filter.set(None);
                                                     fix_filter.set(None);
+                                                    assignee_filter.set(String::new());
                                                 }
                                             >
                                                 "Clear filters"
@@ -577,6 +588,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                         <th scope="row" class="finding-title-cell">
                                                                             <a href=href>{f.title}</a>
                                                                             {scope_flags.with_value(|s| super::scope::chip_for(s, f.id))}
+                                                                            {assignments.with_value(|a| a.chip(f.id))}
                                                                         </th>
                                                                         <td class="cell-fix" data-label="Status">
                                                                             <span class=fix_chip>{f.fix_status.label()}</span>
@@ -2174,6 +2186,7 @@ pub(super) fn cvss_score(vector: &str) -> Option<f64> {
 pub fn FindingPage() -> impl IntoView {
     let id = use_id("id");
     let fid = use_id("fid");
+    let live = super::live::use_live(id);
     let update = ServerAction::<UpdateFinding>::new();
     let remove = ServerAction::<DeleteFinding>::new();
     let add_text = ServerAction::<AddTextEvidence>::new();
@@ -2201,7 +2214,7 @@ pub fn FindingPage() -> impl IntoView {
     let engagement = use_engagement();
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let roe = Resource::new(
-        move || (id.get(), fid.get(), update.version().get()),
+        move || (id.get(), fid.get(), update.version().get(), live.tick()),
         |(id, ..)| with_id(id, get_scope),
     );
     let finding = Resource::new(
@@ -2216,6 +2229,7 @@ pub fn FindingPage() -> impl IntoView {
                 links.version(),
                 ok_fix.get(),
                 ok_review.get(),
+                live.tick(),
             )
         },
         |(id, fid, ..)| async move {
@@ -2326,6 +2340,7 @@ pub fn FindingPage() -> impl IntoView {
     });
 
     view! {
+        <super::live::LiveNote live=live/>
         <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, f) = match (engagement.await, finding.await) {
@@ -2647,6 +2662,14 @@ pub fn FindingPage() -> impl IntoView {
                                         }
                                     })}
                             </dl>
+                            {view! {
+                                <super::live::AssigneeField
+                                    engagement=eid
+                                    finding=finding_id
+                                    can_set=role.can_manage() && !field
+                                    live=live
+                                />
+                            }.into_any()}
                             {can_edit.then(|| {
                                 let current_status = f.fix_status;
                                 let current_date = f.retested_on.clone().unwrap_or_default();

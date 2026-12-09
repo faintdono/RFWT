@@ -11,6 +11,7 @@ mod evidence;
 mod findings;
 mod layouts;
 mod library;
+mod live;
 mod members;
 pub(crate) mod modal;
 mod oplog;

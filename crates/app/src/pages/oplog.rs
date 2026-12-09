@@ -36,6 +36,7 @@ fn matches(e: &OplogEntry, q: &str) -> bool {
 #[component]
 pub fn OplogPage() -> impl IntoView {
     let id = use_id("id");
+    let live = super::live::use_live(id);
     let engagement = use_engagement();
     let add = ServerAction::<AddOplogEntry>::new();
     let remove = ServerAction::<DeleteOplogEntry>::new();
@@ -44,12 +45,28 @@ pub fn OplogPage() -> impl IntoView {
     let importing = RwSignal::new(false);
     let imported = RwSignal::new(0_usize);
     let entries = Resource::new(
-        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
+        move || {
+            (
+                id.get(),
+                ok_add.get(),
+                ok_remove.get(),
+                imported.get(),
+                live.tick(),
+            )
+        },
         |(id, ..)| with_id(id, list_oplog),
     );
     let findings = Resource::new(move || id.get(), |id| with_id(id, list_findings));
     let roe = Resource::new(
-        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
+        move || {
+            (
+                id.get(),
+                ok_add.get(),
+                ok_remove.get(),
+                imported.get(),
+                live.tick(),
+            )
+        },
         |(id, ..)| with_id(id, get_scope),
     );
     let query = RwSignal::new(String::new());
@@ -77,6 +94,7 @@ pub fn OplogPage() -> impl IntoView {
     });
 
     view! {
+        <super::live::LiveNote live=live/>
         // Outer Transition awaits engagement & findings; the OplogForm modal sits
         // outside the inner entries Transition so errors never wipe form inputs.
         <Transition fallback=Loading>
