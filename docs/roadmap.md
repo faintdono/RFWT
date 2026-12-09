@@ -21,7 +21,6 @@ Done and removed from the table: any file can be attached as evidence (50 MB by 
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
-| Tool import | Nmap and Burp XML import; no Nessus or Nuclei | Nessus and Nuclei files import after a preview | M | |
 | Capture helpers | `tools/rfwt-run` logs shell commands; no proxy extension | A Burp or Caido extension sends evidence | M | |
 
 ## Phase 3: accounts and data protection
@@ -38,14 +37,13 @@ Each of the first two items needs an architecture decision record in `docs/adr/`
 
 ## Phase 4: team and structure
 
+Done: structured scope and rules of engagement, CVSS 4.0, and search across engagements. Phase 2 import now also covers Nessus and Nuclei.
+
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
-| Structured scope and rules of engagement | Scope is free text, one target per line | In-scope and out-of-scope targets, test hours, emergency contacts and the authorization document are recorded; out-of-scope targets are flagged | M | General attachments |
-| Asset inventory | `target` is a string | Findings, evidence and oplog entries link to assets | L | Structured scope |
-| CVSS 4.0 | 3.0 and 3.1 (`cvss.rs:1016`) | 4.0 vectors can be entered and scored | M | |
+| Asset inventory | `target` is a string | Findings, evidence and oplog entries link to assets | L | |
 | CWE, OWASP and ATT&CK fields | Free-text references | Structured fields on findings, and ATT&CK techniques on oplog entries | M | |
 | Assignee and live updates | Neither | Findings have an owner; others' changes appear without a reload and do not get overwritten | M | |
-| Search | Per-page filters | One search covers the user's engagements, including oplog and evidence text, respecting roles | M | |
 | SysReptor compatibility | JSON export exists; compatibility not checked | A documented, tested import path | S–M | |
 
 ## Phase 5: red team
@@ -54,7 +52,7 @@ Each of the first two items needs an architecture decision record in `docs/adr/`
 |---|---|---|---|---|
 | Credential and loot store | None | Entries are encrypted, access is logged, and API tokens cannot read them by default | M | Encryption at rest |
 | Infrastructure tracking | None | Redirectors, domains and implants are recorded with their status | M | Asset inventory |
-| C2 log import | None | Cobalt Strike, Sliver and Mythic logs become oplog entries | L | Tool import |
+| C2 log import | None | Cobalt Strike, Sliver and Mythic logs become oplog entries | L | |
 | ATT&CK timeline, attack path and IOC export | Oplog CSV only | Timeline by technique, the path through compromised hosts, and an indicator list for the client's defenders | M | ATT&CK fields |
 
 ## Later

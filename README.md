@@ -18,7 +18,7 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 - Administrators manage user accounts, user groups (a shortcut for adding several people at once), checklist templates and the finding library. Accounts are disabled rather than deleted, so records keep pointing at real users.
 
 ### Findings and evidence
-- Findings with severity, target, description, impact, remediation and references, scored with CVSS 3.1, a risk matrix, OWASP risk rating or DREAD. Scores are computed from the stored vector, never stored themselves.
+- Findings with severity, target, description, impact, remediation and references, scored with CVSS 4.0 or 3.1, a risk matrix, OWASP risk rating or DREAD. Scores are computed from the stored vector, never stored themselves.
 - Findings track a fix status (`Pending fix`, `Partially fixed`, `Not fixed`, `Fixed` or `Risk accepted`) with an optional retest note and date, so retests can filter directly to open findings.
 - Evidence of four kinds: HTTP request/response pairs, command or tool output, screenshots and other files (captures, archives, recordings), which are only offered as downloads. Files can also be uploaded through the API (`POST /api/v1/engagements/{id}/findings/{finding_id}/files`) and downloaded with any token for that engagement (`GET /api/v1/engagements/{id}/evidence/{evidence_id}/file`); the API export gives that path for each file. Every item gets a SHA-256 hash at upload. Captured HTTP is always shown as inert text.
 - A finding library of approved write-ups that new findings start from.
@@ -26,9 +26,11 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 
 ### Methodology and records
 - Checklists copied from templates (OWASP WSTG, OWASP API Security Top 10 2023, OWASP MASVS v2, internal network and others), with a status per item (not started, no issue, finding, N/A), notes and comments. Editing a template never changes an engagement that already copied it.
-- Import Nmap XML (hosts become operation log entries) and Burp XML issue reports (findings with their requests), with a preview first.
+- Import Nmap XML (hosts become operation log entries), and Burp, Nessus (`.nessus`) and Nuclei results (findings with their output or requests), with a preview first. CVSS 4.0 scoring is a port of FIRST's reference calculator (BSD-2-Clause).
 - `tools/rfwt-run`: run a command and record it, with its output, in the operation log.
 - `rfwt-server backup` and `restore` copy the database and evidence files.
+- Scope and rules of engagement: in-scope and out-of-scope targets, testing windows, emergency contacts and rules. Findings and log entries outside the scope are flagged as warnings, never refused.
+- Search across every engagement you are a member of.
 - Cleanup list: accounts, files and persistence left on targets, each marked still there, removed or left for the client.
 - Operation log (oplog): UTC time, operator, source, destination, user context, tool, command, output and a linked finding, to rebuild the timeline and deconflict with the client's defenders.
 - Append-only activity log per engagement, enforced by the database and hash-chained (`rfwt-server verify` recomputes the chains), as the chain-of-custody record. Exportable as CSV.
