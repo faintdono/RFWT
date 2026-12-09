@@ -1153,6 +1153,53 @@ pub async fn list_checklist_templates(
         .collect())
 }
 
+// Assets ----------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct AddAssetInput {
+    pub name: String,
+    #[serde(default = "default_asset_kind")]
+    pub kind: String,
+    /// IPs, host names and URLs.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn default_asset_kind() -> String {
+    "host".to_owned()
+}
+
+pub async fn list_assets(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<Vec<crate::model::Asset>, AppError> {
+    token.require_engagement(engagement_id)?;
+    ensure_engagement_exists(pool, engagement_id).await?;
+    super::assets::list(pool, engagement_id).await
+}
+
+pub async fn add_asset(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    input: AddAssetInput,
+) -> Result<i64, AppError> {
+    writable(pool, token, engagement_id).await?;
+    super::assets::add(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        &input.kind,
+        &input.name,
+        &input.addresses.join("\n"),
+        &input.notes,
+    )
+    .await
+}
+
 // Helpers --------------------------------------------------------------------
 
 async fn ensure_engagement_exists(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {

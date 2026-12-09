@@ -18,6 +18,9 @@ pub struct Export {
     pub checklist: Vec<ChecklistItem>,
     pub oplog: Vec<OplogEntry>,
     pub cleanup: Vec<Cleanup>,
+    /* assets */
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<ExportAsset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_of_engagement: Option<crate::model::RulesOfEngagement>,
 }
@@ -29,6 +32,18 @@ pub struct Cleanup {
     pub detail: String,
     pub status: String,
     pub note: String,
+}
+
+/// An asset, with the findings a person linked to it (by id).
+#[derive(Serialize)]
+pub struct ExportAsset {
+    pub name: String,
+    pub kind: String,
+    pub addresses: Vec<String>,
+    pub notes: String,
+    /// `in`, `out`, `unlisted` or `unknown`, against the scope rules.
+    pub scope: String,
+    pub findings: Vec<i64>,
 }
 
 #[derive(Serialize)]
@@ -287,12 +302,26 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         })
         .collect();
 
+    let assets = super::assets::list(pool, engagement_id)
+        .await?
+        .into_iter()
+        .map(|a| ExportAsset {
+            name: a.name,
+            kind: a.kind.key().to_owned(),
+            addresses: a.addresses,
+            notes: a.notes,
+            scope: a.scope.key().to_owned(),
+            findings: a.findings.iter().map(|f| f.id).collect(),
+        })
+        .collect();
+
     let roe = super::scope::get(pool, engagement_id).await?;
     let rules_of_engagement = (!roe.rules.is_empty() || !roe.entries.is_empty()).then_some(roe);
 
     Ok(Export {
         rules_of_engagement,
         cleanup,
+        assets,
         format: "rfwt-engagement/1",
         exported_at,
         engagement: Engagement {
@@ -525,6 +554,26 @@ pub fn markdown(export: &Export) -> String {
             ));
         }
     }
+    if !export.assets.is_empty() {
+        md.push_str("\n## Assets\n\n| Name | Kind | Addresses | Scope | Findings |\n|---|---|---|---|---|\n");
+        for a in &export.assets {
+            let kind = crate::model::AssetKind::from_key(&a.kind).map_or("", |k| k.label());
+            let scope = crate::model::AssetScope::from_key(&a.scope).map_or("", |s| s.label());
+            // The numbers of the findings in this report.
+            let findings: Vec<String> = a
+                .findings
+                .iter()
+                .filter_map(|id| export.findings.iter().position(|f| f.id == *id))
+                .map(|n| (n + 1).to_string())
+                .collect();
+            md.push_str(&format!(
+                "| {} | {kind} | {} | {scope} | {} |\n",
+                cell(&a.name),
+                cell(&a.addresses.join(", ")),
+                findings.join(", ")
+            ));
+        }
+    }
     if let Some(roe) = &export.rules_of_engagement {
         md.push_str(&super::scope::markdown(roe));
     }
@@ -601,6 +650,7 @@ mod tests {
             checklist: vec![],
             oplog: vec![],
             cleanup: vec![],
+            assets: vec![],
             rules_of_engagement: None,
         };
         let j = json(&export).unwrap();

@@ -140,6 +140,8 @@ async fn restore_finding(
             .execute(&mut *conn)
             .await?;
     }
+    // Linked to the same assets again, as far as they still exist.
+    super::assets::relink_restored(conn, engagement_id, finding, id).await?;
     forget(conn, id).await
 }
 

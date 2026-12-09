@@ -1536,3 +1536,213 @@ async fn scope_travels_from_the_pm_only() {
     let empty = scope::get(&field, eid).await.unwrap();
     assert!(empty.entries.is_empty() && empty.rules.is_empty());
 }
+
+// Assets ----------------------------------------------------------------
+
+#[test]
+fn assets_survive_build_and_open_and_stay_out_of_empty_packages() {
+    let mut c = golden_contents();
+    c.assets = AssetsData {
+        assets: vec![AssetData {
+            uuid: "77777777-7777-4777-8777-777777777777".into(),
+            name: "App server".into(),
+            kind: "web_app".into(),
+            addresses: "https://app.example.test\n10.0.0.5".into(),
+            notes: "Staging".into(),
+            added_by: "Tess Tester".into(),
+            created_at: "2026-01-02T10:02:00Z".into(),
+            updated_at: "2026-01-02T10:03:00Z".into(),
+            origin: "tester-instance".into(),
+        }],
+        links: vec![AssetLinkData {
+            finding: "33333333-3333-4333-8333-333333333333".into(),
+            asset: "77777777-7777-4777-8777-777777777777".into(),
+            origin: "tester-instance".into(),
+        }],
+    };
+    let make = |contents: &Contents| {
+        build(
+            contents,
+            Header {
+                kind: Kind::Return,
+                seq: 1,
+                parent_id: None,
+                created_at: "2026-01-02T18:00:00Z".into(),
+                schema_version: 27,
+            },
+            &SigningKey::from_bytes(&[7u8; 32]),
+            PASS,
+            FAST,
+            &Randomness {
+                salt: [1u8; 16],
+                nonce: [2u8; 24],
+            },
+        )
+        .unwrap()
+    };
+    let built = make(&c);
+    assert!(entries_of(&built.file).contains_key("assets.json"));
+    let opened = open(&built.file, PASS).unwrap();
+    assert_eq!(opened.contents.assets, c.assets);
+    assert_eq!(opened.contents, c);
+
+    // Without assets there is no entry, so the bytes of older packages stay.
+    c.assets = AssetsData::default();
+    let plain = make(&c);
+    assert!(!entries_of(&plain.file).contains_key("assets.json"));
+    assert_eq!(open(&plain.file, PASS).unwrap().contents.assets, c.assets);
+}
+
+#[tokio::test]
+async fn assets_and_their_links_travel_with_their_owners() {
+    use crate::backend::assets;
+    use import::{apply, import_issue};
+    let hub_dir = TempDir::new("assets-hub");
+    let field_dir = TempDir::new("assets-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let (first,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(hub_eid)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    let dc = assets::add(&hub, hub_eid, &pm(), "host", "DC01", "10.0.0.5", "")
+        .await
+        .unwrap();
+    assets::link(&hub, hub_eid, &pm(), first, dc).await.unwrap();
+
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("assets.json"));
+    let opened = open(&issue.file, PASS).unwrap();
+    assert_eq!(opened.contents.assets.assets.len(), 1);
+    assert_eq!(opened.contents.assets.links.len(), 1);
+
+    let field = empty_instance().await;
+    let eid = import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let count = async |pool: &SqlitePool, sql: &'static str| {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM assets WHERE origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM finding_assets WHERE origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    let (tess_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = 'tess'")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    let tess = user(tess_id, "tess");
+    let (foreign_asset,): (i64,) = sqlx::query_as("SELECT id FROM assets")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    assert!(
+        assets::delete(&field, eid, &tess, foreign_asset)
+            .await
+            .is_err()
+    );
+
+    // The tester adds an asset, a finding of their own, and links both ways.
+    let (mine,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Field finding', 'low', ?) RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess_id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let smb = assets::add(&field, eid, &tess, "service", "SMB", "10.0.0.5:445", "")
+        .await
+        .unwrap();
+    assets::link(&field, eid, &tess, mine, smb).await.unwrap();
+    assets::link(&field, eid, &tess, mine, foreign_asset)
+        .await
+        .unwrap();
+
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM assets").await, 2);
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM assets WHERE name = 'SMB' AND origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM assets WHERE name = 'DC01' AND origin_instance IS NULL"
+        )
+        .await,
+        1,
+        "the PM's own asset is not taken over by its relay"
+    );
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM finding_assets").await, 3);
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM finding_assets WHERE origin_instance IS NULL"
+        )
+        .await,
+        1
+    );
+
+    // The tester deletes theirs: the next return removes it and its links.
+    assets::delete(&field, eid, &tess, smb).await.unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM assets").await, 1);
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM finding_assets").await, 2);
+
+    // The PM deletes theirs: the field copy follows, and the package is
+    // back to having no assets entry.
+    assets::delete(&hub, hub_eid, &pm(), dc).await.unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&again.file).contains_key("assets.json"));
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(&field, "SELECT COUNT(*) FROM assets").await, 0);
+    assert_eq!(
+        count(&field, "SELECT COUNT(*) FROM finding_assets").await,
+        0
+    );
+}

@@ -74,6 +74,7 @@ pub struct Changes {
     pub comments: Count,
     pub oplog: Count,
     pub cleanup: Count,
+    pub assets: Count,
     pub scope: Count,
     pub activity: u32,
     /// Findings whose PM review changed (issue packages).
@@ -92,6 +93,7 @@ impl fmt::Display for Changes {
             ("checklist comments", self.comments),
             ("log entries", self.oplog),
             ("cleanup items", self.cleanup),
+            ("assets", self.assets),
             ("scope entries", self.scope),
         ] {
             if !c.is_empty() {
@@ -423,6 +425,11 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE cleanup_items SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE assets SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE finding_assets SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
         "UPDATE evidence_links SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
@@ -768,6 +775,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.evidence(files).await?;
         self.oplog().await?;
         self.cleanup().await?;
+        self.assets().await?;
         self.deletions(files).await?;
         self.activity().await?;
         Ok(())
@@ -1406,6 +1414,89 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    // Assets ----------------------------------------------------------------
+
+    /// Assets and their links to findings, after the findings they refer to.
+    async fn assets(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for a in &pkg.contents.assets.assets {
+            if crate::model::AssetKind::from_key(&a.kind).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown asset kind {}",
+                    a.kind
+                )));
+            }
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM assets WHERE uuid = ? AND engagement_id = ?",
+                    &a.uuid,
+                )
+                .await?;
+            let owner = self.owner(&a.origin).to_owned();
+            match self.decide(&format!("asset \"{}\"", a.name), local, &a.origin) {
+                Act::Insert => {
+                    sqlx::query(
+                        "INSERT INTO assets (uuid, engagement_id, name, kind, addresses, notes,
+                                             added_by, created_at, updated_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&a.uuid)
+                    .bind(self.eid)
+                    .bind(&a.name)
+                    .bind(&a.kind)
+                    .bind(&a.addresses)
+                    .bind(&a.notes)
+                    .bind(&a.added_by)
+                    .bind(&a.created_at)
+                    .bind(&a.updated_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.assets.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE assets SET name = ?1, kind = ?2, addresses = ?3, notes = ?4,
+                                updated_at = ?5
+                         WHERE id = ?6 AND (name IS NOT ?1 OR kind IS NOT ?2
+                             OR addresses IS NOT ?3 OR notes IS NOT ?4)",
+                    )
+                    .bind(&a.name)
+                    .bind(&a.kind)
+                    .bind(&a.addresses)
+                    .bind(&a.notes)
+                    .bind(&a.updated_at)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.assets.changed += changed.rows_affected() as u32;
+                }
+                Act::Skip => {}
+            }
+        }
+        for l in &pkg.contents.assets.links {
+            let owner = self.owner(&l.origin).to_owned();
+            // Links made on this RFWT come back as relays and stay as they are.
+            if owner == self.me {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO finding_assets (finding_id, asset_id, origin_instance)
+                 SELECT f.id, a.id, ?3
+                 FROM findings f, assets a
+                 WHERE f.uuid = ?1 AND f.engagement_id = ?4
+                   AND a.uuid = ?2 AND a.engagement_id = ?4",
+            )
+            .bind(&l.finding)
+            .bind(&l.asset)
+            .bind(&owner)
+            .bind(self.eid)
+            .execute(&mut *self.conn)
+            .await?;
+        }
+        Ok(())
+    }
+
     // Scope ----------------------------------------------------------------
 
     /// Replaces the rules of engagement with the PM's. Only called for
@@ -1494,6 +1585,13 @@ impl<'c, 'p> Merge<'c, 'p> {
         let evidence = keep(c.evidence.iter().map(|v| &v.uuid).collect());
         let oplog = keep(c.oplog.iter().map(|o| &o.uuid).collect());
         let cleanup = keep(c.cleanup.iter().map(|x| &x.uuid).collect());
+        let assets = keep(c.assets.assets.iter().map(|x| &x.uuid).collect());
+        let asset_links: BTreeSet<String> = c
+            .assets
+            .links
+            .iter()
+            .map(|l| format!("{}/{}", l.finding, l.asset))
+            .collect();
         let comments = keep(
             c.checklist
                 .iter()
@@ -1510,7 +1608,21 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 6] = [
+        let plan: [Step; 8] = [
+            (
+                "SELECT l.rowid, f.uuid || '/' || a.uuid FROM finding_assets l
+                 JOIN findings f ON f.id = l.finding_id JOIN assets a ON a.id = l.asset_id
+                 WHERE a.engagement_id = ?1 AND l.origin_instance = ?2",
+                "DELETE FROM finding_assets WHERE rowid = ?",
+                &asset_links,
+                None,
+            ),
+            (
+                "SELECT id, uuid FROM assets WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM assets WHERE id = ?",
+                &assets,
+                Some(|c| &mut c.assets.removed),
+            ),
             (
                 "SELECT id, uuid FROM cleanup_items
                  WHERE engagement_id = ?1 AND origin_instance = ?2",

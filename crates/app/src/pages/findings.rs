@@ -2647,6 +2647,7 @@ pub fn FindingPage() -> impl IntoView {
                                         }
                                     })}
                             </dl>
+                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit/> }.into_any()}
                             {can_edit.then(|| {
                                 let current_status = f.fix_status;
                                 let current_date = f.retested_on.clone().unwrap_or_default();

@@ -14,8 +14,8 @@ use rfwt_app::{
         files::max_attachment_bytes,
         mcp,
         rest_api::{
-            self, AddCleanupInput, AddEvidenceInput, AddOplogInput, CreateFindingInput,
-            UpdateChecklistItemInput, UpdateCleanupInput, UpdateFindingInput,
+            self, AddAssetInput, AddCleanupInput, AddEvidenceInput, AddOplogInput,
+            CreateFindingInput, UpdateChecklistItemInput, UpdateCleanupInput, UpdateFindingInput,
         },
         tokens::authenticate_bearer,
     },
@@ -50,6 +50,10 @@ pub fn router() -> Router<ServerState> {
             post(add_finding_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
         .route("/api/v1/engagements/{id}/scope", get(get_scope))
+        .route(
+            "/api/v1/engagements/{id}/assets",
+            get(list_assets).post(add_asset),
+        )
         .route(
             "/api/v1/engagements/{id}/cleanup",
             get(list_cleanup).post(add_cleanup),
@@ -583,6 +587,41 @@ async fn get_scope(
     .await;
     match result {
         Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+// Assets ----------------------------------------------------------------
+
+async fn list_assets(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_assets(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn add_asset(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<AddAssetInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::add_asset(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(asset) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": asset })),
         Err(e) => api_error(e),
     }
 }

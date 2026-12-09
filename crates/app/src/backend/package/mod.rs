@@ -393,6 +393,37 @@ pub struct FindingTemplateData {
     pub updated_at: String,
 }
 
+// Assets ----------------------------------------------------------------
+
+/// The asset inventory, in `assets.json`. Each asset and each link to a
+/// finding has an owner, like the rows of the other lists.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssetsData {
+    pub assets: Vec<AssetData>,
+    pub links: Vec<AssetLinkData>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssetData {
+    pub uuid: String,
+    pub name: String,
+    pub kind: String,
+    /// One address per line.
+    pub addresses: String,
+    pub notes: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub origin: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssetLinkData {
+    pub finding: String,
+    pub asset: String,
+    pub origin: String,
+}
+
 /// Everything a package carries about one engagement.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Contents {
@@ -405,6 +436,8 @@ pub struct Contents {
     pub cleanup: Vec<CleanupData>,
     /// In `scope.json`, written only when there is something to carry.
     pub scope: ScopeData,
+    /// In `assets.json`, written only when there is something to carry.
+    pub assets: AssetsData,
     pub activity: Vec<ActivityData>,
     /// The finding library; filled in issue packages only.
     pub library: Vec<FindingTemplateData>,
@@ -587,6 +620,9 @@ pub fn build(
     if contents.scope != ScopeData::default() {
         entries.push(("scope.json".into(), to_json(&contents.scope)?));
     }
+    if contents.assets != AssetsData::default() {
+        entries.push(("assets.json".into(), to_json(&contents.assets)?));
+    }
     for (sha, bytes) in &contents.blobs {
         entries.push((format!("blobs/{sha}"), bytes.clone()));
     }
@@ -706,6 +742,7 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         } else if !JSON_ENTRIES.contains(&name.as_str())
             && name != "cleanup.json"
             && name != "scope.json"
+            && name != "assets.json"
         {
             return Err(PackageError::format(format!("unknown entry {name}")));
         }
@@ -718,8 +755,13 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         Some(bytes) => from_json("scope.json", bytes)?,
         None => ScopeData::default(),
     };
+    let assets = match entries.get("assets.json") {
+        Some(bytes) => from_json("assets.json", bytes)?,
+        None => AssetsData::default(),
+    };
     let contents = Contents {
         scope,
+        assets,
         cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,
         evidence: from_json("evidence.json", &entries["evidence.json"])?,

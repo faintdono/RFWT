@@ -1049,3 +1049,91 @@ pub struct SearchResults {
     /// Kinds with more matches than were returned.
     pub truncated: Vec<SearchKind>,
 }
+
+// Assets ----------------------------------------------------------------------
+
+keyed_enum! {
+    /// What an asset is.
+    AssetKind {
+        Host => "host", "Host";
+        WebApp => "web_app", "Web application";
+        Service => "service", "Service";
+        AccountDomain => "account_domain", "Account domain";
+        Other => "other", "Other";
+    }
+}
+
+keyed_enum! {
+    /// Where an asset's addresses stand against the scope rules.
+    AssetScope {
+        InScope => "in", "In scope";
+        Out => "out", "Out of scope";
+        Unlisted => "unlisted", "Not in the scope list";
+        Unknown => "unknown", "No scope to compare";
+    }
+}
+
+/// An asset by name, for chips and pickers.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetRef {
+    pub id: i64,
+    pub name: String,
+}
+
+/// A finding shown under an asset.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetFinding {
+    pub id: i64,
+    pub title: String,
+    pub severity: Severity,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: i64,
+    pub kind: AssetKind,
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub notes: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Owned by another RFWT (arrived in a package), so read-only here.
+    pub foreign: bool,
+    pub scope: AssetScope,
+    /// Findings a person linked to this asset.
+    pub findings: Vec<AssetFinding>,
+    /// Other findings whose target names one of its addresses.
+    pub mentions: Vec<AssetFinding>,
+    /// Log entries whose destination names one of its addresses.
+    pub log_entries: i64,
+}
+
+/// What the findings and log entries of an engagement mention, found by
+/// comparing their targets with the assets' addresses. Entries without a
+/// match are left out.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct AssetMatches {
+    pub findings: Vec<(i64, Vec<AssetRef>)>,
+    pub oplog: Vec<(i64, Vec<AssetRef>)>,
+}
+
+/// The assets on one finding's page.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct FindingAssets {
+    pub linked: Vec<AssetRef>,
+    /// Named by the finding's target but not linked.
+    pub matched: Vec<AssetRef>,
+    /// Not linked yet, for the picker.
+    pub available: Vec<AssetRef>,
+}
+
+/// A target or destination that no asset covers yet.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetCandidate {
+    pub text: String,
+    pub kind: AssetKind,
+    pub addresses: Vec<String>,
+    /// Findings and log entries that name it.
+    pub uses: i64,
+}

@@ -8,6 +8,7 @@ use super::{
     Avatar, ConfirmDelete, Loading, action_error, error_view, findings::ok_trigger, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use crate::assets_api::get_asset_matches;
 use crate::scope_api::get_scope;
 use crate::{
     api::*,
@@ -51,6 +52,10 @@ pub fn OplogPage() -> impl IntoView {
     let roe = Resource::new(
         move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
         |(id, ..)| with_id(id, get_scope),
+    );
+    let asset_matches = Resource::new(
+        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
+        |(id, ..)| with_id(id, get_asset_matches),
     );
     let query = RwSignal::new(String::new());
     super::url_filter("q", move || query.get(), move |v| query.set(v));
@@ -107,6 +112,7 @@ pub fn OplogPage() -> impl IntoView {
                                     Err(err) => return error_view(err),
                                 };
                                 let scope_flags = StoredValue::new(roe.await.unwrap_or_default().oplog);
+                                let asset_chips = StoredValue::new(asset_matches.await.unwrap_or_default().oplog);
                                 let empty = list.is_empty();
                                 let total = list.len();
                                 let list = StoredValue::new(list);
@@ -233,7 +239,8 @@ pub fn OplogPage() -> impl IntoView {
                                                                         .with_value(|c| c.iter().find(|(id, _)| id == fid).map(|(_, n)| *n))
                                                                 });
                                                                 let flag = scope_flags.with_value(|f| f.iter().find(|f| f.id == entry.id).map(|f| f.verdict));
-                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag remove=remove/> }
+                                                                let assets = asset_chips.with_value(|a| a.iter().find(|(id, _)| *id == entry.id).map(|(_, r)| r.clone()).unwrap_or_default());
+                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag assets=assets remove=remove/> }
                                                             })
                                                             .collect_view()}
                                                     </ol>
@@ -278,6 +285,8 @@ fn OplogRow(
     evidence: Option<i64>,
     /// Set when the destination is outside the scope.
     flag: Option<ScopeVerdict>,
+    /// Assets whose addresses the destination names.
+    assets: Vec<crate::model::AssetRef>,
     remove: ServerAction<DeleteOplogEntry>,
 ) -> impl IntoView {
     let me = expect_context::<CurrentUser>();
@@ -314,6 +323,7 @@ fn OplogRow(
                 </span>
                 {route.map(|r| view! { <span class="mono oplog-route">{r}</span> })}
                 {flag.map(super::scope::chip)}
+                {(!assets.is_empty()).then(|| view! { <super::assets::AssetChips engagement=engagement assets=assets/> })}
                 {(!e.user_context.is_empty())
                     .then(|| {
                         view! {

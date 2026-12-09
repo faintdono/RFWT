@@ -1,6 +1,7 @@
 //! Server-only code: database, authentication, authorization and evidence files.
 
 pub mod activity;
+pub mod assets;
 pub mod auth;
 pub mod checklists;
 pub mod cleanup;

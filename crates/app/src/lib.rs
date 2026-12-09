@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 pub mod api;
+pub mod assets_api;
 #[cfg(feature = "ssr")]
 pub mod backend;
 pub mod cvss;
@@ -112,6 +113,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("oplog") view=OplogPage/>
                         <Route path=path!("cleanup") view=CleanupPage/>
                         <Route path=path!("scope") view=pages::ScopePage/>
+                        <Route path=path!("assets") view=pages::AssetsPage/>
                         <Route path=path!("activity") view=ActivityPage/>
                     </ParentRoute>
                     // Admin pages render for administrators only (ADR-0001).
@@ -244,6 +246,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                     <p class="nav-group-label">"This engagement"</p>
                                     <A href=format!("/engagements/{id}") exact=true>"Overview"</A>
                                     <A href=format!("/engagements/{id}/scope")>"Scope"</A>
+                                    <A href=format!("/engagements/{id}/assets")>"Assets"</A>
                                     <A href=format!("/engagements/{id}/findings")>"Findings"</A>
                                     <A href=format!("/engagements/{id}/checklist")>"Checklist"</A>
                                     <A href=format!("/engagements/{id}/oplog")>"Operation log"</A>

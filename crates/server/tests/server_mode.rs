@@ -1309,3 +1309,112 @@ async fn scope_is_read_over_the_api_and_deleted_with_the_engagement() {
     assert!(deleted);
     assert_eq!(left, 0);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn assets_are_listed_and_created_over_the_api_and_deleted_with_the_engagement() {
+    let _serial = serial();
+    let dir = TempDir::new("assets");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let post = |path: &str, body: String| {
+        Request::post(path)
+            .header(header::COOKIE, cookie.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let response = send(
+        &router,
+        post(
+            rfwt_app::assets_api::AddAsset::PATH,
+            format!("id={engagement}&kind=host&name=DC01&addresses=10.0.0.5%0Adc01.corp.test"),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let reader = tokens::create(&pool, admin_id, "ro", TokenScope::Read, None, None)
+        .await
+        .unwrap()
+        .token;
+    let writer = tokens::create(&pool, admin_id, "rw", TokenScope::ReadWrite, None, None)
+        .await
+        .unwrap()
+        .token;
+    let call = |token: &str, method: &str, uri: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/assets");
+
+    // A read-only token cannot create; a read-write one can.
+    let denied = send(
+        &router,
+        call(
+            &reader,
+            "POST",
+            rest.clone(),
+            r#"{"name":"Intranet","kind":"web_app","addresses":["https://intranet.corp.test"]}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let created = send(
+        &router,
+        call(
+            &writer,
+            "POST",
+            rest.clone(),
+            r#"{"name":"Intranet","kind":"web_app","addresses":["https://intranet.corp.test"]}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let mcp = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_assets","arguments":{{"engagement_id":{engagement}}}}}}}"#
+    );
+    for request in [
+        call(&reader, "GET", rest, String::new()),
+        call(&reader, "POST", "/mcp".to_owned(), mcp),
+    ] {
+        let response = send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(
+            text.contains("DC01") && text.contains("Intranet") && text.contains("dc01.corp.test"),
+            "{text}"
+        );
+    }
+
+    sqlx::query("UPDATE engagements SET name = 'Gone' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    send(
+        &router,
+        post(
+            rfwt_app::api::DeleteEngagement::PATH,
+            format!("id={engagement}&confirm_name=Gone"),
+        ),
+    )
+    .await;
+    let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

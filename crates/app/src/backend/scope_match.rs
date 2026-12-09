@@ -223,6 +223,62 @@ fn is_specific(word: &str, p: &Pattern) -> bool {
     }
 }
 
+/// A word of prose without the brackets, quotes and full stop around it.
+fn clean_word(raw: &str) -> &str {
+    let wrapper = |c| "()<>{}\"'`".contains(c);
+    let word = raw
+        .trim_start_matches(wrapper)
+        .trim_end_matches(|c| wrapper(c) || c == '.');
+    // A trailing `::` belongs to an IPv6 address.
+    let word = match word.strip_suffix(':') {
+        Some(rest) if !rest.ends_with(':') => rest,
+        _ => word,
+    };
+    // `[::1]` alone; `[::1]:443` keeps its brackets.
+    word.strip_prefix('[')
+        .and_then(|w| w.strip_suffix(']'))
+        .unwrap_or(word)
+}
+
+/// The targets in a field: commas, semicolons and line breaks separate them.
+pub fn parts(text: &str) -> impl Iterator<Item = &str> {
+    text.split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+}
+
+/// A word of a target that can be read as a host, address or URL.
+#[derive(Debug, Clone)]
+pub struct Word {
+    /// As written, without the punctuation around it.
+    pub text: String,
+    pub pattern: Pattern,
+    /// Clearly names a machine, as opposed to a word of prose that happens
+    /// to be a valid host name.
+    pub specific: bool,
+}
+
+/// The readable words of one target (see [`parts`]).
+pub fn words(part: &str) -> Vec<Word> {
+    part.split_whitespace()
+        .map(clean_word)
+        .filter_map(|word| {
+            let pattern = parse(word)?;
+            Some(Word {
+                specific: is_specific(word, &pattern),
+                text: word.to_owned(),
+                pattern,
+            })
+        })
+        .collect()
+}
+
+/// Whether `entry` covers `target` the way an in-scope entry does: a block
+/// covers addresses inside it, `*.example.com` covers its subdomains.
+pub fn covered_by(entry: &Pattern, target: &Pattern) -> bool {
+    covers(entry, target, false)
+}
+
 #[derive(Debug, Default)]
 pub struct Scope {
     pub included: Vec<Pattern>,
@@ -241,20 +297,7 @@ impl Scope {
             let mut found: Vec<(Pattern, bool, bool)> = Vec::new();
             for raw in part.split_whitespace() {
                 depth += raw.matches('(').count();
-                let wrapper = |c| "()<>{}\"'`".contains(c);
-                let word = raw
-                    .trim_start_matches(wrapper)
-                    .trim_end_matches(|c| wrapper(c) || c == '.');
-                // A trailing `::` belongs to an IPv6 address.
-                let word = match word.strip_suffix(':') {
-                    Some(rest) if !rest.ends_with(':') => rest,
-                    _ => word,
-                };
-                // `[::1]` alone; `[::1]:443` keeps its brackets.
-                let word = word
-                    .strip_prefix('[')
-                    .and_then(|w| w.strip_suffix(']'))
-                    .unwrap_or(word);
+                let word = clean_word(raw);
                 if let Some(p) = parse(word) {
                     let specific = is_specific(word, &p);
                     found.push((p, specific, depth > 0));

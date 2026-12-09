@@ -630,8 +630,11 @@ pub async fn collect(
             .collect(),
     };
 
+    let assets = assets(&mut *conn, engagement_id).await?;
+
     tx.commit().await?;
     Ok(Contents {
+        assets,
         scope: roe,
         cleanup,
         engagement: Some(EngagementData {
@@ -782,4 +785,67 @@ pub async fn make(
     .await?;
     tx.commit().await?;
     Ok(built)
+}
+
+// Assets ----------------------------------------------------------------
+
+/// The asset inventory with its links to findings. Rows made here are owned
+/// by this instance.
+async fn assets(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+) -> Result<super::AssetsData, PackageError> {
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT uuid, name, kind, addresses, notes, added_by, created_at, updated_at,
+                COALESCE(origin_instance, (SELECT id FROM instance))
+         FROM assets WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let links: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT f.uuid, a.uuid, COALESCE(l.origin_instance, (SELECT id FROM instance))
+         FROM finding_assets l
+         JOIN findings f ON f.id = l.finding_id
+         JOIN assets a ON a.id = l.asset_id
+         WHERE a.engagement_id = ? ORDER BY f.id, a.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(super::AssetsData {
+        assets: rows
+            .into_iter()
+            .map(|r| super::AssetData {
+                uuid: r.0,
+                name: r.1,
+                kind: r.2,
+                addresses: r.3,
+                notes: r.4,
+                added_by: r.5,
+                created_at: r.6,
+                updated_at: r.7,
+                origin: r.8,
+            })
+            .collect(),
+        links: links
+            .into_iter()
+            .map(|(finding, asset, origin)| super::AssetLinkData {
+                finding,
+                asset,
+                origin,
+            })
+            .collect(),
+    })
 }
