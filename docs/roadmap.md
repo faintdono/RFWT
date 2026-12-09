@@ -11,19 +11,9 @@ Phases are ordered by dependency, not by date. Effort: **S** is days, **M** is o
 - **Integrity.** Nothing silently rewrites what was captured.
 - **Air gap.** Reference data (CWE, ATT&CK, CVSS) ships with the application. Nothing is fetched at runtime.
 
-## Decisions needed first
-
-| Decision | Why now |
-|---|---|
-| License | There is no `LICENSE` file. Firms cannot adopt the tool, and others cannot contribute, until this is settled. |
-
 ## Phase 1: installable and trustworthy
 
-Done and removed from the table: deleted oplog entries are kept whole in the activity log, screenshots can be pasted or dropped, and there is a Dockerfile, compose file and draft-release job (the image build and the release job have not been run yet).
-
-| Item | Today | Done when | Effort | Needs |
-|---|---|---|---|---|
-| License | No `LICENSE` file; README says "To be decided" | File added, README updated | S | Owner decision |
+Done: licensed under Apache 2.0, deleted oplog entries are kept whole in the activity log, screenshots can be pasted or dropped, and there is a Dockerfile, compose file and draft-release job (the image build and the release job have not been run yet).
 
 ## Phase 2: capture during the work
 
