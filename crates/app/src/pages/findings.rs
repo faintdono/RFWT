@@ -221,6 +221,13 @@ pub fn FindingsPage() -> impl IntoView {
     let create_gen = RwSignal::new(0_usize);
     // Toolbar state. It filters and orders the rows already loaded; no server calls.
     let query = RwSignal::new(String::new());
+    // CWE or ATT&CK id (or name) of the findings, matched in the browser.
+    let tax_filter = RwSignal::new(String::new());
+    super::url_filter("tax", move || tax_filter.get(), move |v| tax_filter.set(v));
+    let taxonomy = Resource::new(
+        move || (id.get(), ok_create.get(), imported.get()),
+        |(id, ..)| with_id(id, crate::taxonomy_api::get_taxonomy),
+    );
     let severity_filter = RwSignal::new(None::<Severity>);
     let fix_filter = RwSignal::new(None::<FixStatus>);
     let sort = RwSignal::new(SortKey::Severity);
@@ -257,6 +264,7 @@ pub fn FindingsPage() -> impl IntoView {
         let cur = id.get();
         if prev.is_some_and(|p| p != cur) {
             query.set(String::new());
+            tax_filter.set(String::new());
             severity_filter.set(None);
             fix_filter.set(None);
             sort.set(SortKey::Severity);
@@ -341,16 +349,29 @@ pub fn FindingsPage() -> impl IntoView {
                     .collect();
                 let rows = StoredValue::new(items);
                 let scope_flags = StoredValue::new(roe.await.unwrap_or_default().findings);
+                let tags = StoredValue::new(
+                    taxonomy.await.map(|t| t.findings).unwrap_or_default(),
+                );
                 let shown = Memo::new(move |_| {
+                    let tax = tax_filter.get();
                     rows.with_value(|list| {
-                        shown_findings(
+                        let mut found = shown_findings(
                             list,
                             &query.get(),
                             severity_filter.get(),
                             fix_filter.get(),
                             sort.get(),
                             sort_dir.get(),
-                        )
+                        );
+                        found.retain(|f| {
+                            tags.with_value(|t| {
+                                super::taxonomy::tags_match(
+                                    t.iter().find(|(id, _)| *id == f.id).map(|(_, x)| x),
+                                    &tax,
+                                )
+                            })
+                        });
+                        found
                     })
                 });
                 view! {
@@ -445,6 +466,7 @@ pub fn FindingsPage() -> impl IntoView {
                                     prop:value=move || query.get()
                                     on:input=move |ev| query.set(event_target_value(&ev))
                                 />
+                                <super::taxonomy::TaxonomyFilter value=tax_filter label="CWE or ATT&CK id…"/>
                                 <select
                                     class="toolbar-select"
                                     aria-label="Filter by severity"
@@ -512,6 +534,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                 class="btn"
                                                 on:click=move |_| {
                                                     query.set(String::new());
+                                                    tax_filter.set(String::new());
                                                     severity_filter.set(None);
                                                     fix_filter.set(None);
                                                 }
@@ -698,7 +721,10 @@ pub fn FindingsPage() -> impl IntoView {
                                                     draft.title = item.title.clone();
                                                 }
                                             }
-                                            view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
+                                            view! {
+                                                <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/>
+                                                <super::taxonomy::FindingTaxonomyFields/>
+                                            }
                                         }}
                                         {form_status(create.value(), None)}
                                         <div class="modal-actions">
@@ -2375,6 +2401,7 @@ pub fn FindingPage() -> impl IntoView {
                                 }}
                                 {super::scope::chip_for(&scope_flags, f.id)}
                             </p>
+                            <super::taxonomy::FindingChips finding_id=f.id/>
                         </div>
                         {(can_edit || is_admin)
                                             .then(|| {
@@ -2801,6 +2828,7 @@ pub fn FindingPage() -> impl IntoView {
                                 <input type="hidden" name="finding_id" value=finding_id/>
                                 <input type="hidden" name="revision" value=revision/>
                                 <FindingFields checklist=Some(chk) draft=draft/>
+                                <super::taxonomy::FindingTaxonomyFields finding_id=finding_id/>
                                 {form_status(update.value(), None)}
                                 <div class="modal-actions">
                                     <button

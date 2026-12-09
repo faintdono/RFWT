@@ -348,6 +348,23 @@ pub struct CleanupData {
     pub origin: String,
 }
 
+// Taxonomy -------------------------------------------------------------
+
+/// One CWE id or ATT&CK technique id on a finding or an operation log entry,
+/// in `taxonomy.json`. Owned, like other rows, by the instance that added it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaxonomyData {
+    /// `finding` or `oplog`.
+    pub parent: String,
+    /// The uuid of that finding or log entry.
+    pub uuid: String,
+    /// `cwe` or `attack`.
+    pub kind: String,
+    /// `CWE-79` or `T1059.001`.
+    pub id: String,
+    pub origin: String,
+}
+
 // Scope ----------------------------------------------------------------
 
 /// The rules of engagement, in `scope.json`. PM-owned: replaced as a whole.
@@ -405,6 +422,8 @@ pub struct Contents {
     pub cleanup: Vec<CleanupData>,
     /// In `scope.json`, written only when there is something to carry.
     pub scope: ScopeData,
+    /// In `taxonomy.json`, written only when there is something to carry.
+    pub taxonomy: Vec<TaxonomyData>,
     pub activity: Vec<ActivityData>,
     /// The finding library; filled in issue packages only.
     pub library: Vec<FindingTemplateData>,
@@ -587,6 +606,9 @@ pub fn build(
     if contents.scope != ScopeData::default() {
         entries.push(("scope.json".into(), to_json(&contents.scope)?));
     }
+    if !contents.taxonomy.is_empty() {
+        entries.push(("taxonomy.json".into(), to_json(&contents.taxonomy)?));
+    }
     for (sha, bytes) in &contents.blobs {
         entries.push((format!("blobs/{sha}"), bytes.clone()));
     }
@@ -706,6 +728,7 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         } else if !JSON_ENTRIES.contains(&name.as_str())
             && name != "cleanup.json"
             && name != "scope.json"
+            && name != "taxonomy.json"
         {
             return Err(PackageError::format(format!("unknown entry {name}")));
         }
@@ -718,7 +741,12 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         Some(bytes) => from_json("scope.json", bytes)?,
         None => ScopeData::default(),
     };
+    let taxonomy = match entries.get("taxonomy.json") {
+        Some(bytes) => from_json("taxonomy.json", bytes)?,
+        None => Vec::new(),
+    };
     let contents = Contents {
+        taxonomy,
         scope,
         cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,

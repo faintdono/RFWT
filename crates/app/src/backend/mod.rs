@@ -19,6 +19,7 @@ pub mod scope;
 pub mod scope_match;
 pub mod search;
 pub mod security;
+pub mod taxonomy;
 pub mod tokens;
 pub mod totp;
 pub mod trash;

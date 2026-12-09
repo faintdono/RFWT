@@ -11,7 +11,7 @@ use super::{
 use crate::scope_api::get_scope;
 use crate::{
     api::*,
-    model::{CurrentUser, FindingSummary, OplogEntry, Role, ScopeVerdict},
+    model::{CurrentUser, FindingSummary, OplogEntry, Role, ScopeVerdict, Taxonomy},
 };
 
 /// Entries rendered at once; a long engagement has thousands.
@@ -54,6 +54,13 @@ pub fn OplogPage() -> impl IntoView {
     );
     let query = RwSignal::new(String::new());
     super::url_filter("q", move || query.get(), move |v| query.set(v));
+    // ATT&CK technique id (or name) of the entries, matched in the browser.
+    let tax_filter = RwSignal::new(String::new());
+    super::url_filter("tax", move || tax_filter.get(), move |v| tax_filter.set(v));
+    let taxonomy = Resource::new(
+        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
+        |(id, ..)| with_id(id, crate::taxonomy_api::get_taxonomy),
+    );
     // Newest entries first on screen; older ones on request.
     let shown_limit = RwSignal::new(PAGE);
     let adding = RwSignal::new(false);
@@ -61,6 +68,7 @@ pub fn OplogPage() -> impl IntoView {
         let cur = id.get();
         if prev.is_some_and(|p| p != cur) {
             query.set(String::new());
+            tax_filter.set(String::new());
             adding.set(false);
             add.clear();
             remove.clear();
@@ -107,6 +115,21 @@ pub fn OplogPage() -> impl IntoView {
                                     Err(err) => return error_view(err),
                                 };
                                 let scope_flags = StoredValue::new(roe.await.unwrap_or_default().oplog);
+                                // None when the lookup failed: the rows then show no ids and offer no editor.
+                                let tags = StoredValue::new(taxonomy.await.map(|t| t.oplog).ok());
+                                let tags_of = move |entry: i64| {
+                                    tags.with_value(|t| {
+                                        t.as_ref().map(|t| {
+                                            t.iter()
+                                                .find(|(id, _)| *id == entry)
+                                                .map(|(_, x)| x.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    })
+                                };
+                                let shows = move |e: &OplogEntry, q: &str, tax: &str| {
+                                    matches(e, q) && super::taxonomy::tags_match(tags_of(e.id).as_ref(), tax)
+                                };
                                 let empty = list.is_empty();
                                 let total = list.len();
                                 let list = StoredValue::new(list);
@@ -196,17 +219,18 @@ pub fn OplogPage() -> impl IntoView {
                                                     prop:value=move || query.get()
                                                     on:input=move |ev| query.set(event_target_value(&ev))
                                                 />
+                                                <super::taxonomy::TaxonomyFilter value=tax_filter label="ATT&CK technique…"/>
                                                 <span class="toolbar-count" role="status">
                                                     {move || {
-                                                        let q = query.get();
-                                                        let n = list.with_value(|l| l.iter().filter(|e| matches(e, &q)).count());
+                                                        let (q, tax) = (query.get(), tax_filter.get());
+                                                        let n = list.with_value(|l| l.iter().filter(|e| shows(e, &q, &tax)).count());
                                                         format!("Showing {n} of {total}")
                                                     }}
                                                 </span>
                                             </div>
                                             {move || {
-                                                let q = query.get();
-                                                let shown: Vec<OplogEntry> = list.with_value(|l| l.iter().filter(|e| matches(e, &q)).cloned().collect());
+                                                let (q, tax) = (query.get(), tax_filter.get());
+                                                let shown: Vec<OplogEntry> = list.with_value(|l| l.iter().filter(|e| shows(e, &q, &tax)).cloned().collect());
                                                 if shown.is_empty() {
                                                     return view! {
                                                         <div class="empty">
@@ -233,7 +257,8 @@ pub fn OplogPage() -> impl IntoView {
                                                                         .with_value(|c| c.iter().find(|(id, _)| id == fid).map(|(_, n)| *n))
                                                                 });
                                                                 let flag = scope_flags.with_value(|f| f.iter().find(|f| f.id == entry.id).map(|f| f.verdict));
-                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag remove=remove/> }
+                                                                let tags = tags_of(entry.id);
+                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag remove=remove tags=tags/> }
                                                             })
                                                             .collect_view()}
                                                     </ol>
@@ -279,6 +304,8 @@ fn OplogRow(
     /// Set when the destination is outside the scope.
     flag: Option<ScopeVerdict>,
     remove: ServerAction<DeleteOplogEntry>,
+    /// ATT&CK techniques of the entry; `None` when they could not be loaded.
+    tags: Option<Taxonomy>,
 ) -> impl IntoView {
     let me = expect_context::<CurrentUser>();
     let e = entry;
@@ -371,6 +398,13 @@ fn OplogRow(
                     }
                 })}
             {(!e.note.is_empty()).then(|| view! { <p class="oplog-note">{e.note.clone()}</p> })}
+            <super::taxonomy::TaxonomyChips
+                attack=tags.clone().unwrap_or_default().attack
+                href=format!("/engagements/{engagement}/oplog")
+            />
+            {tags
+                .filter(|_| removable)
+                .map(|t| view! { <super::taxonomy::TechniqueEditor engagement=engagement entry_id=e.id current=t.attack/> })}
             {e
                 .finding
                 .clone()
@@ -409,12 +443,14 @@ fn OplogForm(
     let form = NodeRef::<leptos::html::Form>::new();
     let submitted_here = RwSignal::new(false);
     let ok_add = ok_trigger(action);
+    let techniques = RwSignal::new(Vec::<String>::new());
     Effect::new(move |prev: Option<usize>| {
         let v = ok_add.get();
         if prev.is_some_and(|p| v > p)
             && let Some(f) = form.get_untracked()
         {
             f.reset();
+            techniques.set(Vec::new());
         }
         v
     });
@@ -490,6 +526,15 @@ fn OplogForm(
                     <label for="op-note">"Note"</label>
                     <textarea id="op-note" name="note" rows="2" placeholder="Why you ran it, or what it showed…"></textarea>
                 </div>
+                <div class="field wide">
+                    <super::taxonomy::TaxonomyPicker
+                        kind=crate::taxonomy_data::Kind::Attack
+                        name="attack"
+                        input_id="op-attack"
+                        label="ATT&CK techniques"
+                        selected=techniques
+                    />
+                </div>
             </div>
             {form_status(scoped_status, None)}
             <div class="modal-actions">
@@ -500,6 +545,7 @@ fn OplogForm(
                         if let Some(f) = form.get_untracked() {
                             f.reset();
                         }
+                        techniques.set(Vec::new());
                         open.set(false);
                     }
                 >

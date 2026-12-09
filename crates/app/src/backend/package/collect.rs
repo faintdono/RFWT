@@ -602,6 +602,33 @@ pub async fn collect(
         })
         .collect();
 
+    // Taxonomy: CWE and ATT&CK ids on findings and log entries.
+    let taxonomy_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT 'finding', f.uuid, w.kind, w.ref_id,
+                COALESCE(w.origin_instance, (SELECT id FROM instance))
+         FROM finding_weaknesses w JOIN findings f ON f.id = w.finding_id
+         WHERE f.engagement_id = ?1
+         UNION ALL
+         SELECT 'oplog', o.uuid, 'attack', t.technique,
+                COALESCE(t.origin_instance, (SELECT id FROM instance))
+         FROM oplog_techniques t JOIN oplog_entries o ON o.id = t.oplog_id
+         WHERE o.engagement_id = ?1
+         ORDER BY 1, 2, 3, 4",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let taxonomy = taxonomy_rows
+        .into_iter()
+        .map(|r| super::TaxonomyData {
+            parent: r.0,
+            uuid: r.1,
+            kind: r.2,
+            id: r.3,
+            origin: r.4,
+        })
+        .collect();
+
     // Scope ----------------------------------------------------------------
     let rules: Option<(String,)> =
         sqlx::query_as("SELECT rules FROM scope_rules WHERE engagement_id = ?")
@@ -632,6 +659,7 @@ pub async fn collect(
 
     tx.commit().await?;
     Ok(Contents {
+        taxonomy,
         scope: roe,
         cleanup,
         engagement: Some(EngagementData {

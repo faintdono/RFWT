@@ -1503,10 +1503,15 @@ pub async fn create_finding(
     /// A checklist item whose evidence is linked to the new finding.
     #[server(default)]
     from_item: Option<i64>,
+    /// CWE and ATT&CK ids, separated by commas or spaces.
+    #[server(default)]
+    cwe: String,
+    #[server(default)] attack: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let tags = backend::taxonomy::parse(&cwe, &attack)?;
         if let Some(item) = from_item {
             ensure_item(&state.pool, id, item).await?;
         }
@@ -1529,6 +1534,7 @@ pub async fn create_finding(
         .fetch_one(&state.pool)
         .await?;
         backend::activity::record(&state.pool, id, &user, "finding.created", format!("Created finding \"{}\"", title.trim())).await?;
+        backend::taxonomy::set_finding(&state.pool, id, finding_id, &user, &tags).await?;
         if let Some(item) = from_item {
             let linked = sqlx::query(
                 "INSERT OR IGNORE INTO evidence_links (evidence_id, finding_id, created_by)
@@ -1565,11 +1571,20 @@ pub async fn update_finding(
     cvss_vector: String,
     checklist_ref: String,
     revision: String,
+    /// CWE and ATT&CK ids, separated by commas or spaces.
+    #[server(default)]
+    cwe: String,
+    #[server(default)] attack: String,
+    /// `1` when the form had loaded the finding's ids; without it they are
+    /// left as they are, so a form that could not load them never clears them.
+    #[server(default)]
+    taxonomy_loaded: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         auth::ensure_local(&state.pool, auth::Owned::Finding, finding_id).await?;
+        let tags = backend::taxonomy::parse(&cwe, &attack)?;
         let checklist_ref = self::checklist_ref(&state.pool, id, &checklist_ref).await?;
         // IMMEDIATE: nobody can save between the comparison and the update.
         let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1616,6 +1631,9 @@ pub async fn update_finding(
             format!("Updated finding \"{}\"", title.trim()),
         )
         .await?;
+        if taxonomy_loaded == "1" {
+            backend::taxonomy::set_finding(&state.pool, id, finding_id, &user, &tags).await?;
+        }
         Ok(())
     })
     .await
@@ -2270,10 +2288,14 @@ pub async fn add_oplog_entry(
     output: String,
     note: String,
     finding_id: String,
+    /// ATT&CK technique ids, separated by commas or spaces.
+    #[server(default)]
+    attack: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let tags = backend::taxonomy::parse("", &attack)?;
         let at = backend::oplog::utc_time(&at)?;
         let finding = match finding_id.trim() {
             "" => None,
@@ -2289,10 +2311,11 @@ pub async fn add_oplog_entry(
             }
         };
         let destination = limit("Destination", destination.trim(), 500)?;
-        sqlx::query(
+        let (entry_id,): (i64,) = sqlx::query_as(
             "INSERT INTO oplog_entries (engagement_id, at, operator_id, operator, source, destination,
                                         user_context, tool, command, output, note, finding_id)
-             VALUES (?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             RETURNING id",
         )
         .bind(id)
         .bind(at)
@@ -2306,10 +2329,11 @@ pub async fn add_oplog_entry(
         .bind(limit("Output", &output, 500_000)?)
         .bind(limit("Note", note.trim(), 5_000)?)
         .bind(finding)
-        .execute(&state.pool)
+        .fetch_one(&state.pool)
         .await?;
         let target = if destination.is_empty() { String::new() } else { format!(" against {destination}") };
         backend::activity::record(&state.pool, id, &user, "oplog.added", format!("Logged an action{target}")).await?;
+        backend::taxonomy::set_oplog(&state.pool, id, entry_id, &user, &tags).await?;
         Ok(())
     })
     .await

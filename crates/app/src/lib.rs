@@ -9,6 +9,8 @@ pub mod cvss;
 pub mod model;
 mod pages;
 pub mod scope_api;
+pub mod taxonomy_api;
+pub mod taxonomy_data;
 
 use leptos::prelude::*;
 use leptos_meta::{Meta, MetaTags, Stylesheet, Title, provide_meta_context};

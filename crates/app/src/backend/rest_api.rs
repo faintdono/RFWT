@@ -67,6 +67,12 @@ pub struct CreateFindingInput {
     pub cvss_vector: String,
     #[serde(default)]
     pub checklist_ref: String,
+    /// CWE ids, for example `CWE-79`.
+    #[serde(default)]
+    pub cwe: Vec<String>,
+    /// MITRE ATT&CK technique ids, for example `T1059.001`.
+    #[serde(default)]
+    pub attack: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -80,6 +86,10 @@ pub struct UpdateFindingInput {
     pub refs: Option<String>,
     pub cvss_vector: Option<String>,
     pub checklist_ref: Option<String>,
+    /// Replaces the finding's CWE ids when present.
+    pub cwe: Option<Vec<String>>,
+    /// Replaces the finding's ATT&CK technique ids when present.
+    pub attack: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +141,26 @@ pub struct AddOplogInput {
     #[serde(default)]
     pub note: String,
     pub finding_id: Option<i64>,
+    /// MITRE ATT&CK technique ids, for example `T1059.001`.
+    #[serde(default)]
+    pub attack: Vec<String>,
+}
+
+/// A finding with its CWE and ATT&CK ids, as the API returns it.
+#[derive(Debug, Serialize)]
+pub struct ApiFinding {
+    #[serde(flatten)]
+    pub finding: Finding,
+    pub cwe: Vec<super::taxonomy::Ref>,
+    pub attack: Vec<super::taxonomy::Ref>,
+}
+
+/// An operation log entry with its ATT&CK techniques, as the API returns it.
+#[derive(Debug, Serialize)]
+pub struct ApiOplogEntry {
+    #[serde(flatten)]
+    pub entry: OplogEntry,
+    pub attack: Vec<super::taxonomy::Ref>,
 }
 
 pub fn token_info(token: &AuthenticatedToken) -> TokenInfo {
@@ -344,6 +374,22 @@ pub async fn get_finding(
     token: &AuthenticatedToken,
     engagement_id: i64,
     finding_id: i64,
+) -> Result<ApiFinding, AppError> {
+    use crate::taxonomy_data::Kind;
+    let finding = load_finding(pool, token, engagement_id, finding_id).await?;
+    let tags = super::taxonomy::finding_tags(pool, finding_id).await?;
+    Ok(ApiFinding {
+        finding,
+        cwe: super::taxonomy::refs(Kind::Cwe, &tags.cwe),
+        attack: super::taxonomy::refs(Kind::Attack, &tags.attack),
+    })
+}
+
+async fn load_finding(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    finding_id: i64,
 ) -> Result<Finding, AppError> {
     token.require_engagement(engagement_id)?;
     #[allow(clippy::type_complexity)]
@@ -469,7 +515,7 @@ pub async fn create_finding(
     token: &AuthenticatedToken,
     engagement_id: i64,
     input: CreateFindingInput,
-) -> Result<Finding, AppError> {
+) -> Result<ApiFinding, AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
     super::auth::ensure_open(pool, engagement_id).await?;
@@ -487,6 +533,10 @@ pub async fn create_finding(
     let refs = limit("References", input.refs.trim(), 10_000)?;
     let cvss_vector = normalize_cvss(&input.cvss_vector)?;
     let checklist_ref = resolve_checklist_ref(pool, engagement_id, &input.checklist_ref).await?;
+    let tags = crate::model::Taxonomy {
+        cwe: super::taxonomy::clean(crate::taxonomy_data::Kind::Cwe, &input.cwe)?,
+        attack: super::taxonomy::clean(crate::taxonomy_data::Kind::Attack, &input.attack)?,
+    };
 
     let (finding_id,): (i64,) = sqlx::query_as(
         "INSERT INTO findings (engagement_id, title, severity, target, description, impact, remediation,
@@ -516,6 +566,7 @@ pub async fn create_finding(
         format!("Created finding \"{title}\""),
     )
     .await?;
+    super::taxonomy::set_finding(pool, engagement_id, finding_id, &actor, &tags).await?;
 
     get_finding(pool, token, engagement_id, finding_id).await
 }
@@ -526,12 +577,28 @@ pub async fn update_finding(
     engagement_id: i64,
     finding_id: i64,
     input: UpdateFindingInput,
-) -> Result<Finding, AppError> {
+) -> Result<ApiFinding, AppError> {
     token.require_engagement(engagement_id)?;
     token.require_write()?;
     super::auth::ensure_open(pool, engagement_id).await?;
-    let existing = get_finding(pool, token, engagement_id, finding_id).await?;
+    let existing = load_finding(pool, token, engagement_id, finding_id).await?;
     super::auth::ensure_local(pool, super::auth::Owned::Finding, finding_id).await?;
+    let new_tags = match (&input.cwe, &input.attack) {
+        (None, None) => None,
+        (cwe, attack) => {
+            let have = super::taxonomy::finding_tags(pool, finding_id).await?;
+            Some(crate::model::Taxonomy {
+                cwe: match cwe {
+                    Some(ids) => super::taxonomy::clean(crate::taxonomy_data::Kind::Cwe, ids)?,
+                    None => have.cwe,
+                },
+                attack: match attack {
+                    Some(ids) => super::taxonomy::clean(crate::taxonomy_data::Kind::Attack, ids)?,
+                    None => have.attack,
+                },
+            })
+        }
+    };
 
     let title = match input.title {
         Some(v) => required("Title", &v, 300)?,
@@ -600,6 +667,9 @@ pub async fn update_finding(
         format!("Updated finding \"{title}\""),
     )
     .await?;
+    if let Some(tags) = new_tags {
+        super::taxonomy::set_finding(pool, engagement_id, finding_id, &actor, &tags).await?;
+    }
 
     get_finding(pool, token, engagement_id, finding_id).await
 }
@@ -869,10 +939,21 @@ pub async fn list_oplog(
     pool: &SqlitePool,
     token: &AuthenticatedToken,
     engagement_id: i64,
-) -> Result<Vec<OplogEntry>, AppError> {
+) -> Result<Vec<ApiOplogEntry>, AppError> {
     token.require_engagement(engagement_id)?;
     ensure_engagement_exists(pool, engagement_id).await?;
-    oplog::list(pool, engagement_id).await
+    let mut tags = super::taxonomy::oplog_map(pool, engagement_id).await?;
+    Ok(oplog::list(pool, engagement_id)
+        .await?
+        .into_iter()
+        .map(|entry| {
+            let ids = tags.remove(&entry.id).unwrap_or_default();
+            ApiOplogEntry {
+                attack: super::taxonomy::refs(crate::taxonomy_data::Kind::Attack, &ids.attack),
+                entry,
+            }
+        })
+        .collect())
 }
 
 pub async fn list_cleanup(
@@ -958,6 +1039,10 @@ pub async fn add_oplog_entry(
     ensure_engagement_exists(pool, engagement_id).await?;
 
     let at = oplog::utc_time(&input.at)?;
+    let tags = crate::model::Taxonomy {
+        cwe: Vec::new(),
+        attack: super::taxonomy::clean(crate::taxonomy_data::Kind::Attack, &input.attack)?,
+    };
     if let Some(fid) = input.finding_id {
         let found: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM findings WHERE id = ? AND engagement_id = ?")
@@ -1006,6 +1091,7 @@ pub async fn add_oplog_entry(
         format!("Logged an action{target}"),
     )
     .await?;
+    super::taxonomy::set_oplog(pool, engagement_id, id, &actor, &tags).await?;
     Ok(id)
 }
 
@@ -1257,6 +1343,8 @@ mod tests {
                 refs: String::new(),
                 cvss_vector: String::new(),
                 checklist_ref: String::new(),
+                cwe: vec![],
+                attack: vec![],
             },
         )
         .await
@@ -1278,12 +1366,14 @@ mod tests {
                 refs: String::new(),
                 cvss_vector: "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N".into(),
                 checklist_ref: String::new(),
+                cwe: vec![],
+                attack: vec![],
             },
         )
         .await
         .unwrap();
         assert_eq!(
-            f.cvss_vector,
+            f.finding.cvss_vector,
             "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
         );
 
@@ -1291,7 +1381,7 @@ mod tests {
             &pool,
             &scoped_rw,
             1,
-            EvidenceOwner::Finding(f.id),
+            EvidenceOwner::Finding(f.finding.id),
             AddEvidenceInput {
                 kind: "http".into(),
                 title: "GET other user invoice".into(),
@@ -1316,7 +1406,8 @@ mod tests {
                 command: "curl https://app.acme.test/api/invoices/42".into(),
                 output: "200 OK".into(),
                 note: String::new(),
-                finding_id: Some(f.id),
+                finding_id: Some(f.finding.id),
+                attack: vec![],
             },
         )
         .await

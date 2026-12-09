@@ -26,6 +26,7 @@ pub use cleanup::CleanupPage;
 mod scan;
 mod scope;
 mod search;
+mod taxonomy;
 pub use customization::CustomizationPage;
 pub use engagements::{EngagementsPage, OverviewPage};
 pub use findings::{FindingPage, FindingsPage};

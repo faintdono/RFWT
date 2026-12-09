@@ -75,6 +75,8 @@ pub struct Changes {
     pub oplog: Count,
     pub cleanup: Count,
     pub scope: Count,
+    /// CWE and ATT&CK ids on findings and log entries.
+    pub taxonomy: Count,
     pub activity: u32,
     /// Findings whose PM review changed (issue packages).
     pub reviews: u32,
@@ -93,6 +95,7 @@ impl fmt::Display for Changes {
             ("log entries", self.oplog),
             ("cleanup items", self.cleanup),
             ("scope entries", self.scope),
+            ("CWE/ATT&CK ids", self.taxonomy),
         ] {
             if !c.is_empty() {
                 parts.push(format!("{name} +{} ~{} -{}", c.added, c.changed, c.removed));
@@ -423,6 +426,12 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE cleanup_items SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE finding_weaknesses SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
+        "UPDATE oplog_techniques SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND oplog_id IN (SELECT id FROM oplog_entries WHERE engagement_id = ?1)",
         "UPDATE evidence_links SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
@@ -768,6 +777,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.evidence(files).await?;
         self.oplog().await?;
         self.cleanup().await?;
+        self.taxonomy().await?;
         self.deletions(files).await?;
         self.activity().await?;
         Ok(())
@@ -1406,6 +1416,67 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    // Taxonomy -------------------------------------------------------------
+
+    /// CWE and ATT&CK ids the signer put on findings and log entries. They
+    /// are added to rows that exist here; an id the signer owns and no longer
+    /// sends is removed in [`Self::deletions`]. Ids are checked for form, not
+    /// against the bundled list: the sender's list may be newer than this one.
+    async fn taxonomy(&mut self) -> Result<(), PackageError> {
+        use crate::taxonomy_data::{Kind, canonical};
+        let pkg = self.pkg;
+        for t in &pkg.contents.taxonomy {
+            let bad = |what: &str| PackageError::format(format!("taxonomy.json: bad {what}"));
+            let kind = Kind::from_key(&t.kind).ok_or_else(|| bad("kind"))?;
+            let id = canonical(kind, &t.id).ok_or_else(|| bad("id"))?;
+            let (parent_sql, link_sql, insert_sql) = match (t.parent.as_str(), kind) {
+                ("finding", _) => (
+                    "SELECT id FROM findings WHERE uuid = ? AND engagement_id = ?",
+                    "SELECT 1 FROM finding_weaknesses
+                     WHERE finding_id = ?1 AND kind = ?2 AND ref_id = ?3",
+                    "INSERT INTO finding_weaknesses (finding_id, kind, ref_id, origin_instance)
+                     VALUES (?1, ?2, ?3, ?4)",
+                ),
+                ("oplog", Kind::Attack) => (
+                    "SELECT id FROM oplog_entries WHERE uuid = ? AND engagement_id = ?",
+                    "SELECT 1 FROM oplog_techniques
+                     WHERE oplog_id = ?1 AND ?2 = 'attack' AND technique = ?3",
+                    "INSERT INTO oplog_techniques (oplog_id, technique, origin_instance)
+                     VALUES (?1, ?3, ?4)",
+                ),
+                _ => return Err(bad("parent")),
+            };
+            let owner = self.owner(&t.origin).to_owned();
+            if owner == self.me {
+                continue;
+            }
+            let parent: Option<(i64,)> = sqlx::query_as(parent_sql)
+                .bind(&t.uuid)
+                .bind(self.eid)
+                .fetch_optional(&mut *self.conn)
+                .await?;
+            let Some((parent,)) = parent else { continue };
+            let have = sqlx::query(link_sql)
+                .bind(parent)
+                .bind(kind.key())
+                .bind(&id)
+                .fetch_optional(&mut *self.conn)
+                .await?;
+            if have.is_some() {
+                continue;
+            }
+            sqlx::query(insert_sql)
+                .bind(parent)
+                .bind(kind.key())
+                .bind(&id)
+                .bind(&owner)
+                .execute(&mut *self.conn)
+                .await?;
+            self.changes.taxonomy.added += 1;
+        }
+        Ok(())
+    }
+
     // Scope ----------------------------------------------------------------
 
     /// Replaces the rules of engagement with the PM's. Only called for
@@ -1578,6 +1649,51 @@ impl<'c, 'p> Merge<'c, 'p> {
                 if let Some(counter) = counter {
                     *counter(&mut self.changes) += 1;
                 }
+            }
+        }
+        // Ids the signer owns that its snapshot no longer has.
+        let sent: BTreeSet<(&str, &str, &str, &str)> = c
+            .taxonomy
+            .iter()
+            .map(|t| {
+                (
+                    t.parent.as_str(),
+                    t.uuid.as_str(),
+                    t.kind.as_str(),
+                    t.id.as_str(),
+                )
+            })
+            .collect();
+        for (parent, select, delete) in [
+            (
+                "finding",
+                "SELECT w.id, f.uuid, w.kind, w.ref_id
+                 FROM finding_weaknesses w JOIN findings f ON f.id = w.finding_id
+                 WHERE f.engagement_id = ?1 AND w.origin_instance = ?2",
+                "DELETE FROM finding_weaknesses WHERE id = ?",
+            ),
+            (
+                "oplog",
+                "SELECT t.id, o.uuid, 'attack', t.technique
+                 FROM oplog_techniques t JOIN oplog_entries o ON o.id = t.oplog_id
+                 WHERE o.engagement_id = ?1 AND t.origin_instance = ?2",
+                "DELETE FROM oplog_techniques WHERE id = ?",
+            ),
+        ] {
+            let rows: Vec<(i64, String, String, String)> = sqlx::query_as(select)
+                .bind(self.eid)
+                .bind(&self.signer)
+                .fetch_all(&mut *self.conn)
+                .await?;
+            for (id, uuid, kind, ref_id) in rows {
+                if sent.contains(&(parent, uuid.as_str(), kind.as_str(), ref_id.as_str())) {
+                    continue;
+                }
+                sqlx::query(delete)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                self.changes.taxonomy.removed += 1;
             }
         }
         if self.from_manager {

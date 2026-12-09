@@ -140,6 +140,8 @@ async fn restore_finding(
             .execute(&mut *conn)
             .await?;
     }
+    // Its CWE and ATT&CK ids, kept by a trigger (migration 0024).
+    super::taxonomy::restore_finding(conn, id, finding).await?;
     forget(conn, id).await
 }
 
