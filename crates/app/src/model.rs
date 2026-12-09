@@ -850,6 +850,81 @@ fn parse_csv(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
     Ok(records)
 }
 
+// Scope ----------------------------------------------------------------
+
+keyed_enum! {
+    /// Which list a rules-of-engagement entry is on.
+    ScopeSection {
+        In => "in", "In scope";
+        Out => "out", "Out of scope";
+        Window => "window", "Testing windows";
+        Contact => "contact", "Emergency contacts";
+    }
+}
+
+impl ScopeSection {
+    pub fn value_label(self) -> &'static str {
+        match self {
+            Self::In | Self::Out => "Target",
+            Self::Window => "Days or dates",
+            Self::Contact => "Name",
+        }
+    }
+
+    /// The second field, which targets do not have.
+    pub fn detail_label(self) -> Option<&'static str> {
+        match self {
+            Self::In | Self::Out => None,
+            Self::Window => Some("Hours and time zone"),
+            Self::Contact => Some("Phone or email"),
+        }
+    }
+
+    pub fn note_label(self) -> &'static str {
+        match self {
+            Self::Contact => "Role",
+            _ => "Note",
+        }
+    }
+}
+
+keyed_enum! {
+    /// Why a target is flagged. A warning only: nothing is refused.
+    ScopeVerdict {
+        Out => "out", "Out of scope";
+        Unlisted => "unlisted", "Not in scope list";
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ScopeEntry {
+    pub id: i64,
+    pub section: ScopeSection,
+    pub value: String,
+    pub detail: String,
+    pub note: String,
+    pub added_by: String,
+}
+
+/// A finding or log entry whose target is outside the scope.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ScopeFlag {
+    /// Of the finding or log entry.
+    pub id: i64,
+    /// Finding title, or when the logged action happened.
+    pub label: String,
+    pub target: String,
+    pub verdict: ScopeVerdict,
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct RulesOfEngagement {
+    pub rules: String,
+    pub entries: Vec<ScopeEntry>,
+    pub findings: Vec<ScopeFlag>,
+    pub oplog: Vec<ScopeFlag>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

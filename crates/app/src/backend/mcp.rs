@@ -231,6 +231,17 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
+            "name": "get_scope",
+            "description": "Get the rules of engagement (in-scope and out-of-scope targets, testing windows, emergency contacts, rules) and the findings and log entries outside the scope. Check it before acting on a target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "engagement_id": { "type": "integer" } },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
             "name": "get_oplog",
             "description": "Get an engagement's operation log (timeline of operator commands, tools, targets, outputs, and notes).",
             "inputSchema": {
@@ -505,6 +516,10 @@ async fn dispatch_tool(
         "get_cleanup" => {
             let eid = req_i64("engagement_id")?;
             to_json(&rest_api::list_cleanup(pool, token, eid).await?)
+        }
+        "get_scope" => {
+            let eid = req_i64("engagement_id")?;
+            to_json(&rest_api::get_scope(pool, token, eid).await?)
         }
         "get_oplog" => {
             let eid = req_i64("engagement_id")?;

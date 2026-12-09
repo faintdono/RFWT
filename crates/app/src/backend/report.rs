@@ -18,6 +18,8 @@ pub struct Export {
     pub checklist: Vec<ChecklistItem>,
     pub oplog: Vec<OplogEntry>,
     pub cleanup: Vec<Cleanup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_of_engagement: Option<crate::model::RulesOfEngagement>,
 }
 
 #[derive(Serialize)]
@@ -285,7 +287,11 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         })
         .collect();
 
+    let roe = super::scope::get(pool, engagement_id).await?;
+    let rules_of_engagement = (!roe.rules.is_empty() || !roe.entries.is_empty()).then_some(roe);
+
     Ok(Export {
+        rules_of_engagement,
         cleanup,
         format: "rfwt-engagement/1",
         exported_at,
@@ -519,6 +525,9 @@ pub fn markdown(export: &Export) -> String {
             ));
         }
     }
+    if let Some(roe) = &export.rules_of_engagement {
+        md.push_str(&super::scope::markdown(roe));
+    }
     md
 }
 
@@ -592,6 +601,7 @@ mod tests {
             checklist: vec![],
             oplog: vec![],
             cleanup: vec![],
+            rules_of_engagement: None,
         };
         let j = json(&export).unwrap();
         assert!(j.contains("\"fix_status\": \"pending_fix\""), "{j}");

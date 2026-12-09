@@ -602,8 +602,37 @@ pub async fn collect(
         })
         .collect();
 
+    // Scope ----------------------------------------------------------------
+    let rules: Option<(String,)> =
+        sqlx::query_as("SELECT rules FROM scope_rules WHERE engagement_id = ?")
+            .bind(engagement_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let scope_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT section, value, detail, note, added_by, created_at FROM scope_entries
+         WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let roe = super::ScopeData {
+        rules: rules.map(|(r,)| r).unwrap_or_default(),
+        entries: scope_rows
+            .into_iter()
+            .map(|r| super::ScopeEntryData {
+                section: r.0,
+                value: r.1,
+                detail: r.2,
+                note: r.3,
+                added_by: r.4,
+                created_at: r.5,
+            })
+            .collect(),
+    };
+
     tx.commit().await?;
     Ok(Contents {
+        scope: roe,
         cleanup,
         engagement: Some(EngagementData {
             uuid,

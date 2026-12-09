@@ -6857,3 +6857,39 @@
     align-self: flex-end;
   }
 }
+
+/* scope */
+@layer components {
+  .scope-section {
+    margin-block-end: 2rem;
+  }
+
+  .scope-list li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding-block: 0.375rem;
+  }
+
+  .scope-list .scope-value {
+    overflow-wrap: anywhere;
+  }
+
+  .scope-add {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 0.5rem;
+    margin-block-start: 0.5rem;
+  }
+
+  .scope-rules {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .finding-title-cell .scope-flag {
+    margin-inline-start: 0.5rem;
+  }
+}
