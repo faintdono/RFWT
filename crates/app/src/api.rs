@@ -3110,3 +3110,14 @@ pub async fn reset_totp(user_id: i64) -> Result<(), ServerFnError> {
     })
     .await
 }
+
+// Search ----------------------------------------------------------------------
+
+#[server]
+pub async fn search_workspace(query: String) -> Result<SearchResults, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        backend::search::for_user(&state.pool, user.id, &query).await
+    })
+    .await
+}

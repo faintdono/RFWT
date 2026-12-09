@@ -23,7 +23,7 @@ use axum::{
 use http_body_util::BodyExt;
 use leptos::{config::LeptosOptions, server_fn::ServerFn};
 use rfwt_app::{
-    api::{CreateEngagementFieldDef, Login},
+    api::{CreateEngagementFieldDef, Login, SearchWorkspace},
     backend::{AppState, auth::bootstrap_admin, connect, example, tokens},
     model::TokenScope,
 };
@@ -1142,4 +1142,80 @@ async fn two_step_sign_in_needs_the_code() {
     assert!(!wrong.headers().contains_key(header::SET_COOKIE));
     let right = send(&router, attempt("&code=ABCDE-12345")).await;
     assert!(right.headers().contains_key(header::SET_COOKIE));
+}
+
+// Search ----------------------------------------------------------------------
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn search_over_the_api_and_page_stays_in_scope() {
+    let _serial = serial();
+    let dir = TempDir::new("search");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (e, detail) in [(engagement, "zzneedle-own"), (other, "zzneedle-other")] {
+        sqlx::query(
+            "INSERT INTO cleanup_items (engagement_id, kind, location, detail, added_by)
+             VALUES (?, 'file', 'host', ?, 'op')",
+        )
+        .bind(e)
+        .bind(detail)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let make = |e| tokens::create(&pool, admin_id, "ci", TokenScope::Read, e, None);
+    let scoped = make(Some(engagement)).await.unwrap().token;
+    let all = make(None).await.unwrap().token;
+    let uri = "/api/v1/search?q=zzneedle";
+
+    let response = send(&router, bearer_get(uri, &scoped)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_string(response).await;
+    assert!(
+        text.contains("zzneedle-own") && !text.contains("zzneedle-other"),
+        "{text}"
+    );
+    let text = body_string(send(&router, bearer_get(uri, &all)).await).await;
+    assert!(
+        text.contains("zzneedle-own") && text.contains("zzneedle-other"),
+        "{text}"
+    );
+
+    let anonymous = send(&router, get(uri, None)).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let short = send(&router, bearer_get("/api/v1/search", &all)).await;
+    assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+
+    // The signed-in server function: membership decides, even for an admin.
+    let cookie = sign_in(&router).await;
+    let response = send(
+        &router,
+        Request::post(SearchWorkspace::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json")
+            .header(header::COOKIE, &cookie)
+            .body(Body::from("query=zzneedle"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_string(response).await;
+    assert!(
+        text.contains("zzneedle-own") && !text.contains("zzneedle-other"),
+        "{text}"
+    );
+    let page = send(&router, get("/search", Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
 }

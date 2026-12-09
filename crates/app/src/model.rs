@@ -915,3 +915,62 @@ mod tests {
         assert!(err("ref,category,title\n").contains("at least one"));
     }
 }
+
+// Search ----------------------------------------------------------------------
+
+/// Shortest and longest text that can be searched for.
+pub const SEARCH_MIN_CHARS: usize = 2;
+pub const SEARCH_MAX_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    Finding,
+    Evidence,
+    Oplog,
+    Checklist,
+    Cleanup,
+}
+
+impl SearchKind {
+    pub const ALL: [Self; 5] = [
+        Self::Finding,
+        Self::Evidence,
+        Self::Oplog,
+        Self::Checklist,
+        Self::Cleanup,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Finding => "Findings",
+            Self::Evidence => "Evidence",
+            Self::Oplog => "Operation log",
+            Self::Checklist => "Checklist notes",
+            Self::Cleanup => "Cleanup",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceHit {
+    pub kind: SearchKind,
+    pub engagement_id: i64,
+    pub engagement_name: String,
+    /// The matching finding, evidence, log entry, checklist item or cleanup item.
+    pub id: i64,
+    pub title: String,
+    /// The first field that matched, and the text around the match.
+    pub field: String,
+    pub snippet: String,
+    /// Page in the workspace that shows it.
+    pub href: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchResults {
+    pub query: String,
+    pub hits: Vec<WorkspaceHit>,
+    /// Kinds with more matches than were returned.
+    pub truncated: Vec<SearchKind>,
+}
