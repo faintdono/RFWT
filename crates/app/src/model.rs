@@ -562,6 +562,12 @@ pub struct Evidence {
     /// Every finding and checklist item this evidence is linked to.
     #[serde(default)]
     pub links: Vec<EvidenceLink>,
+    /// A redacted copy exists: `body` and `body2` above are then the redacted
+    /// text, and `sha256` still is the hash of the original.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactionInfo>,
 }
 
 impl Evidence {
@@ -1154,4 +1160,35 @@ pub struct FindingAssignment {
     pub finding_id: i64,
     pub assignee: Assignee,
     pub assigned_at: String,
+}
+
+// Redaction ----------------------------------------------------------------
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// What is known about the redacted copy of a piece of evidence. Never holds
+/// the text that was removed.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RedactionInfo {
+    /// SHA-256 of the original text (the evidence's own hash).
+    pub original_sha256: String,
+    /// SHA-256 of the redacted text, computed like the original's.
+    pub redacted_sha256: String,
+    /// How many regions were replaced.
+    pub spans: usize,
+    pub made_by: String,
+    pub made_at: String,
+    /// The evidence changed after the redaction was made (an update arrived
+    /// in a package), so the redaction may no longer fit it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+}
+
+/// The original text of redacted evidence, shown to PMs on request.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct OriginalText {
+    pub body: String,
+    pub body2: String,
 }

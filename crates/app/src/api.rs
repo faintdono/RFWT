@@ -473,6 +473,8 @@ fn evidence_from_row(row: EvidenceRow) -> Result<Evidence, AppError> {
         created_by,
         created_at,
         links: Vec::new(),
+        redacted: false,
+        redaction: None,
     })
 }
 
@@ -1355,6 +1357,7 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             .map(evidence_from_row)
             .collect::<Result<Vec<_>, AppError>>()?;
         attach_links(&state.pool, &mut evidence).await?;
+        backend::redaction::overlay(&state.pool, &mut evidence).await?;
         let handoff: Option<(String, String, bool)> = sqlx::query_as(
             "SELECT f.review_state, f.review_note, f.origin_instance IS NOT NULL
              FROM findings f JOIN engagements e ON e.id = f.engagement_id
@@ -1848,6 +1851,7 @@ pub async fn list_engagement_evidence(id: i64) -> Result<Vec<Evidence>, ServerFn
             .map(evidence_from_row)
             .collect::<Result<Vec<_>, AppError>>()?;
         attach_links(&state.pool, &mut evidence).await?;
+        backend::redaction::overlay(&state.pool, &mut evidence).await?;
         Ok(evidence)
     })
     .await
@@ -2173,6 +2177,7 @@ pub async fn list_checklist_evidence(
         for e in &mut list {
             e.evidence.links = links.remove(&e.evidence.id).unwrap_or_default();
         }
+        backend::redaction::overlay(&state.pool, list.iter_mut().map(|e| &mut e.evidence)).await?;
         Ok(list)
     })
     .await

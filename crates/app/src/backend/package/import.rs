@@ -70,6 +70,7 @@ impl Count {
 pub struct Changes {
     pub findings: Count,
     pub evidence: Count,
+    pub redactions: Count,
     pub checklist: Count,
     pub comments: Count,
     pub oplog: Count,
@@ -90,6 +91,7 @@ impl fmt::Display for Changes {
         for (name, c) in [
             ("findings", self.findings),
             ("evidence", self.evidence),
+            ("redactions", self.redactions),
             ("checklist items", self.checklist),
             ("checklist comments", self.comments),
             ("log entries", self.oplog),
@@ -423,6 +425,9 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE evidence SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE evidence_redactions SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
         "UPDATE oplog_entries SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE cleanup_items SET origin_instance = NULL
@@ -775,6 +780,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.findings().await?;
         self.checklist().await?;
         self.evidence(files).await?;
+        self.redactions().await?;
         self.oplog().await?;
         self.cleanup().await?;
         self.assets().await?;
@@ -1363,6 +1369,94 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    /// Redacted copies, once the evidence they belong to is in place. The
+    /// original always arrives with the evidence itself.
+    async fn redactions(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for r in &pkg.contents.redactions {
+            if r.redacted_sha256 != crate::backend::evidence::text_digest(&r.body, &r.body2) {
+                return Err(PackageError::tampered(
+                    "a redaction does not match its recorded hash",
+                ));
+            }
+            let evidence: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM evidence WHERE uuid = ? AND engagement_id = ?")
+                    .bind(&r.evidence_uuid)
+                    .bind(self.eid)
+                    .fetch_optional(&mut *self.conn)
+                    .await?;
+            let Some((evidence_id,)) = evidence else {
+                continue;
+            };
+            let local = self
+                .local(
+                    "SELECT r.id, r.origin_instance FROM evidence_redactions r
+                     JOIN evidence v ON v.id = r.evidence_id
+                     WHERE r.uuid = ? AND v.engagement_id = ?",
+                    &r.uuid,
+                )
+                .await?;
+            let owner = self.owner(&r.origin).to_owned();
+            let spans = serde_json::to_string(&r.spans).map_err(|_| PackageError::Internal)?;
+            match self.decide("a redaction", local, &r.origin) {
+                Act::Insert => {
+                    // One redaction per piece of evidence: another one here wins.
+                    let taken: Option<(i64,)> =
+                        sqlx::query_as("SELECT id FROM evidence_redactions WHERE evidence_id = ?")
+                            .bind(evidence_id)
+                            .fetch_optional(&mut *self.conn)
+                            .await?;
+                    if taken.is_some() {
+                        self.changes.warnings.push(
+                            "evidence already has a redaction here; the package's copy was not applied"
+                                .into(),
+                        );
+                        continue;
+                    }
+                    sqlx::query(
+                        "INSERT INTO evidence_redactions (uuid, evidence_id, body, body2,
+                             original_sha256, redacted_sha256, spans, created_by, created_at,
+                             origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&r.uuid)
+                    .bind(evidence_id)
+                    .bind(&r.body)
+                    .bind(&r.body2)
+                    .bind(&r.original_sha256)
+                    .bind(&r.redacted_sha256)
+                    .bind(&spans)
+                    .bind(self.person(&r.created_by)?)
+                    .bind(&r.created_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.redactions.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE evidence_redactions SET body = ?1, body2 = ?2, original_sha256 = ?3,
+                                redacted_sha256 = ?4, spans = ?5, created_by = ?6, created_at = ?7
+                         WHERE id = ?8 AND (redacted_sha256 IS NOT ?4 OR original_sha256 IS NOT ?3)",
+                    )
+                    .bind(&r.body)
+                    .bind(&r.body2)
+                    .bind(&r.original_sha256)
+                    .bind(&r.redacted_sha256)
+                    .bind(&spans)
+                    .bind(self.person(&r.created_by)?)
+                    .bind(&r.created_at)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.redactions.changed += changed.rows_affected() as u32;
+                }
+                Act::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn cleanup(&mut self) -> Result<(), PackageError> {
         let pkg = self.pkg;
         for c in &pkg.contents.cleanup {
@@ -1658,6 +1752,7 @@ impl<'c, 'p> Merge<'c, 'p> {
             .iter()
             .map(|l| format!("{}/{}", l.finding, l.asset))
             .collect();
+        let redactions = keep(c.redactions.iter().map(|x| &x.uuid).collect());
         let comments = keep(
             c.checklist
                 .iter()
@@ -1674,7 +1769,7 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 8] = [
+        let plan: [Step; 9] = [
             (
                 "SELECT l.rowid, f.uuid || '/' || a.uuid FROM finding_assets l
                  JOIN findings f ON f.id = l.finding_id JOIN assets a ON a.id = l.asset_id
@@ -1688,6 +1783,14 @@ impl<'c, 'p> Merge<'c, 'p> {
                 "DELETE FROM assets WHERE id = ?",
                 &assets,
                 Some(|c| &mut c.assets.removed),
+            ),
+            (
+                "SELECT r.id, r.uuid FROM evidence_redactions r
+                 JOIN evidence v ON v.id = r.evidence_id
+                 WHERE v.engagement_id = ?1 AND r.origin_instance = ?2",
+                "DELETE FROM evidence_redactions WHERE id = ?",
+                &redactions,
+                Some(|c| &mut c.redactions.removed),
             ),
             (
                 "SELECT id, uuid FROM cleanup_items

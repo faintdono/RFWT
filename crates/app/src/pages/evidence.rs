@@ -22,6 +22,8 @@ pub struct LinkActions {
     ok_from_oplog: Memo<usize>,
     panel_open: RwSignal<usize>,
     committed: RwSignal<usize>,
+    /// Bumped when a redaction is made, changed or removed, so pages reload.
+    pub redactions: RwSignal<usize>,
 }
 
 impl LinkActions {
@@ -50,6 +52,7 @@ impl LinkActions {
             ok_from_oplog,
             panel_open,
             committed,
+            redactions: RwSignal::new(0),
         };
         provide_context(actions);
         actions
@@ -57,14 +60,14 @@ impl LinkActions {
 
     /// Monotonic count of successful link, unlink and from-log completions.
     pub fn version(&self) -> usize {
-        self.ok_link.get() + self.ok_unlink.get() + self.ok_from_oplog.get()
+        self.ok_link.get() + self.ok_unlink.get() + self.ok_from_oplog.get() + self.redactions.get()
     }
 
     /// Like [`Self::version`], but defers `link` and `from_oplog` updates while
     /// a [`LinkPanel`] dialog is open so outer `<Transition>` blocks do not
     /// remount mid-session.
     pub fn page_version(&self) -> usize {
-        self.committed.get() + self.ok_unlink.get()
+        self.committed.get() + self.ok_unlink.get() + self.redactions.get()
     }
 
     pub fn clear_modal_status(&self) {

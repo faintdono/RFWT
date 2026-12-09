@@ -431,6 +431,8 @@ pub async fn get_finding(
             created_by: e_by,
             created_at: e_at,
             links: Vec::new(),
+            redacted: false,
+            redaction: None,
         });
     }
     let ids: Vec<i64> = evidence.iter().map(|e| e.id).collect();
@@ -438,6 +440,7 @@ pub async fn get_finding(
     for e in &mut evidence {
         e.links = links.remove(&e.id).unwrap_or_default();
     }
+    super::redaction::overlay(pool, &mut evidence).await?;
 
     let revision = super::findings::revision(pool, id).await?;
     Ok(Finding {
@@ -681,6 +684,8 @@ pub async fn add_text_evidence(
         created_by: actor.display_name,
         created_at: saved.created_at,
         links,
+        redacted: false,
+        redaction: None,
     })
 }
 

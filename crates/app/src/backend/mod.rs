@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod oplog;
 pub mod package;
 pub mod pulse;
+pub mod redaction;
 pub mod report;
 pub mod rest_api;
 pub mod scan;
