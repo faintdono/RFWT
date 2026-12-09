@@ -1746,3 +1746,135 @@ async fn assets_and_their_links_travel_with_their_owners() {
         0
     );
 }
+
+// Live ----------------------------------------------------------------
+
+#[tokio::test]
+async fn assignees_travel_from_the_pm_only() {
+    use crate::backend::assignee;
+    use import::apply;
+    let hub_dir = TempDir::new("assign-hub");
+    let field_dir = TempDir::new("assign-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+
+    // Nothing assigned: no entry, so packages stay as before.
+    let plain = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&plain.file).contains_key("assignees.json"));
+
+    let findings: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, uuid FROM findings WHERE engagement_id = ? ORDER BY id")
+            .bind(hub_eid)
+            .fetch_all(&hub)
+            .await
+            .unwrap();
+    assert!(findings.len() >= 2);
+    assignee::set(&hub, hub_eid, &pm(), findings[0].0, Some(2), None)
+        .await
+        .unwrap();
+    assignee::set(&hub, hub_eid, &pm(), findings[1].0, Some(1), None)
+        .await
+        .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("assignees.json"));
+    let opened = open(&issue.file, PASS).unwrap();
+    assert_eq!(opened.contents.assignees.len(), 2);
+    // The same bytes reopen to the same contents (write, read, write again).
+    let rebuilt = build(
+        &opened.contents,
+        Header {
+            kind: Kind::Issue,
+            seq: 99,
+            parent_id: None,
+            created_at: opened.manifest.created_at.clone(),
+            schema_version: opened.manifest.schema_version,
+        },
+        &SigningKey::from_bytes(&[9u8; 32]),
+        PASS,
+        FAST,
+        &Randomness::fresh().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        open(&rebuilt.file, PASS).unwrap().contents.assignees,
+        opened.contents.assignees
+    );
+
+    // The field copy has them, and cannot change them.
+    let field = empty_instance().await;
+    let eid = import::import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let assigned = assignee::list(&field, eid).await.unwrap();
+    assert_eq!(assigned.len(), 2);
+    let tess = user(2, "tess");
+    let field_finding: i64 = sqlx::query_as::<_, (i64,)>("SELECT id FROM findings WHERE uuid = ?")
+        .bind(&findings[0].1)
+        .fetch_one(&field)
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        assignee::set(&field, eid, &tess, field_finding, None, None)
+            .await
+            .is_err()
+    );
+
+    // A return carries no assignments, and one that was changed behind the
+    // PM's back does not reach the PM.
+    sqlx::query("DELETE FROM finding_assignees")
+        .execute(&field)
+        .await
+        .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&back.file).contains_key("assignees.json"));
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(assignee::list(&hub, hub_eid).await.unwrap().len(), 2);
+
+    // The PM's next package puts them back, with one changed and one removed.
+    assignee::set(&hub, hub_eid, &pm(), findings[0].0, None, None)
+        .await
+        .unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.assignees.added, 1, "{}", applied.changes);
+    let now = assignee::list(&field, eid).await.unwrap();
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0].assignee.username, "pm");
+
+    // The PM clears the last one: no entry, and the field copy follows.
+    assignee::set(&hub, hub_eid, &pm(), findings[1].0, None, None)
+        .await
+        .unwrap();
+    let cleared = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&cleared.file).contains_key("assignees.json"));
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&cleared.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.assignees.removed, 1, "{}", applied.changes);
+    assert!(assignee::list(&field, eid).await.unwrap().is_empty());
+}

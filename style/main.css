@@ -7021,5 +7021,36 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
+
+/* live */
+@layer pages {
+  /* The "Updated" note after another person's change was loaded. */
+  .live-note {
+    position: fixed;
+    inset-block-end: var(--space-4);
+    inset-inline-end: var(--space-4);
+    z-index: 20;
+    margin: 0;
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--color-rule);
+    border-radius: var(--radius);
+    background: var(--color-panel);
+    color: var(--color-ink-muted);
+    font-size: var(--text-sm);
+    pointer-events: none;
+  }
+
+  .live-note:empty {
+    display: none;
+  }
+
+  .assignee-chip {
+    margin-inline-start: var(--space-2);
+  }
+
+  .finding-assignee form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
   }
 }

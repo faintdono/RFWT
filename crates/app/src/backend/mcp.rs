@@ -194,7 +194,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
         }),
         json!({
             "name": "get_finding",
-            "description": "Get full details of a finding including description, impact, remediation, CVSS vector, references, and all attached evidence.",
+            "description": "Get full details of a finding including description, impact, remediation, CVSS vector, references, assignee, and all attached evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -510,13 +510,13 @@ async fn dispatch_tool(
             let eid = req_i64("engagement_id")?;
             let q = args.get("query").and_then(Value::as_str);
             let sev = args.get("severity").and_then(Value::as_str);
-            let findings = rest_api::list_findings(pool, token, eid, q, sev).await?;
+            let findings = super::assignee::api_findings(pool, token, eid, q, sev).await?;
             to_json(&findings)
         }
         "get_finding" => {
             let eid = req_i64("engagement_id")?;
             let fid = req_i64("finding_id")?;
-            let finding = rest_api::get_finding(pool, token, eid, fid).await?;
+            let finding = super::assignee::api_finding(pool, token, eid, fid).await?;
             to_json(&finding)
         }
         "get_checklist" => {

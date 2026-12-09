@@ -75,6 +75,7 @@ pub struct Changes {
     pub oplog: Count,
     pub cleanup: Count,
     pub assets: Count,
+    pub assignees: Count,
     pub scope: Count,
     pub activity: u32,
     /// Findings whose PM review changed (issue packages).
@@ -94,6 +95,7 @@ impl fmt::Display for Changes {
             ("log entries", self.oplog),
             ("cleanup items", self.cleanup),
             ("assets", self.assets),
+            ("assignees", self.assignees),
             ("scope entries", self.scope),
         ] {
             if !c.is_empty() {
@@ -777,6 +779,10 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.cleanup().await?;
         self.assets().await?;
         self.deletions(files).await?;
+        // After the findings exist (and the removed ones are gone).
+        if self.from_manager {
+            self.assignees().await?;
+        }
         self.activity().await?;
         Ok(())
     }
@@ -1494,6 +1500,66 @@ impl<'c, 'p> Merge<'c, 'p> {
             .execute(&mut *self.conn)
             .await?;
         }
+        Ok(())
+    }
+
+    /// Replaces who findings are assigned to with the PM's. Only called for
+    /// packages from the manager; one without `assignees.json` means none.
+    /// An assignment for a finding that is not here is skipped with a warning.
+    async fn assignees(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        let old: Vec<(String, String)> = sqlx::query_as(
+            "SELECT f.uuid, u.uuid FROM finding_assignees a
+             JOIN findings f ON f.id = a.finding_id
+             JOIN users u ON u.id = a.assignee_user_id
+             WHERE f.engagement_id = ?",
+        )
+        .bind(self.eid)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM finding_assignees
+             WHERE finding_id IN (SELECT id FROM findings WHERE engagement_id = ?)",
+        )
+        .bind(self.eid)
+        .execute(&mut *self.conn)
+        .await?;
+        let mut now = BTreeSet::new();
+        for a in &pkg.contents.assignees {
+            let user = self.person(&a.user_uuid)?;
+            let by = self.person_opt(&a.assigned_by)?;
+            let finding: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM findings WHERE uuid = ? AND engagement_id = ?")
+                    .bind(&a.finding_uuid)
+                    .bind(self.eid)
+                    .fetch_optional(&mut *self.conn)
+                    .await?;
+            let Some((finding,)) = finding else {
+                self.changes
+                    .warnings
+                    .push("an assignment for a finding that is not here was skipped".into());
+                continue;
+            };
+            sqlx::query(
+                "INSERT INTO finding_assignees (finding_id, assignee_user_id, assigned_by,
+                                                assigned_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (finding_id) DO UPDATE SET
+                    assignee_user_id = excluded.assignee_user_id,
+                    assigned_by = excluded.assigned_by,
+                    assigned_at = excluded.assigned_at",
+            )
+            .bind(finding)
+            .bind(user)
+            .bind(by)
+            .bind(&a.assigned_at)
+            .execute(&mut *self.conn)
+            .await?;
+            now.insert((a.finding_uuid.clone(), a.user_uuid.clone()));
+        }
+        let old: BTreeSet<_> = old.into_iter().collect();
+        self.changes.assignees.added = now.difference(&old).count() as u32;
+        self.changes.assignees.removed = old.difference(&now).count() as u32;
         Ok(())
     }
 

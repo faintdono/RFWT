@@ -7,6 +7,7 @@ pub mod assets_api;
 #[cfg(feature = "ssr")]
 pub mod backend;
 pub mod cvss;
+pub mod live_api;
 pub mod model;
 mod pages;
 pub mod scope_api;

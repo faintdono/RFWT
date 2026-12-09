@@ -348,6 +348,19 @@ pub struct CleanupData {
     pub origin: String,
 }
 
+/// Who a finding is assigned to, in `assignees.json`. PM-owned: a field copy
+/// takes the set from the PM's issue package as a whole and never sends it
+/// back.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssigneeData {
+    pub finding_uuid: String,
+    pub user_uuid: String,
+    pub assigned_by: Option<String>,
+    pub assigned_at: String,
+    /// Instance that owns the assignment: the PM's RFWT.
+    pub origin: String,
+}
+
 // Scope ----------------------------------------------------------------
 
 /// The rules of engagement, in `scope.json`. PM-owned: replaced as a whole.
@@ -434,6 +447,8 @@ pub struct Contents {
     pub oplog: Vec<OplogData>,
     /// In `cleanup.json`, written only when there is something to carry.
     pub cleanup: Vec<CleanupData>,
+    /// In `assignees.json`, written only when there is something to carry.
+    pub assignees: Vec<AssigneeData>,
     /// In `scope.json`, written only when there is something to carry.
     pub scope: ScopeData,
     /// In `assets.json`, written only when there is something to carry.
@@ -617,6 +632,9 @@ pub fn build(
     if !contents.cleanup.is_empty() {
         entries.push(("cleanup.json".into(), to_json(&contents.cleanup)?));
     }
+    if !contents.assignees.is_empty() {
+        entries.push(("assignees.json".into(), to_json(&contents.assignees)?));
+    }
     if contents.scope != ScopeData::default() {
         entries.push(("scope.json".into(), to_json(&contents.scope)?));
     }
@@ -741,6 +759,7 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
             blobs.insert(sha.to_owned(), bytes.clone());
         } else if !JSON_ENTRIES.contains(&name.as_str())
             && name != "cleanup.json"
+            && name != "assignees.json"
             && name != "scope.json"
             && name != "assets.json"
         {
@@ -749,6 +768,10 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
     }
     let cleanup = match entries.get("cleanup.json") {
         Some(bytes) => from_json("cleanup.json", bytes)?,
+        None => Vec::new(),
+    };
+    let assignees = match entries.get("assignees.json") {
+        Some(bytes) => from_json("assignees.json", bytes)?,
         None => Vec::new(),
     };
     let scope = match entries.get("scope.json") {
@@ -762,6 +785,7 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
     let contents = Contents {
         scope,
         assets,
+        assignees,
         cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,
         evidence: from_json("evidence.json", &entries["evidence.json"])?,

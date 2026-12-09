@@ -602,6 +602,30 @@ pub async fn collect(
         })
         .collect();
 
+    // Assignees belong to the PM's RFWT: only an issue package carries them.
+    let mut assignees = Vec::new();
+    if kind == Kind::Issue {
+        type AssigneeRow = (String, i64, Option<i64>, String, String);
+        let rows: Vec<AssigneeRow> = sqlx::query_as(
+            "SELECT f.uuid, a.assignee_user_id, a.assigned_by, a.assigned_at,
+                    (SELECT id FROM instance)
+             FROM finding_assignees a JOIN findings f ON f.id = a.finding_id
+             WHERE f.engagement_id = ? ORDER BY a.id",
+        )
+        .bind(engagement_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for r in rows {
+            assignees.push(super::AssigneeData {
+                finding_uuid: r.0,
+                user_uuid: people.uuid(r.1)?,
+                assigned_by: people.opt(r.2)?,
+                assigned_at: r.3,
+                origin: r.4,
+            });
+        }
+    }
+
     // Scope ----------------------------------------------------------------
     let rules: Option<(String,)> =
         sqlx::query_as("SELECT rules FROM scope_rules WHERE engagement_id = ?")
@@ -636,6 +660,7 @@ pub async fn collect(
     Ok(Contents {
         assets,
         scope: roe,
+        assignees,
         cleanup,
         engagement: Some(EngagementData {
             uuid,

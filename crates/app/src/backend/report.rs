@@ -78,7 +78,16 @@ pub struct Finding {
     pub reported_by: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Who the finding is assigned to; left out when nobody.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<AssigneeRef>,
     pub evidence: Vec<Evidence>,
+}
+
+#[derive(Serialize)]
+pub struct AssigneeRef {
+    pub username: String,
+    pub display_name: String,
 }
 
 #[derive(Serialize)]
@@ -219,6 +228,7 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
     .bind(engagement_id)
     .fetch_all(pool)
     .await?;
+    let assignees = super::assignee::by_finding(pool, engagement_id).await?;
     let mut findings = Vec::with_capacity(rows.len());
     for r in rows {
         let fid = r.0;
@@ -243,6 +253,10 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
             reported_by: r.13,
             created_at: r.14,
             updated_at: r.15,
+            assignee: assignees.get(&fid).map(|a| AssigneeRef {
+                username: a.username.clone(),
+                display_name: a.display_name.clone(),
+            }),
             evidence: evidence_for(&|f, _| f == Some(fid)),
         });
     }
@@ -433,6 +447,9 @@ pub fn markdown(export: &Export) -> String {
         match &f.retested_on {
             Some(d) => line(&format!("- **Fix status:** {status_label} (retested {d})")),
             None => line(&format!("- **Fix status:** {status_label}")),
+        }
+        if let Some(a) = &f.assignee {
+            line(&format!("- **Assignee:** {}", cell(&a.display_name)));
         }
         if !f.retest_note.trim().is_empty() {
             line(&format!(
@@ -645,6 +662,10 @@ mod tests {
                 reported_by: "Tester".into(),
                 created_at: "2026-12-01 10:00".into(),
                 updated_at: "2026-12-01 10:00".into(),
+                assignee: Some(AssigneeRef {
+                    username: "tess".into(),
+                    display_name: "Tess".into(),
+                }),
                 evidence: vec![],
             }],
             checklist: vec![],
@@ -662,5 +683,8 @@ mod tests {
         );
         assert!(md.contains("| 1 | XSS | Medium | Pending fix |"), "{md}");
         assert!(md.contains("- **Fix status:** Pending fix"), "{md}");
+        assert!(md.contains("- **Assignee:** Tess"), "{md}");
+        assert!(j.contains("\"assignee\""), "{j}");
+        assert!(j.contains("\"username\": \"tess\""), "{j}");
     }
 }

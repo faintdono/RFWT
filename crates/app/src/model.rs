@@ -1137,3 +1137,21 @@ pub struct AssetCandidate {
     /// Findings and log entries that name it.
     pub uses: i64,
 }
+
+// Live ----------------------------------------------------------------
+
+/// A member a finding can be assigned to (or is assigned to).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Assignee {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+}
+
+/// One finding's assignment, as the findings list and finding page show it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct FindingAssignment {
+    pub finding_id: i64,
+    pub assignee: Assignee,
+    pub assigned_at: String,
+}
