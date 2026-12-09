@@ -177,6 +177,30 @@ jobs:
       - run: gh run download "$GITHUB_RUN_ID" --dir dist --pattern 'rfwt-server-*'
       - run: gh release create "$GITHUB_REF_NAME" dist/*/* --draft --verify-tag --generate-notes
 
+  # Builds the server image the way docs/deployment.md says to, then checks that
+  # the container starts, serves the site and does not run as root.
+  image:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker compose config --quiet
+      - run: docker build --tag rfwt:ci .
+      - name: Smoke test
+        run: |
+          docker run --detach --name rfwt --publish 127.0.0.1:3000:3000 \
+            --env RFWT_ADMIN_USERNAME=ci \
+            --env RFWT_ADMIN_PASSWORD="$(openssl rand -hex 16)" rfwt:ci
+          trap 'docker logs rfwt' EXIT
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors \
+            --output /dev/null http://127.0.0.1:3000/login
+          for file in rfwt.js rfwt.wasm rfwt.css; do
+            curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:3000/pkg/$file"
+          done
+          test "$(docker exec rfwt id -u)" = 10001
+          docker exec rfwt test -s /data/rfwt.db
+
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
