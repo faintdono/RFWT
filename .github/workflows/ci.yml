@@ -60,7 +60,8 @@ jobs:
   windows:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
-    timeout-minutes: 60
+    # The two release builds take about an hour here with a cold cache.
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -80,8 +81,12 @@ jobs:
       - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
       - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
-      - run: cargo leptos build --release
+      # Pull requests stop here: the Linux build job already builds the site, and
+      # the release binary is only published from main and tags.
+      - if: github.event_name != 'pull_request'
+        run: cargo leptos build --release
       - name: Build standalone rfwt-server.exe with the site embedded
+        if: github.event_name != 'pull_request'
         env:
           LEPTOS_OUTPUT_NAME: rfwt
           RFWT_EMBED_SITE: target/site
@@ -89,6 +94,7 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p rfwt-server --release --locked --target x86_64-pc-windows-msvc
       - name: Smoke test and checksum
+        if: github.event_name != 'pull_request'
         run: |
           bin=target/x86_64-pc-windows-msvc/release/rfwt-server.exe
           "$bin" --help
@@ -168,8 +174,33 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: gh run download "$GITHUB_RUN_ID" --dir dist --pattern 'rfwt-server-*'
-      - run: gh release create "$GITHUB_REF_NAME" dist/*/* --draft --verify-tag --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" dist/*/* LICENSE --draft --verify-tag --generate-notes
+
+  # Builds the server image the way docs/deployment.md says to, then checks that
+  # the container starts, serves the site and does not run as root.
+  image:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker compose config --quiet
+      - run: docker build --tag rfwt:ci .
+      - name: Smoke test
+        run: |
+          docker run --detach --name rfwt --publish 127.0.0.1:3000:3000 \
+            --env RFWT_ADMIN_USERNAME=ci \
+            --env RFWT_ADMIN_PASSWORD="$(openssl rand -hex 16)" rfwt:ci
+          trap 'docker logs rfwt' EXIT
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors \
+            --output /dev/null http://127.0.0.1:3000/login
+          for file in rfwt.js rfwt.wasm rfwt.css; do
+            curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:3000/pkg/$file"
+          done
+          test "$(docker exec rfwt id -u)" = 10001
+          docker exec rfwt test -s /data/rfwt.db
 
   audit:
     runs-on: ubuntu-latest

@@ -71,7 +71,7 @@ Constraints:
 
 - Built-in checklist templates and three seeded finding-library entries in `crates/app/migrations/`.
 - Deployment guide in `docs/deployment.md` and ADR-0001 in `docs/adr/`.
-- No customers, testimonials, case studies, benchmarks, pricing or license terms exist (license is "to be decided"). Future work must not invent them.
+- No customers, testimonials, case studies, benchmarks or pricing exist. Future work must not invent them. The license is Apache 2.0.
 
 ## Product Principles
 

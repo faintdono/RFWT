@@ -23,7 +23,7 @@ use axum::{
 use http_body_util::BodyExt;
 use leptos::{config::LeptosOptions, server_fn::ServerFn};
 use rfwt_app::{
-    api::{CreateEngagementFieldDef, Login},
+    api::{CreateEngagementFieldDef, Login, SearchWorkspace},
     backend::{AppState, auth::bootstrap_admin, connect, example, tokens},
     model::TokenScope,
 };
@@ -1142,4 +1142,279 @@ async fn two_step_sign_in_needs_the_code() {
     assert!(!wrong.headers().contains_key(header::SET_COOKIE));
     let right = send(&router, attempt("&code=ABCDE-12345")).await;
     assert!(right.headers().contains_key(header::SET_COOKIE));
+}
+
+// Search ----------------------------------------------------------------------
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn search_over_the_api_and_page_stays_in_scope() {
+    let _serial = serial();
+    let dir = TempDir::new("search");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (e, detail) in [(engagement, "zzneedle-own"), (other, "zzneedle-other")] {
+        sqlx::query(
+            "INSERT INTO cleanup_items (engagement_id, kind, location, detail, added_by)
+             VALUES (?, 'file', 'host', ?, 'op')",
+        )
+        .bind(e)
+        .bind(detail)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let make = |e| tokens::create(&pool, admin_id, "ci", TokenScope::Read, e, None);
+    let scoped = make(Some(engagement)).await.unwrap().token;
+    let all = make(None).await.unwrap().token;
+    let uri = "/api/v1/search?q=zzneedle";
+
+    let response = send(&router, bearer_get(uri, &scoped)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_string(response).await;
+    assert!(
+        text.contains("zzneedle-own") && !text.contains("zzneedle-other"),
+        "{text}"
+    );
+    let text = body_string(send(&router, bearer_get(uri, &all)).await).await;
+    assert!(
+        text.contains("zzneedle-own") && text.contains("zzneedle-other"),
+        "{text}"
+    );
+
+    let anonymous = send(&router, get(uri, None)).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let short = send(&router, bearer_get("/api/v1/search", &all)).await;
+    assert_eq!(short.status(), StatusCode::BAD_REQUEST);
+
+    // The signed-in server function: membership decides, even for an admin.
+    let cookie = sign_in(&router).await;
+    let response = send(
+        &router,
+        Request::post(SearchWorkspace::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json")
+            .header(header::COOKIE, &cookie)
+            .body(Body::from("query=zzneedle"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_string(response).await;
+    assert!(
+        text.contains("zzneedle-own") && !text.contains("zzneedle-other"),
+        "{text}"
+    );
+    let page = send(&router, get("/search", Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+}
+
+// Scope ----------------------------------------------------------------
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn scope_is_read_over_the_api_and_deleted_with_the_engagement() {
+    let _serial = serial();
+    let dir = TempDir::new("scope");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let post = |path: &str, body: String| {
+        Request::post(path)
+            .header(header::COOKIE, cookie.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for (path, body) in [
+        (
+            rfwt_app::scope_api::AddScopeEntry::PATH,
+            format!("id={engagement}&section=out&value=legacy.example.test"),
+        ),
+        (
+            rfwt_app::scope_api::SaveScopeRules::PATH,
+            format!("id={engagement}&rules=No+denial+of+service"),
+        ),
+    ] {
+        let response = send(&router, post(path, body)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let reader = tokens::create(&pool, admin_id, "ci", TokenScope::Read, None, None)
+        .await
+        .unwrap()
+        .token;
+    let call = |method: &str, uri: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/scope");
+    let mcp = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_scope","arguments":{{"engagement_id":{engagement}}}}}}}"#
+    );
+    for request in [
+        call("GET", rest, String::new()),
+        call("POST", "/mcp".to_owned(), mcp),
+    ] {
+        let response = send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(
+            text.contains("legacy.example.test") && text.contains("No denial of service"),
+            "{text}"
+        );
+    }
+
+    // Deleting needs the name typed back, so give it one that needs no escaping.
+    sqlx::query("UPDATE engagements SET name = 'Gone' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    send(
+        &router,
+        post(
+            rfwt_app::api::DeleteEngagement::PATH,
+            format!("id={engagement}&confirm_name=Gone"),
+        ),
+    )
+    .await;
+    let (left, deleted): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM scope_entries) + (SELECT COUNT(*) FROM scope_rules),
+                (SELECT deleted_at IS NOT NULL FROM engagements WHERE id = ?)",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(deleted);
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn assets_are_listed_and_created_over_the_api_and_deleted_with_the_engagement() {
+    let _serial = serial();
+    let dir = TempDir::new("assets");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let post = |path: &str, body: String| {
+        Request::post(path)
+            .header(header::COOKIE, cookie.clone())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let response = send(
+        &router,
+        post(
+            rfwt_app::assets_api::AddAsset::PATH,
+            format!("id={engagement}&kind=host&name=DC01&addresses=10.0.0.5%0Adc01.corp.test"),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let reader = tokens::create(&pool, admin_id, "ro", TokenScope::Read, None, None)
+        .await
+        .unwrap()
+        .token;
+    let writer = tokens::create(&pool, admin_id, "rw", TokenScope::ReadWrite, None, None)
+        .await
+        .unwrap()
+        .token;
+    let call = |token: &str, method: &str, uri: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/assets");
+
+    // A read-only token cannot create; a read-write one can.
+    let denied = send(
+        &router,
+        call(
+            &reader,
+            "POST",
+            rest.clone(),
+            r#"{"name":"Intranet","kind":"web_app","addresses":["https://intranet.corp.test"]}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let created = send(
+        &router,
+        call(
+            &writer,
+            "POST",
+            rest.clone(),
+            r#"{"name":"Intranet","kind":"web_app","addresses":["https://intranet.corp.test"]}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let mcp = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_assets","arguments":{{"engagement_id":{engagement}}}}}}}"#
+    );
+    for request in [
+        call(&reader, "GET", rest, String::new()),
+        call(&reader, "POST", "/mcp".to_owned(), mcp),
+    ] {
+        let response = send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(
+            text.contains("DC01") && text.contains("Intranet") && text.contains("dc01.corp.test"),
+            "{text}"
+        );
+    }
+
+    sqlx::query("UPDATE engagements SET name = 'Gone' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    send(
+        &router,
+        post(
+            rfwt_app::api::DeleteEngagement::PATH,
+            format!("id={engagement}&confirm_name=Gone"),
+        ),
+    )
+    .await;
+    let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }

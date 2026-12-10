@@ -562,6 +562,12 @@ pub struct Evidence {
     /// Every finding and checklist item this evidence is linked to.
     #[serde(default)]
     pub links: Vec<EvidenceLink>,
+    /// A redacted copy exists: `body` and `body2` above are then the redacted
+    /// text, and `sha256` still is the hash of the original.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactionInfo>,
 }
 
 impl Evidence {
@@ -850,6 +856,81 @@ fn parse_csv(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
     Ok(records)
 }
 
+// Scope ----------------------------------------------------------------
+
+keyed_enum! {
+    /// Which list a rules-of-engagement entry is on.
+    ScopeSection {
+        In => "in", "In scope";
+        Out => "out", "Out of scope";
+        Window => "window", "Testing windows";
+        Contact => "contact", "Emergency contacts";
+    }
+}
+
+impl ScopeSection {
+    pub fn value_label(self) -> &'static str {
+        match self {
+            Self::In | Self::Out => "Target",
+            Self::Window => "Days or dates",
+            Self::Contact => "Name",
+        }
+    }
+
+    /// The second field, which targets do not have.
+    pub fn detail_label(self) -> Option<&'static str> {
+        match self {
+            Self::In | Self::Out => None,
+            Self::Window => Some("Hours and time zone"),
+            Self::Contact => Some("Phone or email"),
+        }
+    }
+
+    pub fn note_label(self) -> &'static str {
+        match self {
+            Self::Contact => "Role",
+            _ => "Note",
+        }
+    }
+}
+
+keyed_enum! {
+    /// Why a target is flagged. A warning only: nothing is refused.
+    ScopeVerdict {
+        Out => "out", "Out of scope";
+        Unlisted => "unlisted", "Not in scope list";
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ScopeEntry {
+    pub id: i64,
+    pub section: ScopeSection,
+    pub value: String,
+    pub detail: String,
+    pub note: String,
+    pub added_by: String,
+}
+
+/// A finding or log entry whose target is outside the scope.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ScopeFlag {
+    /// Of the finding or log entry.
+    pub id: i64,
+    /// Finding title, or when the logged action happened.
+    pub label: String,
+    pub target: String,
+    pub verdict: ScopeVerdict,
+}
+
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct RulesOfEngagement {
+    pub rules: String,
+    pub entries: Vec<ScopeEntry>,
+    pub findings: Vec<ScopeFlag>,
+    pub oplog: Vec<ScopeFlag>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,4 +995,226 @@ mod tests {
         assert!(err("ref,category,title\n\"A,C,T\n").contains("never closed"));
         assert!(err("ref,category,title\n").contains("at least one"));
     }
+}
+
+// Search ----------------------------------------------------------------------
+
+/// Shortest and longest text that can be searched for.
+pub const SEARCH_MIN_CHARS: usize = 2;
+pub const SEARCH_MAX_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchKind {
+    Finding,
+    Evidence,
+    Oplog,
+    Checklist,
+    Cleanup,
+}
+
+impl SearchKind {
+    pub const ALL: [Self; 5] = [
+        Self::Finding,
+        Self::Evidence,
+        Self::Oplog,
+        Self::Checklist,
+        Self::Cleanup,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Finding => "Findings",
+            Self::Evidence => "Evidence",
+            Self::Oplog => "Operation log",
+            Self::Checklist => "Checklist notes",
+            Self::Cleanup => "Cleanup",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceHit {
+    pub kind: SearchKind,
+    pub engagement_id: i64,
+    pub engagement_name: String,
+    /// The matching finding, evidence, log entry, checklist item or cleanup item.
+    pub id: i64,
+    pub title: String,
+    /// The first field that matched, and the text around the match.
+    pub field: String,
+    pub snippet: String,
+    /// Page in the workspace that shows it.
+    pub href: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchResults {
+    pub query: String,
+    pub hits: Vec<WorkspaceHit>,
+    /// Kinds with more matches than were returned.
+    pub truncated: Vec<SearchKind>,
+}
+
+// Assets ----------------------------------------------------------------------
+
+keyed_enum! {
+    /// What an asset is.
+    AssetKind {
+        Host => "host", "Host";
+        WebApp => "web_app", "Web application";
+        Service => "service", "Service";
+        AccountDomain => "account_domain", "Account domain";
+        Other => "other", "Other";
+    }
+}
+
+keyed_enum! {
+    /// Where an asset's addresses stand against the scope rules.
+    AssetScope {
+        InScope => "in", "In scope";
+        Out => "out", "Out of scope";
+        Unlisted => "unlisted", "Not in the scope list";
+        Unknown => "unknown", "No scope to compare";
+    }
+}
+
+/// An asset by name, for chips and pickers.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetRef {
+    pub id: i64,
+    pub name: String,
+}
+
+/// A finding shown under an asset.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetFinding {
+    pub id: i64,
+    pub title: String,
+    pub severity: Severity,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: i64,
+    pub kind: AssetKind,
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub notes: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Owned by another RFWT (arrived in a package), so read-only here.
+    pub foreign: bool,
+    pub scope: AssetScope,
+    /// Findings a person linked to this asset.
+    pub findings: Vec<AssetFinding>,
+    /// Other findings whose target names one of its addresses.
+    pub mentions: Vec<AssetFinding>,
+    /// Log entries whose destination names one of its addresses.
+    pub log_entries: i64,
+}
+
+/// What the findings and log entries of an engagement mention, found by
+/// comparing their targets with the assets' addresses. Entries without a
+/// match are left out.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct AssetMatches {
+    pub findings: Vec<(i64, Vec<AssetRef>)>,
+    pub oplog: Vec<(i64, Vec<AssetRef>)>,
+}
+
+/// The assets on one finding's page.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct FindingAssets {
+    pub linked: Vec<AssetRef>,
+    /// Named by the finding's target but not linked.
+    pub matched: Vec<AssetRef>,
+    /// Not linked yet, for the picker.
+    pub available: Vec<AssetRef>,
+}
+
+/// A target or destination that no asset covers yet.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetCandidate {
+    pub text: String,
+    pub kind: AssetKind,
+    pub addresses: Vec<String>,
+    /// Findings and log entries that name it.
+    pub uses: i64,
+}
+
+// Live ----------------------------------------------------------------
+
+/// A member a finding can be assigned to (or is assigned to).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Assignee {
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+}
+
+/// One finding's assignment, as the findings list and finding page show it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct FindingAssignment {
+    pub finding_id: i64,
+    pub assignee: Assignee,
+    pub assigned_at: String,
+}
+
+// Redaction ----------------------------------------------------------------
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// What is known about the redacted copy of a piece of evidence. Never holds
+/// the text that was removed.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RedactionInfo {
+    /// SHA-256 of the original text (the evidence's own hash).
+    pub original_sha256: String,
+    /// SHA-256 of the redacted text, computed like the original's.
+    pub redacted_sha256: String,
+    /// How many regions were replaced.
+    pub spans: usize,
+    pub made_by: String,
+    pub made_at: String,
+    /// The evidence changed after the redaction was made (an update arrived
+    /// in a package), so the redaction may no longer fit it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+}
+
+/// The original text of redacted evidence, shown to PMs on request.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct OriginalText {
+    pub body: String,
+    pub body2: String,
+}
+
+// Taxonomy --------------------------------------------------------------------
+
+/// CWE and MITRE ATT&CK ids on one finding or operation log entry, in the
+/// canonical form (`CWE-79`, `T1059.001`). Log entries only use `attack`.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Taxonomy {
+    #[serde(default)]
+    pub cwe: Vec<String>,
+    #[serde(default)]
+    pub attack: Vec<String>,
+}
+
+impl Taxonomy {
+    pub fn is_empty(&self) -> bool {
+        self.cwe.is_empty() && self.attack.is_empty()
+    }
+}
+
+/// The ids of every finding and log entry on an engagement, by row id. Rows
+/// without any are left out.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EngagementTaxonomy {
+    pub findings: Vec<(i64, Taxonomy)>,
+    pub oplog: Vec<(i64, Taxonomy)>,
 }

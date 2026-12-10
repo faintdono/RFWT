@@ -434,6 +434,44 @@ pub async fn collect(
         });
     }
 
+    // Redacted copies of text evidence.
+    type RedactionRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+    );
+    let redaction_rows: Vec<RedactionRow> = sqlx::query_as(
+        "SELECT r.uuid, v.uuid, r.body, r.body2, r.original_sha256, r.redacted_sha256, r.spans,
+                r.created_by, r.created_at, COALESCE(r.origin_instance, (SELECT id FROM instance))
+         FROM evidence_redactions r JOIN evidence v ON v.id = r.evidence_id
+         WHERE v.engagement_id = ? ORDER BY r.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut redactions = Vec::new();
+    for r in redaction_rows {
+        redactions.push(super::RedactionData {
+            uuid: r.0,
+            evidence_uuid: r.1,
+            body: r.2,
+            body2: r.3,
+            original_sha256: r.4,
+            redacted_sha256: r.5,
+            spans: serde_json::from_str(&r.6).map_err(|_| PackageError::Internal)?,
+            created_by: people.uuid(r.7)?,
+            created_at: r.8,
+            origin: r.9,
+        });
+    }
+
     // Operation log.
     type OplogRow = (
         String,
@@ -602,8 +640,93 @@ pub async fn collect(
         })
         .collect();
 
+    // Assignees belong to the PM's RFWT: only an issue package carries them.
+    let mut assignees = Vec::new();
+    if kind == Kind::Issue {
+        type AssigneeRow = (String, i64, Option<i64>, String, String);
+        let rows: Vec<AssigneeRow> = sqlx::query_as(
+            "SELECT f.uuid, a.assignee_user_id, a.assigned_by, a.assigned_at,
+                    (SELECT id FROM instance)
+             FROM finding_assignees a JOIN findings f ON f.id = a.finding_id
+             WHERE f.engagement_id = ? ORDER BY a.id",
+        )
+        .bind(engagement_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for r in rows {
+            assignees.push(super::AssigneeData {
+                finding_uuid: r.0,
+                user_uuid: people.uuid(r.1)?,
+                assigned_by: people.opt(r.2)?,
+                assigned_at: r.3,
+                origin: r.4,
+            });
+        }
+    }
+    // Taxonomy: CWE and ATT&CK ids on findings and log entries.
+    let taxonomy_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT 'finding', f.uuid, w.kind, w.ref_id,
+                COALESCE(w.origin_instance, (SELECT id FROM instance))
+         FROM finding_weaknesses w JOIN findings f ON f.id = w.finding_id
+         WHERE f.engagement_id = ?1
+         UNION ALL
+         SELECT 'oplog', o.uuid, 'attack', t.technique,
+                COALESCE(t.origin_instance, (SELECT id FROM instance))
+         FROM oplog_techniques t JOIN oplog_entries o ON o.id = t.oplog_id
+         WHERE o.engagement_id = ?1
+         ORDER BY 1, 2, 3, 4",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let taxonomy = taxonomy_rows
+        .into_iter()
+        .map(|r| super::TaxonomyData {
+            parent: r.0,
+            uuid: r.1,
+            kind: r.2,
+            id: r.3,
+            origin: r.4,
+        })
+        .collect();
+
+    // Scope ----------------------------------------------------------------
+    let rules: Option<(String,)> =
+        sqlx::query_as("SELECT rules FROM scope_rules WHERE engagement_id = ?")
+            .bind(engagement_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let scope_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT section, value, detail, note, added_by, created_at FROM scope_entries
+         WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let roe = super::ScopeData {
+        rules: rules.map(|(r,)| r).unwrap_or_default(),
+        entries: scope_rows
+            .into_iter()
+            .map(|r| super::ScopeEntryData {
+                section: r.0,
+                value: r.1,
+                detail: r.2,
+                note: r.3,
+                added_by: r.4,
+                created_at: r.5,
+            })
+            .collect(),
+    };
+
+    let assets = assets(&mut *conn, engagement_id).await?;
+
     tx.commit().await?;
     Ok(Contents {
+        assets,
+        taxonomy,
+        scope: roe,
+        assignees,
+        redactions,
         cleanup,
         engagement: Some(EngagementData {
             uuid,
@@ -753,4 +876,67 @@ pub async fn make(
     .await?;
     tx.commit().await?;
     Ok(built)
+}
+
+// Assets ----------------------------------------------------------------
+
+/// The asset inventory with its links to findings. Rows made here are owned
+/// by this instance.
+async fn assets(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+) -> Result<super::AssetsData, PackageError> {
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT uuid, name, kind, addresses, notes, added_by, created_at, updated_at,
+                COALESCE(origin_instance, (SELECT id FROM instance))
+         FROM assets WHERE engagement_id = ? ORDER BY id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let links: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT f.uuid, a.uuid, COALESCE(l.origin_instance, (SELECT id FROM instance))
+         FROM finding_assets l
+         JOIN findings f ON f.id = l.finding_id
+         JOIN assets a ON a.id = l.asset_id
+         WHERE a.engagement_id = ? ORDER BY f.id, a.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(super::AssetsData {
+        assets: rows
+            .into_iter()
+            .map(|r| super::AssetData {
+                uuid: r.0,
+                name: r.1,
+                kind: r.2,
+                addresses: r.3,
+                notes: r.4,
+                added_by: r.5,
+                created_at: r.6,
+                updated_at: r.7,
+                origin: r.8,
+            })
+            .collect(),
+        links: links
+            .into_iter()
+            .map(|(finding, asset, origin)| super::AssetLinkData {
+                finding,
+                asset,
+                origin,
+            })
+            .collect(),
+    })
 }

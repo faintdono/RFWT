@@ -348,6 +348,76 @@ pub struct CleanupData {
     pub origin: String,
 }
 
+/// Who a finding is assigned to, in `assignees.json`. PM-owned: a field copy
+/// takes the set from the PM's issue package as a whole and never sends it
+/// back.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssigneeData {
+    pub finding_uuid: String,
+    pub user_uuid: String,
+    pub assigned_by: Option<String>,
+    pub assigned_at: String,
+    /// Instance that owns the assignment: the PM's RFWT.
+    pub origin: String,
+}
+
+// Redaction ----------------------------------------------------------------
+
+/// A redacted copy of text evidence, in `redactions.json`. The original text
+/// and hash always travel in `evidence.json`; this adds the derived copy.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RedactionData {
+    pub uuid: String,
+    pub evidence_uuid: String,
+    pub body: String,
+    pub body2: String,
+    pub original_sha256: String,
+    pub redacted_sha256: String,
+    /// Offsets into the original; never the removed text.
+    pub spans: Vec<crate::redact::Span>,
+    pub created_by: String,
+    pub created_at: String,
+    /// Instance that owns this row (only it changes or deletes it).
+    #[serde(default)]
+    pub origin: String,
+}
+
+// Taxonomy -------------------------------------------------------------
+
+/// One CWE id or ATT&CK technique id on a finding or an operation log entry,
+/// in `taxonomy.json`. Owned, like other rows, by the instance that added it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TaxonomyData {
+    /// `finding` or `oplog`.
+    pub parent: String,
+    /// The uuid of that finding or log entry.
+    pub uuid: String,
+    /// `cwe` or `attack`.
+    pub kind: String,
+    /// `CWE-79` or `T1059.001`.
+    pub id: String,
+    pub origin: String,
+}
+
+// Scope ----------------------------------------------------------------
+
+/// The rules of engagement, in `scope.json`. PM-owned: replaced as a whole.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScopeData {
+    pub rules: String,
+    pub entries: Vec<ScopeEntryData>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ScopeEntryData {
+    pub section: String,
+    pub value: String,
+    pub detail: String,
+    pub note: String,
+    pub added_by: String,
+    pub created_at: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ActivityData {
     pub uuid: String,
@@ -374,6 +444,37 @@ pub struct FindingTemplateData {
     pub updated_at: String,
 }
 
+// Assets ----------------------------------------------------------------
+
+/// The asset inventory, in `assets.json`. Each asset and each link to a
+/// finding has an owner, like the rows of the other lists.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssetsData {
+    pub assets: Vec<AssetData>,
+    pub links: Vec<AssetLinkData>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssetData {
+    pub uuid: String,
+    pub name: String,
+    pub kind: String,
+    /// One address per line.
+    pub addresses: String,
+    pub notes: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub origin: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssetLinkData {
+    pub finding: String,
+    pub asset: String,
+    pub origin: String,
+}
+
 /// Everything a package carries about one engagement.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Contents {
@@ -384,6 +485,16 @@ pub struct Contents {
     pub oplog: Vec<OplogData>,
     /// In `cleanup.json`, written only when there is something to carry.
     pub cleanup: Vec<CleanupData>,
+    /// In `assignees.json`, written only when there is something to carry.
+    pub assignees: Vec<AssigneeData>,
+    /// In `redactions.json`, written only when there is something to carry.
+    pub redactions: Vec<RedactionData>,
+    /// In `scope.json`, written only when there is something to carry.
+    pub scope: ScopeData,
+    /// In `assets.json`, written only when there is something to carry.
+    pub assets: AssetsData,
+    /// In `taxonomy.json`, written only when there is something to carry.
+    pub taxonomy: Vec<TaxonomyData>,
     pub activity: Vec<ActivityData>,
     /// The finding library; filled in issue packages only.
     pub library: Vec<FindingTemplateData>,
@@ -563,6 +674,21 @@ pub fn build(
     if !contents.cleanup.is_empty() {
         entries.push(("cleanup.json".into(), to_json(&contents.cleanup)?));
     }
+    if !contents.assignees.is_empty() {
+        entries.push(("assignees.json".into(), to_json(&contents.assignees)?));
+    }
+    if !contents.redactions.is_empty() {
+        entries.push(("redactions.json".into(), to_json(&contents.redactions)?));
+    }
+    if contents.scope != ScopeData::default() {
+        entries.push(("scope.json".into(), to_json(&contents.scope)?));
+    }
+    if contents.assets != AssetsData::default() {
+        entries.push(("assets.json".into(), to_json(&contents.assets)?));
+    }
+    if !contents.taxonomy.is_empty() {
+        entries.push(("taxonomy.json".into(), to_json(&contents.taxonomy)?));
+    }
     for (sha, bytes) in &contents.blobs {
         entries.push((format!("blobs/{sha}"), bytes.clone()));
     }
@@ -679,7 +805,14 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
                 return Err(PackageError::format(format!("bad file name {name}")));
             }
             blobs.insert(sha.to_owned(), bytes.clone());
-        } else if !JSON_ENTRIES.contains(&name.as_str()) && name != "cleanup.json" {
+        } else if !JSON_ENTRIES.contains(&name.as_str())
+            && name != "cleanup.json"
+            && name != "assignees.json"
+            && name != "redactions.json"
+            && name != "scope.json"
+            && name != "assets.json"
+            && name != "taxonomy.json"
+        {
             return Err(PackageError::format(format!("unknown entry {name}")));
         }
     }
@@ -687,7 +820,32 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         Some(bytes) => from_json("cleanup.json", bytes)?,
         None => Vec::new(),
     };
+    let assignees = match entries.get("assignees.json") {
+        Some(bytes) => from_json("assignees.json", bytes)?,
+        None => Vec::new(),
+    };
+    let redactions = match entries.get("redactions.json") {
+        Some(bytes) => from_json("redactions.json", bytes)?,
+        None => Vec::new(),
+    };
+    let scope = match entries.get("scope.json") {
+        Some(bytes) => from_json("scope.json", bytes)?,
+        None => ScopeData::default(),
+    };
+    let assets = match entries.get("assets.json") {
+        Some(bytes) => from_json("assets.json", bytes)?,
+        None => AssetsData::default(),
+    };
+    let taxonomy = match entries.get("taxonomy.json") {
+        Some(bytes) => from_json("taxonomy.json", bytes)?,
+        None => Vec::new(),
+    };
     let contents = Contents {
+        taxonomy,
+        scope,
+        assets,
+        assignees,
+        redactions,
         cleanup,
         findings: from_json("findings.json", &entries["findings.json"])?,
         evidence: from_json("evidence.json", &entries["evidence.json"])?,

@@ -9,6 +9,7 @@ use super::{
     ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use crate::scope_api::get_scope;
 use crate::{
     api::*,
     model::{
@@ -191,16 +192,23 @@ fn shown_findings(
 #[component]
 pub fn FindingsPage() -> impl IntoView {
     let id = use_id("id");
+    let live = super::live::use_live(id);
     let create = ServerAction::<CreateFinding>::new();
     let ok_create = ok_trigger(create);
     let engagement = use_engagement();
     let importing = RwSignal::new(false);
     let imported = RwSignal::new(0_usize);
     let findings = Resource::new(
-        move || (id.get(), ok_create.get(), imported.get()),
+        move || (id.get(), ok_create.get(), imported.get(), live.tick()),
         |(id, ..)| with_id(id, list_findings),
     );
     let library = Resource::new(|| (), |_| list_finding_templates());
+    let roe = Resource::new(
+        move || (id.get(), ok_create.get(), imported.get(), live.tick()),
+        |(id, ..)| with_id(id, get_scope),
+    );
+    let assigned = super::live::use_assignments(id, live);
+    let assignee_filter = super::live::use_assignee_filter();
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     // The new-finding form remounts with these values when a library entry is picked.
     let seed = RwSignal::new((0_i64, Draft::default()));
@@ -216,6 +224,13 @@ pub fn FindingsPage() -> impl IntoView {
     let create_gen = RwSignal::new(0_usize);
     // Toolbar state. It filters and orders the rows already loaded; no server calls.
     let query = RwSignal::new(String::new());
+    // CWE or ATT&CK id (or name) of the findings, matched in the browser.
+    let tax_filter = RwSignal::new(String::new());
+    super::url_filter("tax", move || tax_filter.get(), move |v| tax_filter.set(v));
+    let taxonomy = Resource::new(
+        move || (id.get(), ok_create.get(), imported.get()),
+        |(id, ..)| with_id(id, crate::taxonomy_api::get_taxonomy),
+    );
     let severity_filter = RwSignal::new(None::<Severity>);
     let fix_filter = RwSignal::new(None::<FixStatus>);
     let sort = RwSignal::new(SortKey::Severity);
@@ -252,8 +267,10 @@ pub fn FindingsPage() -> impl IntoView {
         let cur = id.get();
         if prev.is_some_and(|p| p != cur) {
             query.set(String::new());
+            tax_filter.set(String::new());
             severity_filter.set(None);
             fix_filter.set(None);
+            assignee_filter.set(String::new());
             sort.set(SortKey::Severity);
             sort_dir.set(SortDir::Desc);
             let next_from = query_map
@@ -312,6 +329,7 @@ pub fn FindingsPage() -> impl IntoView {
     let aria_sort = move |k: SortKey| (sort.get() == k).then(|| sort_dir.get().aria());
 
     view! {
+        <super::live::LiveNote live=live/>
         <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, items) = match (engagement.await, findings.await) {
@@ -335,17 +353,35 @@ pub fn FindingsPage() -> impl IntoView {
                     })
                     .collect();
                 let rows = StoredValue::new(items);
+                let scope_flags = StoredValue::new(roe.await.unwrap_or_default().findings);
+                let assignments = StoredValue::new(super::live::Assignments::new(
+                    assigned.await.unwrap_or_default(),
+                ));
+                let tags = StoredValue::new(
+                    taxonomy.await.map(|t| t.findings).unwrap_or_default(),
+                );
                 let shown = Memo::new(move |_| {
-                    rows.with_value(|list| {
-                        shown_findings(
+                    let tax = tax_filter.get();
+                    let list = rows.with_value(|list| {
+                        let mut found = shown_findings(
                             list,
                             &query.get(),
                             severity_filter.get(),
                             fix_filter.get(),
                             sort.get(),
                             sort_dir.get(),
-                        )
-                    })
+                        );
+                        found.retain(|f| {
+                            tags.with_value(|t| {
+                                super::taxonomy::tags_match(
+                                    t.iter().find(|(id, _)| *id == f.id).map(|(_, x)| x),
+                                    &tax,
+                                )
+                            })
+                        });
+                        found
+                    });
+                    assignments.with_value(|a| a.retain(list, &assignee_filter.get()))
                 });
                 view! {
                     <Title text=format!("Findings | {} | RFWT", e.name)/>
@@ -439,6 +475,7 @@ pub fn FindingsPage() -> impl IntoView {
                                     prop:value=move || query.get()
                                     on:input=move |ev| query.set(event_target_value(&ev))
                                 />
+                                <super::taxonomy::TaxonomyFilter value=tax_filter label="CWE or ATT&CK id…"/>
                                 <select
                                     class="toolbar-select"
                                     aria-label="Filter by severity"
@@ -475,6 +512,7 @@ pub fn FindingsPage() -> impl IntoView {
                                         })
                                         .collect_view()}
                                 </select>
+                                {assignments.with_value(|a| a.filter_select(assignee_filter))}
                                 <select
                                     class="toolbar-select"
                                     aria-label="Sort findings"
@@ -506,8 +544,10 @@ pub fn FindingsPage() -> impl IntoView {
                                                 class="btn"
                                                 on:click=move |_| {
                                                     query.set(String::new());
+                                                    tax_filter.set(String::new());
                                                     severity_filter.set(None);
                                                     fix_filter.set(None);
+                                                    assignee_filter.set(String::new());
                                                 }
                                             >
                                                 "Clear filters"
@@ -570,6 +610,8 @@ pub fn FindingsPage() -> impl IntoView {
                                                                         <td class="mono num cell-cvss" data-label="Score">{score}</td>
                                                                         <th scope="row" class="finding-title-cell">
                                                                             <a href=href>{f.title}</a>
+                                                                            {scope_flags.with_value(|s| super::scope::chip_for(s, f.id))}
+                                                                            {assignments.with_value(|a| a.chip(f.id))}
                                                                         </th>
                                                                         <td class="cell-fix" data-label="Status">
                                                                             <span class=fix_chip>{f.fix_status.label()}</span>
@@ -691,7 +733,10 @@ pub fn FindingsPage() -> impl IntoView {
                                                     draft.title = item.title.clone();
                                                 }
                                             }
-                                            view! { <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/> }
+                                            view! {
+                                                <FindingFields checklist=Some(checklist_items.get_value()) draft=draft/>
+                                                <super::taxonomy::FindingTaxonomyFields/>
+                                            }
                                         }}
                                         {form_status(create.value(), None)}
                                         <div class="modal-actions">
@@ -773,15 +818,17 @@ impl From<FindingTemplate> for Draft {
 enum CalcMode {
     None,
     Cvss31,
+    Cvss40,
     RiskMatrix,
     Owasp,
     Dread,
 }
 
 impl CalcMode {
-    const ALL: [CalcMode; 5] = [
+    const ALL: [CalcMode; 6] = [
         CalcMode::None,
         CalcMode::Cvss31,
+        CalcMode::Cvss40,
         CalcMode::RiskMatrix,
         CalcMode::Owasp,
         CalcMode::Dread,
@@ -791,6 +838,7 @@ impl CalcMode {
         match self {
             Self::None => "Unscored",
             Self::Cvss31 => "CVSS 3.1",
+            Self::Cvss40 => "CVSS 4.0",
             Self::RiskMatrix => "Risk Matrix",
             Self::Owasp => "OWASP Risk",
             Self::Dread => "DREAD",
@@ -798,13 +846,14 @@ impl CalcMode {
     }
 }
 
-/// Interactive multi-scheme score calculator (CVSS 3.1, 5x5 Risk Matrix,
+/// Interactive multi-scheme score calculator (CVSS 3.1 and 4.0, 5x5 Risk Matrix,
 /// OWASP Risk Assessment in 3 Levels & 5 Levels, and DREAD) bound to a hidden
 /// `cvss_vector` input.
 #[component]
 fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl IntoView {
     use crate::cvss::{
-        CalcKind, CvssMetrics, DreadMetrics, OwaspMetrics, OwaspScale, RiskMatrixMetrics,
+        CalcKind, Cvss4Metrics, CvssMetrics, DreadMetrics, OwaspMetrics, OwaspScale,
+        RiskMatrixMetrics,
     };
 
     let trimmed = initial_vector.trim().to_owned();
@@ -812,6 +861,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         CalcMode::None
     } else {
         match crate::cvss::parse(&trimmed).map(|p| p.kind) {
+            Ok(CalcKind::Cvss40) => CalcMode::Cvss40,
+            // A stored 4.0 vector that no longer parses stays in its own box.
+            Err(_) if trimmed.starts_with("CVSS:4") => CalcMode::Cvss40,
             Ok(CalcKind::RiskMatrix) => CalcMode::RiskMatrix,
             Ok(CalcKind::Owasp) => CalcMode::Owasp,
             Ok(CalcKind::Dread) => CalcMode::Dread,
@@ -822,6 +874,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
     let initial_owasp = OwaspMetrics::from_vector(&trimmed).unwrap_or_default();
     let mode = RwSignal::new(initial_mode);
     let cvss_m = RwSignal::new(CvssMetrics::from_vector(&trimmed).unwrap_or_default());
+    let cvss4_m = RwSignal::new(Cvss4Metrics::from_vector(&trimmed).unwrap_or_default());
     let risk_m = RwSignal::new(RiskMatrixMetrics::from_vector(&trimmed).unwrap_or_default());
     let owasp_m = RwSignal::new(initial_owasp);
     let owasp_vec_text = RwSignal::new(initial_owasp.to_bare_vector());
@@ -839,6 +892,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
         let next_vec = match next {
             CalcMode::None => String::new(),
             CalcMode::Cvss31 => cvss_m.get_untracked().to_vector(),
+            CalcMode::Cvss40 => cvss4_m.get_untracked().to_vector(),
             CalcMode::RiskMatrix => risk_m.get_untracked().to_vector(),
             CalcMode::Owasp => {
                 let cur = owasp_m.get_untracked();
@@ -1123,6 +1177,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                         let val = event_target_value(&ev);
                                         if let Some(parsed) = CvssMetrics::from_vector(&val) {
                                             cvss_m.set(parsed);
+                                        } else if let Some(parsed) = Cvss4Metrics::from_vector(&val) {
+                                            cvss4_m.set(parsed);
+                                            mode.set(CalcMode::Cvss40);
                                         }
                                         vector.set(val);
                                     }
@@ -1130,6 +1187,11 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                             </div>
                         </div>
                     </div>
+                </div>
+
+                // CVSS 4.0 calculator + two-way vector box
+                <div class="calc-body" hidden=move || mode.get() != CalcMode::Cvss40>
+                    <Cvss4Calculator metrics=cvss4_m vector=vector scored=scored/>
                 </div>
 
                 // 2. 5x5 Risk Matrix (Likelihood x Impact)
@@ -1802,6 +1864,109 @@ fn CvssMetricRow(
     }
 }
 
+/// The CVSS 4.0 metric buttons and vector box, driven by the metric table.
+#[component]
+fn Cvss4Calculator(
+    metrics: RwSignal<crate::cvss::Cvss4Metrics>,
+    vector: RwSignal<String>,
+    scored: Memo<Option<Result<crate::cvss::Cvss, String>>>,
+) -> impl IntoView {
+    use crate::cvss::{CVSS4_BASE, CVSS4_METRICS, Cvss4Metrics};
+
+    let group = move |title: &'static str, range: std::ops::Range<usize>| {
+        view! {
+            <div class="calc-group">
+                <h4 class="calc-group-title">{title}</h4>
+                {range
+                    .map(|index| view! { <Cvss4MetricRow index metrics vector/> })
+                    .collect_view()}
+            </div>
+        }
+    };
+    // Open the optional metrics when the stored vector already uses them.
+    let initial = metrics.get_untracked();
+    let uses_optional = (CVSS4_BASE..CVSS4_METRICS.len()).any(|i| initial.code(i) != "X");
+
+    view! {
+        <div class="calc-columns">
+            {group("Exploitability", 0..5)}
+            <div class="calc-group">
+                {group("Vulnerable system impact", 5..8)}
+                {group("Subsequent system impact", 8..CVSS4_BASE)}
+            </div>
+        </div>
+        <details class="cvss4-optional" open=uses_optional>
+            <summary>"Threat, environmental and supplemental metrics"</summary>
+            <div class="calc-columns">
+                <div class="calc-group">
+                    {group("Threat", 11..12)}
+                    {group("Security requirements", 12..15)}
+                    {group("Supplemental (no effect on the score)", 26..32)}
+                </div>
+                {group("Modified base metrics", 15..26)}
+            </div>
+        </details>
+        <div class="field calc-vector-field">
+            <label for="f-cvss4">"CVSS 4.0 vector (click metrics or paste)"</label>
+            <input
+                id="f-cvss4"
+                class="mono"
+                maxlength="300"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+                aria-describedby="f-cvss-help"
+                aria-invalid=move || matches!(scored.get(), Some(Err(_))).then_some("true")
+                prop:value=move || vector.get()
+                on:input=move |ev| {
+                    let val = event_target_value(&ev);
+                    if let Some(parsed) = Cvss4Metrics::from_vector(&val) {
+                        metrics.set(parsed);
+                    }
+                    vector.set(val);
+                }
+            />
+        </div>
+    }
+}
+
+#[component]
+fn Cvss4MetricRow(
+    index: usize,
+    metrics: RwSignal<crate::cvss::Cvss4Metrics>,
+    vector: RwSignal<String>,
+) -> impl IntoView {
+    let spec = &crate::cvss::CVSS4_METRICS[index];
+    let label = format!("{} ({})", spec.label, spec.key);
+    view! {
+        <div class="calc-metric">
+            <span class="calc-metric-label">{label.clone()}</span>
+            <div class="calc-pills" role="group" aria-label=label>
+                {spec
+                    .values
+                    .iter()
+                    .map(|&(code, name)| {
+                        view! {
+                            <button
+                                type="button"
+                                class="calc-pill"
+                                aria-pressed=move || (metrics.get().code(index) == code).to_string()
+                                on:click=move |_| {
+                                    metrics.update(|m| m.set(index, code));
+                                    vector.set(metrics.get_untracked().to_vector());
+                                }
+                            >
+                                <span>{name}</span>
+                                <span class="mono muted calc-pill-code">{code}</span>
+                            </button>
+                        }
+                    })
+                    .collect_view()}
+            </div>
+        </div>
+    }
+}
+
 #[component]
 fn SliderRow(
     id: &'static str,
@@ -2047,6 +2212,7 @@ pub(super) fn cvss_score(vector: &str) -> Option<f64> {
 pub fn FindingPage() -> impl IntoView {
     let id = use_id("id");
     let fid = use_id("fid");
+    let live = super::live::use_live(id);
     let update = ServerAction::<UpdateFinding>::new();
     let remove = ServerAction::<DeleteFinding>::new();
     let add_text = ServerAction::<AddTextEvidence>::new();
@@ -2073,6 +2239,10 @@ pub fn FindingPage() -> impl IntoView {
 
     let engagement = use_engagement();
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
+    let roe = Resource::new(
+        move || (id.get(), fid.get(), update.version().get(), live.tick()),
+        |(id, ..)| with_id(id, get_scope),
+    );
     let finding = Resource::new(
         move || {
             (
@@ -2085,6 +2255,7 @@ pub fn FindingPage() -> impl IntoView {
                 links.version(),
                 ok_fix.get(),
                 ok_review.get(),
+                live.tick(),
             )
         },
         |(id, fid, ..)| async move {
@@ -2195,6 +2366,7 @@ pub fn FindingPage() -> impl IntoView {
     });
 
     view! {
+        <super::live::LiveNote live=live/>
         <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, f) = match (engagement.await, finding.await) {
@@ -2202,6 +2374,7 @@ pub fn FindingPage() -> impl IntoView {
                     (Err(err), _) | (_, Err(err)) => return error_view(err),
                 };
                 let checklist_items = StoredValue::new(checklist.await.unwrap_or_default());
+                let scope_flags = roe.await.unwrap_or_default().findings;
                 let eid = e.id;
                 let role = e.role;
                 // Offline handoff: a finding written on the other RFWT is
@@ -2241,7 +2414,9 @@ pub fn FindingPage() -> impl IntoView {
                                 } else {
                                     view! { <span class="mono finding-target">{f.target.clone()}</span> }.into_any()
                                 }}
+                                {super::scope::chip_for(&scope_flags, f.id)}
                             </p>
+                            <super::taxonomy::FindingChips finding_id=f.id/>
                         </div>
                         {(can_edit || is_admin)
                                             .then(|| {
@@ -2365,6 +2540,8 @@ pub fn FindingPage() -> impl IntoView {
                                                             remove=remove_evidence
                                                             owner=EvidenceOwner::Finding(finding_id)
                                                             unlinkable=can_edit
+                                                            redactable=can_edit
+                                                            pm=role.can_manage()
                                                         />
                                                     }
                                                 })
@@ -2514,6 +2691,16 @@ pub fn FindingPage() -> impl IntoView {
                                         }
                                     })}
                             </dl>
+                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit/> }.into_any()}
+
+                            {view! {
+                                <super::live::AssigneeField
+                                    engagement=eid
+                                    finding=finding_id
+                                    can_set=role.can_manage() && !field
+                                    live=live
+                                />
+                            }.into_any()}
                             {can_edit.then(|| {
                                 let current_status = f.fix_status;
                                 let current_date = f.retested_on.clone().unwrap_or_default();
@@ -2668,6 +2855,7 @@ pub fn FindingPage() -> impl IntoView {
                                 <input type="hidden" name="finding_id" value=finding_id/>
                                 <input type="hidden" name="revision" value=revision/>
                                 <FindingFields checklist=Some(chk) draft=draft/>
+                                <super::taxonomy::FindingTaxonomyFields finding_id=finding_id/>
                                 {form_status(update.value(), None)}
                                 <div class="modal-actions">
                                     <button
@@ -2730,6 +2918,10 @@ pub(super) fn EvidenceBlock(
     #[prop(optional)]
     owner: Option<EvidenceOwner>,
     #[prop(optional)] unlinkable: bool,
+    /// Show Redact (anyone who can add evidence here) and, with `pm`, the original.
+    #[prop(optional)]
+    redactable: bool,
+    #[prop(optional)] pm: bool,
 ) -> impl IntoView {
     let ev = evidence;
     let elsewhere: Vec<String> = owner
@@ -2876,8 +3068,17 @@ pub(super) fn EvidenceBlock(
                     }
                 })}
             {body}
+            <super::redaction::RedactionPanel
+                evidence=ev.clone()
+                engagement=engagement
+                can_redact=redactable
+                pm=pm
+            />
             <footer class="viewer-foot hash mono" title="SHA-256 recorded when the evidence was added">
                 "sha256 " {ev.sha256.clone()}
+                {ev.redaction
+                    .as_ref()
+                    .map(|r| view! { <span class="muted">" · redacted copy sha256 " {r.redacted_sha256.clone()}</span> })}
             </footer>
         </section>
     }

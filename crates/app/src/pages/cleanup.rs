@@ -15,6 +15,7 @@ use crate::{
 #[component]
 pub fn CleanupPage() -> impl IntoView {
     let id = use_id("id");
+    let live = super::live::use_live(id);
     let engagement = use_engagement();
     let add = ServerAction::<AddCleanupItem>::new();
     let set = ServerAction::<SetCleanupStatus>::new();
@@ -26,6 +27,7 @@ pub fn CleanupPage() -> impl IntoView {
                 add.version().get(),
                 set.version().get(),
                 remove.version().get(),
+                live.tick(),
             )
         },
         |(id, ..)| with_id(id, list_cleanup),
@@ -44,6 +46,7 @@ pub fn CleanupPage() -> impl IntoView {
     });
 
     view! {
+        <super::live::LiveNote live=live/>
         <Transition fallback=Loading>
             {move || Suspend::new(async move {
                 let (e, list) = match (engagement.await, items.await) {

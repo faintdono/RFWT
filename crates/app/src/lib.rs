@@ -3,11 +3,18 @@
 #![recursion_limit = "256"]
 
 pub mod api;
+pub mod assets_api;
 #[cfg(feature = "ssr")]
 pub mod backend;
 pub mod cvss;
+pub mod live_api;
 pub mod model;
 mod pages;
+pub mod redact;
+pub mod redaction_api;
+pub mod scope_api;
+pub mod taxonomy_api;
+pub mod taxonomy_data;
 
 use leptos::prelude::*;
 use leptos_meta::{Meta, MetaTags, Stylesheet, Title, provide_meta_context};
@@ -23,7 +30,8 @@ use model::{BrandConfig, CurrentUser};
 use pages::{
     AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage, CleanupPage,
     CustomizationPage, EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage,
-    LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SidebarUser, UsersPage,
+    LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SearchPage,
+    SidebarUser, UsersPage,
 };
 
 /// The HTML document the server renders around [`App`].
@@ -109,6 +117,8 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("members") view=MembersPage/>
                         <Route path=path!("oplog") view=OplogPage/>
                         <Route path=path!("cleanup") view=CleanupPage/>
+                        <Route path=path!("scope") view=pages::ScopePage/>
+                        <Route path=path!("assets") view=pages::AssetsPage/>
                         <Route path=path!("activity") view=ActivityPage/>
                     </ParentRoute>
                     // Admin pages render for administrators only (ADR-0001).
@@ -122,6 +132,7 @@ pub fn App() -> impl IntoView {
                     </ParentRoute>
                     <Route path=path!("ai-access") view=|| view! { <Redirect path="/admin/api"/> }/>
                     <Route path=path!("account") view=AccountPage/>
+                    <Route path=path!("search") view=SearchPage/>
                 </ParentRoute>
             </Routes>
         </Router>
@@ -230,6 +241,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
             </div>
             <nav id="workspace-nav" aria-label="Workspace" on:click=move |_| menu_open.set(false)>
                 <A href="/" exact=true>"Engagements"</A>
+                <A href="/search">"Search"</A>
                 {move || {
                     engagement
                         .get()
@@ -238,6 +250,8 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                 <div class="nav-group">
                                     <p class="nav-group-label">"This engagement"</p>
                                     <A href=format!("/engagements/{id}") exact=true>"Overview"</A>
+                                    <A href=format!("/engagements/{id}/scope")>"Scope"</A>
+                                    <A href=format!("/engagements/{id}/assets")>"Assets"</A>
                                     <A href=format!("/engagements/{id}/findings")>"Findings"</A>
                                     <A href=format!("/engagements/{id}/checklist")>"Checklist"</A>
                                     <A href=format!("/engagements/{id}/oplog")>"Operation log"</A>

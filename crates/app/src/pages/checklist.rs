@@ -153,6 +153,7 @@ pub fn ChecklistPage() -> impl IntoView {
     });
 
     let engagement = use_engagement();
+    let live = super::live::use_live(id);
     let items = Resource::new(
         move || {
             (
@@ -166,6 +167,7 @@ pub fn ChecklistPage() -> impl IntoView {
                 ok_add_evidence.get(),
                 ok_remove_evidence.get(),
                 links.page_version(),
+                live.tick(),
             )
         },
         |(id, ..)| with_id(id, get_checklist),
@@ -177,6 +179,7 @@ pub fn ChecklistPage() -> impl IntoView {
     );
 
     view! {
+        <super::live::LiveNote live=live/>
         // Outer Transition awaits engagement; AddChecklist Modal sits outside the inner
         // items Transition so errors/Ok(0) never remount or close the dialog.
         <Transition fallback=Loading>
@@ -976,6 +979,8 @@ fn CheckDetail(
                                                                     remove=remove_evidence
                                                                     owner=EvidenceOwner::ChecklistItem(item_id)
                                                                     unlinkable=unlinkable
+                                                                    redactable=role.can_contribute()
+                                                                    pm=role.can_manage()
                                                                 />
                                                             </details>
                                                         </li>

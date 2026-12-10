@@ -1467,3 +1467,734 @@ async fn returns_reviews_and_reissues_round_the_loop() {
         );
     }
 }
+
+// Scope ----------------------------------------------------------------
+
+#[tokio::test]
+async fn scope_travels_from_the_pm_only() {
+    use crate::backend::scope;
+    use import::apply;
+    let hub_dir = TempDir::new("scope-hub");
+    let field_dir = TempDir::new("scope-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    scope::add(&hub, hub_eid, &pm(), "in", "*.example.test", "", "")
+        .await
+        .unwrap();
+    scope::set_rules(&hub, hub_eid, &pm(), "No DoS.")
+        .await
+        .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let field = empty_instance().await;
+    let opened = open(&issue.file, PASS).unwrap();
+    let eid = import::import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let got = scope::get(&field, eid).await.unwrap();
+    assert_eq!(got.entries[0].value, "*.example.test");
+    assert_eq!(got.rules, "No DoS.");
+
+    // A return that carries different rules changes nothing on the PM's side.
+    sqlx::query("UPDATE scope_entries SET value = 'evil.test'")
+        .execute(&field)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE scope_rules SET rules = 'Anything goes.'")
+        .execute(&field)
+        .await
+        .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    let kept = scope::get(&hub, hub_eid).await.unwrap();
+    assert_eq!(kept.entries[0].value, "*.example.test");
+    assert_eq!(kept.rules, "No DoS.");
+
+    // The PM empties the scope: the package has no scope.json, and the field
+    // copy follows.
+    scope::remove(&hub, hub_eid, &pm(), kept.entries[0].id)
+        .await
+        .unwrap();
+    scope::set_rules(&hub, hub_eid, &pm(), "").await.unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&again.file).contains_key("scope.json"));
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let empty = scope::get(&field, eid).await.unwrap();
+    assert!(empty.entries.is_empty() && empty.rules.is_empty());
+}
+
+// Assets ----------------------------------------------------------------
+
+#[test]
+fn assets_survive_build_and_open_and_stay_out_of_empty_packages() {
+    let mut c = golden_contents();
+    c.assets = AssetsData {
+        assets: vec![AssetData {
+            uuid: "77777777-7777-4777-8777-777777777777".into(),
+            name: "App server".into(),
+            kind: "web_app".into(),
+            addresses: "https://app.example.test\n10.0.0.5".into(),
+            notes: "Staging".into(),
+            added_by: "Tess Tester".into(),
+            created_at: "2026-01-02T10:02:00Z".into(),
+            updated_at: "2026-01-02T10:03:00Z".into(),
+            origin: "tester-instance".into(),
+        }],
+        links: vec![AssetLinkData {
+            finding: "33333333-3333-4333-8333-333333333333".into(),
+            asset: "77777777-7777-4777-8777-777777777777".into(),
+            origin: "tester-instance".into(),
+        }],
+    };
+    let make = |contents: &Contents| {
+        build(
+            contents,
+            Header {
+                kind: Kind::Return,
+                seq: 1,
+                parent_id: None,
+                created_at: "2026-01-02T18:00:00Z".into(),
+                schema_version: 27,
+            },
+            &SigningKey::from_bytes(&[7u8; 32]),
+            PASS,
+            FAST,
+            &Randomness {
+                salt: [1u8; 16],
+                nonce: [2u8; 24],
+            },
+        )
+        .unwrap()
+    };
+    let built = make(&c);
+    assert!(entries_of(&built.file).contains_key("assets.json"));
+    let opened = open(&built.file, PASS).unwrap();
+    assert_eq!(opened.contents.assets, c.assets);
+    assert_eq!(opened.contents, c);
+
+    // Without assets there is no entry, so the bytes of older packages stay.
+    c.assets = AssetsData::default();
+    let plain = make(&c);
+    assert!(!entries_of(&plain.file).contains_key("assets.json"));
+    assert_eq!(open(&plain.file, PASS).unwrap().contents.assets, c.assets);
+}
+
+#[tokio::test]
+async fn assets_and_their_links_travel_with_their_owners() {
+    use crate::backend::assets;
+    use import::{apply, import_issue};
+    let hub_dir = TempDir::new("assets-hub");
+    let field_dir = TempDir::new("assets-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let (first,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(hub_eid)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    let dc = assets::add(&hub, hub_eid, &pm(), "host", "DC01", "10.0.0.5", "")
+        .await
+        .unwrap();
+    assets::link(&hub, hub_eid, &pm(), first, dc).await.unwrap();
+
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("assets.json"));
+    let opened = open(&issue.file, PASS).unwrap();
+    assert_eq!(opened.contents.assets.assets.len(), 1);
+    assert_eq!(opened.contents.assets.links.len(), 1);
+
+    let field = empty_instance().await;
+    let eid = import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let count = async |pool: &SqlitePool, sql: &'static str| {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM assets WHERE origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM finding_assets WHERE origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    let (tess_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = 'tess'")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    let tess = user(tess_id, "tess");
+    let (foreign_asset,): (i64,) = sqlx::query_as("SELECT id FROM assets")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    assert!(
+        assets::delete(&field, eid, &tess, foreign_asset)
+            .await
+            .is_err()
+    );
+
+    // The tester adds an asset, a finding of their own, and links both ways.
+    let (mine,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Field finding', 'low', ?) RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess_id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let smb = assets::add(&field, eid, &tess, "service", "SMB", "10.0.0.5:445", "")
+        .await
+        .unwrap();
+    assets::link(&field, eid, &tess, mine, smb).await.unwrap();
+    assets::link(&field, eid, &tess, mine, foreign_asset)
+        .await
+        .unwrap();
+
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM assets").await, 2);
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM assets WHERE name = 'SMB' AND origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM assets WHERE name = 'DC01' AND origin_instance IS NULL"
+        )
+        .await,
+        1,
+        "the PM's own asset is not taken over by its relay"
+    );
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM finding_assets").await, 3);
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM finding_assets WHERE origin_instance IS NULL"
+        )
+        .await,
+        1
+    );
+
+    // The tester deletes theirs: the next return removes it and its links.
+    assets::delete(&field, eid, &tess, smb).await.unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM assets").await, 1);
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM finding_assets").await, 2);
+
+    // The PM deletes theirs: the field copy follows, and the package is
+    // back to having no assets entry.
+    assets::delete(&hub, hub_eid, &pm(), dc).await.unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&again.file).contains_key("assets.json"));
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(&field, "SELECT COUNT(*) FROM assets").await, 0);
+    assert_eq!(
+        count(&field, "SELECT COUNT(*) FROM finding_assets").await,
+        0
+    );
+}
+
+// Live ----------------------------------------------------------------
+
+#[tokio::test]
+async fn assignees_travel_from_the_pm_only() {
+    use crate::backend::assignee;
+    use import::apply;
+    let hub_dir = TempDir::new("assign-hub");
+    let field_dir = TempDir::new("assign-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+
+    // Nothing assigned: no entry, so packages stay as before.
+    let plain = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&plain.file).contains_key("assignees.json"));
+
+    let findings: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, uuid FROM findings WHERE engagement_id = ? ORDER BY id")
+            .bind(hub_eid)
+            .fetch_all(&hub)
+            .await
+            .unwrap();
+    assert!(findings.len() >= 2);
+    assignee::set(&hub, hub_eid, &pm(), findings[0].0, Some(2), None)
+        .await
+        .unwrap();
+    assignee::set(&hub, hub_eid, &pm(), findings[1].0, Some(1), None)
+        .await
+        .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("assignees.json"));
+    let opened = open(&issue.file, PASS).unwrap();
+    assert_eq!(opened.contents.assignees.len(), 2);
+    // The same bytes reopen to the same contents (write, read, write again).
+    let rebuilt = build(
+        &opened.contents,
+        Header {
+            kind: Kind::Issue,
+            seq: 99,
+            parent_id: None,
+            created_at: opened.manifest.created_at.clone(),
+            schema_version: opened.manifest.schema_version,
+        },
+        &SigningKey::from_bytes(&[9u8; 32]),
+        PASS,
+        FAST,
+        &Randomness::fresh().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        open(&rebuilt.file, PASS).unwrap().contents.assignees,
+        opened.contents.assignees
+    );
+
+    // The field copy has them, and cannot change them.
+    let field = empty_instance().await;
+    let eid = import::import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let assigned = assignee::list(&field, eid).await.unwrap();
+    assert_eq!(assigned.len(), 2);
+    let tess = user(2, "tess");
+    let field_finding: i64 = sqlx::query_as::<_, (i64,)>("SELECT id FROM findings WHERE uuid = ?")
+        .bind(&findings[0].1)
+        .fetch_one(&field)
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        assignee::set(&field, eid, &tess, field_finding, None, None)
+            .await
+            .is_err()
+    );
+
+    // A return carries no assignments, and one that was changed behind the
+    // PM's back does not reach the PM.
+    sqlx::query("DELETE FROM finding_assignees")
+        .execute(&field)
+        .await
+        .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&back.file).contains_key("assignees.json"));
+    apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(assignee::list(&hub, hub_eid).await.unwrap().len(), 2);
+
+    // The PM's next package puts them back, with one changed and one removed.
+    assignee::set(&hub, hub_eid, &pm(), findings[0].0, None, None)
+        .await
+        .unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.assignees.added, 1, "{}", applied.changes);
+    let now = assignee::list(&field, eid).await.unwrap();
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0].assignee.username, "pm");
+
+    // The PM clears the last one: no entry, and the field copy follows.
+    assignee::set(&hub, hub_eid, &pm(), findings[1].0, None, None)
+        .await
+        .unwrap();
+    let cleared = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&cleared.file).contains_key("assignees.json"));
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&cleared.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.assignees.removed, 1, "{}", applied.changes);
+    assert!(assignee::list(&field, eid).await.unwrap().is_empty());
+}
+
+// Redaction ----
+
+#[tokio::test]
+async fn redactions_travel_with_the_original_and_are_owned_by_their_maker() {
+    use crate::{
+        backend::{evidence, redaction},
+        model::EvidenceKind,
+        redact::Rules,
+    };
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("redact-hub");
+    let field_dir = TempDir::new("redact-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let field = empty_instance().await;
+    let issued = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    // Nothing redacted: no redactions.json, so the file set is what it was.
+    assert!(!entries_of(&issued.file).contains_key("redactions.json"));
+    let done = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&issued.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap();
+    let (eid, tess) = (done.engagement_id, user(done.user_id, "tess"));
+
+    let (finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by, updated_at)
+         VALUES (?, 'Leaky login', 'high', ?, '2099-01-01 10:00') RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess.id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let saved = evidence::add_text(
+        &field,
+        eid,
+        EvidenceOwner::Finding(finding),
+        EvidenceKind::Http,
+        "Login",
+        "POST /login\r\nAuthorization: Bearer abc.def\r\n\r\npassword=hunter2",
+        "HTTP/1.1 200 OK",
+        tess.id,
+    )
+    .await
+    .unwrap();
+    redaction::save(
+        &field,
+        eid,
+        &tess,
+        false,
+        saved.id,
+        &Rules::parse("", "authorization,password").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let entries = entries_of(&back.file);
+    let as_text = |name: &str| String::from_utf8(entries[name].clone()).unwrap();
+    // The original still travels in evidence.json; redactions.json holds only the copy.
+    assert!(as_text("evidence.json").contains("hunter2"));
+    assert!(as_text("redactions.json").contains("[REDACTED]"));
+    assert!(!as_text("redactions.json").contains("hunter2"));
+    assert!(!as_text("redactions.json").contains("abc.def"));
+
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.redactions.added, 1, "{}", applied.changes);
+    let (hub_ev,): (i64,) = sqlx::query_as("SELECT id FROM evidence WHERE sha256 = ?")
+        .bind(&saved.sha256)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    let on_hub = redaction::get(&hub, hub_ev).await.unwrap().unwrap();
+    assert!(
+        on_hub.foreign,
+        "the tester made it, so the PM cannot change it"
+    );
+    assert!(on_hub.body.contains("Authorization: [REDACTED]"));
+    assert_eq!(on_hub.original_sha256, saved.sha256);
+    let (original,): (String,) = sqlx::query_as("SELECT body FROM evidence WHERE id = ?")
+        .bind(hub_ev)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    assert!(
+        original.contains("hunter2"),
+        "the original arrived untouched"
+    );
+    let rules = Rules::parse("hunter2", "").unwrap();
+    assert!(
+        redaction::save(&hub, hub_eid, &pm(), true, hub_ev, &rules)
+            .await
+            .is_err()
+    );
+
+    // The tester removes it; the next return takes it off the PM's side too.
+    redaction::remove(&field, eid, &tess, false, saved.id)
+        .await
+        .unwrap();
+    let after = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&after.file).contains_key("redactions.json"));
+    let applied = apply(&hub, &hub_dir.0, &open(&after.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.redactions.removed, 1, "{}", applied.changes);
+    assert!(redaction::get(&hub, hub_ev).await.unwrap().is_none());
+}
+
+// Taxonomy ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn cwe_and_attack_ids_travel_with_their_rows() {
+    use crate::backend::taxonomy::{finding_tags, parse, set_finding, set_oplog};
+    use import::{apply, import_issue};
+
+    // Nothing to carry: no entry in the package.
+    assert!(!entries_of(&golden_build().file).contains_key("taxonomy.json"));
+
+    let hub_dir = TempDir::new("tax-hub");
+    let field_dir = TempDir::new("tax-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let hub_finding = one(
+        &hub,
+        "SELECT MIN(id) FROM findings WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let hub_entry = one(
+        &hub,
+        "SELECT MIN(id) FROM oplog_entries WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let tags = parse("CWE-79", "T1190").unwrap();
+    set_finding(&hub, hub_eid, hub_finding, &pm(), &tags)
+        .await
+        .unwrap();
+    set_oplog(
+        &hub,
+        hub_eid,
+        hub_entry,
+        &pm(),
+        &parse("", "T1087").unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("taxonomy.json"));
+    let opened = open(&issue.file, PASS).unwrap();
+    assert_eq!(opened.contents.taxonomy.len(), 3);
+
+    let field = empty_instance().await;
+    let done = import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap();
+    let eid = done.engagement_id;
+    let tess = user(done.user_id, "tess");
+    let field_finding = one(
+        &field,
+        "SELECT MIN(id) FROM findings WHERE engagement_id = ?",
+        eid,
+    )
+    .await;
+    assert_eq!(finding_tags(&field, field_finding).await.unwrap(), tags);
+    let (foreign,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM finding_weaknesses WHERE origin_instance IS NOT NULL)
+              + (SELECT COUNT(*) FROM oplog_techniques WHERE origin_instance IS NOT NULL)",
+    )
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    assert_eq!(foreign, 3, "the PM's ids are the PM's");
+
+    // The tester adds a finding and a log entry with ids of their own.
+    let (finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by, updated_at)
+         VALUES (?, 'SQL injection', 'high', ?, '2099-01-01 10:00') RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess.id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let (entry,): (i64,) = sqlx::query_as(
+        "INSERT INTO oplog_entries (engagement_id, at, operator_id, operator, command)
+         VALUES (?, '2099-01-01T10:05:00Z', ?, 'Tess', 'sqlmap') RETURNING id",
+    )
+    .bind(eid)
+    .bind(tess.id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    set_finding(
+        &field,
+        eid,
+        finding,
+        &tess,
+        &parse("CWE-89", "T1566").unwrap(),
+    )
+    .await
+    .unwrap();
+    set_oplog(&field, eid, entry, &tess, &parse("", "T1087").unwrap())
+        .await
+        .unwrap();
+    let (finding_uuid,): (String,) = sqlx::query_as("SELECT uuid FROM findings WHERE id = ?")
+        .bind(finding)
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    let on_hub = |uuid: String| {
+        let hub = hub.clone();
+        async move {
+            let (id,): (i64,) = sqlx::query_as("SELECT id FROM findings WHERE uuid = ?")
+                .bind(uuid)
+                .fetch_one(&hub)
+                .await
+                .unwrap();
+            finding_tags(&hub, id).await.unwrap()
+        }
+    };
+
+    let r1 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&r1.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.taxonomy.added, 3, "{}", applied.changes);
+    assert_eq!(
+        on_hub(finding_uuid.clone()).await,
+        parse("CWE-89", "T1566").unwrap()
+    );
+    assert_eq!(
+        finding_tags(&hub, hub_finding).await.unwrap(),
+        tags,
+        "the PM's own ids come back without changes or warnings"
+    );
+    assert!(applied.changes.warnings.is_empty());
+    let (owned,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM finding_weaknesses w JOIN findings f ON f.id = w.finding_id
+         WHERE f.uuid = ? AND w.origin_instance IS NOT NULL",
+    )
+    .bind(&finding_uuid)
+    .fetch_one(&hub)
+    .await
+    .unwrap();
+    assert_eq!(owned, 2, "owned by the field copy");
+
+    // The tester drops an id: the next return removes it on the PM's side.
+    set_finding(&field, eid, finding, &tess, &parse("CWE-89", "").unwrap())
+        .await
+        .unwrap();
+    let r2 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&r2.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.taxonomy.removed, 1, "{}", applied.changes);
+    assert_eq!(on_hub(finding_uuid).await, parse("CWE-89", "").unwrap());
+
+    // The PM drops one of theirs: the next issue removes it on the field copy.
+    set_finding(
+        &hub,
+        hub_eid,
+        hub_finding,
+        &pm(),
+        &parse("", "T1190").unwrap(),
+    )
+    .await
+    .unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        finding_tags(&field, field_finding).await.unwrap(),
+        parse("", "T1190").unwrap()
+    );
+
+    // After the final return the PM's RFWT owns what the tester added.
+    let fin = make(&field, &field_dir.0, eid, Kind::Final, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&fin.file, PASS).unwrap(), false)
+        .await
+        .unwrap();
+    let (foreign,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM finding_weaknesses WHERE origin_instance IS NOT NULL)
+              + (SELECT COUNT(*) FROM oplog_techniques WHERE origin_instance IS NOT NULL)",
+    )
+    .fetch_one(&hub)
+    .await
+    .unwrap();
+    assert_eq!(foreign, 0);
+}

@@ -35,6 +35,8 @@ fn category(action: &str) -> &'static str {
         "export" => "Export",
         "oplog" => "Operation log",
         "cleanup" => "Cleanup",
+        "scope" => "Scope",
+        "asset" => "Asset",
         "import" => "Import",
         _ => "Other",
     }

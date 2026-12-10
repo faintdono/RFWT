@@ -1,6 +1,8 @@
 //! Server-only code: database, authentication, authorization and evidence files.
 
 pub mod activity;
+pub mod assets;
+pub mod assignee;
 pub mod auth;
 pub mod checklists;
 pub mod cleanup;
@@ -12,10 +14,16 @@ pub mod identity;
 pub mod mcp;
 pub mod oplog;
 pub mod package;
+pub mod pulse;
+pub mod redaction;
 pub mod report;
 pub mod rest_api;
 pub mod scan;
+pub mod scope;
+pub mod scope_match;
+pub mod search;
 pub mod security;
+pub mod taxonomy;
 pub mod tokens;
 pub mod totp;
 pub mod trash;

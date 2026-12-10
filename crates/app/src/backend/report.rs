@@ -7,6 +7,7 @@ use sqlx::SqlitePool;
 
 use super::AppError;
 use crate::model::{FixStatus, ItemStatus, Severity};
+use crate::taxonomy_data::Kind;
 
 #[derive(Serialize)]
 pub struct Export {
@@ -18,6 +19,11 @@ pub struct Export {
     pub checklist: Vec<ChecklistItem>,
     pub oplog: Vec<OplogEntry>,
     pub cleanup: Vec<Cleanup>,
+    /* assets */
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<ExportAsset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_of_engagement: Option<crate::model::RulesOfEngagement>,
 }
 
 #[derive(Serialize)]
@@ -27,6 +33,18 @@ pub struct Cleanup {
     pub detail: String,
     pub status: String,
     pub note: String,
+}
+
+/// An asset, with the findings a person linked to it (by id).
+#[derive(Serialize)]
+pub struct ExportAsset {
+    pub name: String,
+    pub kind: String,
+    pub addresses: Vec<String>,
+    pub notes: String,
+    /// `in`, `out`, `unlisted` or `unknown`, against the scope rules.
+    pub scope: String,
+    pub findings: Vec<i64>,
 }
 
 #[derive(Serialize)]
@@ -61,7 +79,24 @@ pub struct Finding {
     pub reported_by: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Who the finding is assigned to; left out when nobody.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<AssigneeRef>,
+    /// Structured CWE ids with their names (`references` stays free text).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cwe: Vec<Tag>,
+    /// MITRE ATT&CK technique ids with their names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<Tag>,
     pub evidence: Vec<Evidence>,
+}
+
+pub use super::taxonomy::Ref as Tag;
+
+#[derive(Serialize)]
+pub struct AssigneeRef {
+    pub username: String,
+    pub display_name: String,
 }
 
 #[derive(Serialize)]
@@ -76,9 +111,19 @@ pub struct Evidence {
     pub file_name: Option<String>,
     /// Path to fetch a screenshot with the same session.
     pub download: Option<String>,
+    /// SHA-256 of the original, also when a redacted copy is exported.
     pub sha256: String,
     pub added_by: String,
     pub added_at: String,
+    /// A redacted copy exists, and `body`/`body2` are that copy.
+    #[serde(skip_serializing_if = "is_false")]
+    pub redacted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redacted_sha256: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Serialize)]
@@ -104,6 +149,9 @@ pub struct OplogEntry {
     pub output: String,
     pub note: String,
     pub finding_id: Option<i64>,
+    /// MITRE ATT&CK techniques of the action.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<Tag>,
 }
 
 /// id, kind, title, body, body2, original_name, sha256, added_by, created_at, finding_id, item_id
@@ -154,22 +202,30 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
     .bind(engagement_id)
     .fetch_all(pool)
     .await?;
+    // Exports carry the redacted text wherever a redaction exists, for every
+    // caller; the original stays out of reports, JSON and the API.
+    let redactions = super::redaction::for_engagement(pool, engagement_id).await?;
     let evidence_for = |owner: &dyn Fn(Option<i64>, Option<i64>) -> bool| -> Vec<Evidence> {
         evidence
             .iter()
             .filter(|r| owner(r.9, r.10))
-            .map(|r| Evidence {
-                id: r.0,
-                kind: r.1.clone(),
-                title: r.2.clone(),
-                body: r.3.clone(),
-                body2: r.4.clone(),
-                file_name: r.5.clone(),
-                download: matches!(r.1.as_str(), "screenshot" | "file")
-                    .then(|| format!("/files/{}/download", r.0)),
-                sha256: r.6.clone(),
-                added_by: r.7.clone(),
-                added_at: r.8.clone(),
+            .map(|r| {
+                let red = redactions.get(&r.0);
+                Evidence {
+                    id: r.0,
+                    kind: r.1.clone(),
+                    title: r.2.clone(),
+                    body: red.map_or_else(|| r.3.clone(), |x| x.body.clone()),
+                    body2: red.map_or_else(|| r.4.clone(), |x| x.body2.clone()),
+                    file_name: r.5.clone(),
+                    download: matches!(r.1.as_str(), "screenshot" | "file")
+                        .then(|| format!("/files/{}/download", r.0)),
+                    sha256: r.6.clone(),
+                    added_by: r.7.clone(),
+                    added_at: r.8.clone(),
+                    redacted: red.is_some(),
+                    redacted_sha256: red.map(|x| x.redacted_sha256.clone()),
+                }
             })
             .collect()
     };
@@ -202,9 +258,12 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
     .bind(engagement_id)
     .fetch_all(pool)
     .await?;
+    let assignees = super::assignee::by_finding(pool, engagement_id).await?;
+    let mut finding_tags = super::taxonomy::finding_map(pool, engagement_id).await?;
     let mut findings = Vec::with_capacity(rows.len());
     for r in rows {
         let fid = r.0;
+        let tags = finding_tags.remove(&fid).unwrap_or_default();
         let fix_status = FixStatus::from_key(&r.3).ok_or(AppError::Internal)?;
         findings.push(Finding {
             id: fid,
@@ -226,6 +285,12 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
             reported_by: r.13,
             created_at: r.14,
             updated_at: r.15,
+            assignee: assignees.get(&fid).map(|a| AssigneeRef {
+                username: a.username.clone(),
+                display_name: a.display_name.clone(),
+            }),
+            cwe: super::taxonomy::refs(Kind::Cwe, &tags.cwe),
+            attack: super::taxonomy::refs(Kind::Attack, &tags.attack),
             evidence: evidence_for(&|f, _| f == Some(fid)),
         });
     }
@@ -256,10 +321,15 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         });
     }
 
+    let mut oplog_tags = super::taxonomy::oplog_map(pool, engagement_id).await?;
     let oplog = super::oplog::list(pool, engagement_id)
         .await?
         .into_iter()
         .map(|e| OplogEntry {
+            attack: super::taxonomy::refs(
+                Kind::Attack,
+                &oplog_tags.remove(&e.id).unwrap_or_default().attack,
+            ),
             at: e.at,
             operator: e.operator,
             source: e.source,
@@ -285,8 +355,26 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         })
         .collect();
 
+    let assets = super::assets::list(pool, engagement_id)
+        .await?
+        .into_iter()
+        .map(|a| ExportAsset {
+            name: a.name,
+            kind: a.kind.key().to_owned(),
+            addresses: a.addresses,
+            notes: a.notes,
+            scope: a.scope.key().to_owned(),
+            findings: a.findings.iter().map(|f| f.id).collect(),
+        })
+        .collect();
+
+    let roe = super::scope::get(pool, engagement_id).await?;
+    let rules_of_engagement = (!roe.rules.is_empty() || !roe.entries.is_empty()).then_some(roe);
+
     Ok(Export {
+        rules_of_engagement,
         cleanup,
+        assets,
         format: "rfwt-engagement/1",
         exported_at,
         engagement: Engagement {
@@ -399,6 +487,9 @@ pub fn markdown(export: &Export) -> String {
             Some(d) => line(&format!("- **Fix status:** {status_label} (retested {d})")),
             None => line(&format!("- **Fix status:** {status_label}")),
         }
+        if let Some(a) = &f.assignee {
+            line(&format!("- **Assignee:** {}", cell(&a.display_name)));
+        }
         if !f.retest_note.trim().is_empty() {
             line(&format!(
                 "- **Retest note:** {}",
@@ -433,6 +524,12 @@ pub fn markdown(export: &Export) -> String {
         }
         if let Some(r) = &f.checklist_ref {
             line(&format!("- **Checklist:** {r}"));
+        }
+        for (label, tags) in [("CWE", &f.cwe), ("ATT&CK", &f.attack)] {
+            if !tags.is_empty() {
+                let list: Vec<String> = tags.iter().map(tag_text).collect();
+                line(&format!("- **{label}:** {}", list.join("; ")));
+            }
         }
         line("");
         for (heading, text) in [
@@ -474,7 +571,7 @@ pub fn markdown(export: &Export) -> String {
                         v.file_name.as_deref().unwrap_or("file")
                     )),
                     "http" => {
-                        line(&format!("**{}** (sha256 `{short}…`)", v.title));
+                        line(&format!("**{}** ({})", v.title, hashes(v)));
                         line("");
                         line(&fenced("http", &v.body));
                         if !v.body2.trim().is_empty() {
@@ -482,7 +579,7 @@ pub fn markdown(export: &Export) -> String {
                         }
                     }
                     _ => {
-                        line(&format!("**{}** (sha256 `{short}…`)", v.title));
+                        line(&format!("**{}** ({})", v.title, hashes(v)));
                         line("");
                         line(&fenced("text", &v.body));
                     }
@@ -519,12 +616,58 @@ pub fn markdown(export: &Export) -> String {
             ));
         }
     }
+    if !export.assets.is_empty() {
+        md.push_str("\n## Assets\n\n| Name | Kind | Addresses | Scope | Findings |\n|---|---|---|---|---|\n");
+        for a in &export.assets {
+            let kind = crate::model::AssetKind::from_key(&a.kind).map_or("", |k| k.label());
+            let scope = crate::model::AssetScope::from_key(&a.scope).map_or("", |s| s.label());
+            // The numbers of the findings in this report.
+            let findings: Vec<String> = a
+                .findings
+                .iter()
+                .filter_map(|id| export.findings.iter().position(|f| f.id == *id))
+                .map(|n| (n + 1).to_string())
+                .collect();
+            md.push_str(&format!(
+                "| {} | {kind} | {} | {scope} | {} |\n",
+                cell(&a.name),
+                cell(&a.addresses.join(", ")),
+                findings.join(", ")
+            ));
+        }
+    }
+    if let Some(roe) = &export.rules_of_engagement {
+        md.push_str(&super::scope::markdown(roe));
+    }
     md
 }
 
 /// Table cell text: no pipes or line breaks.
+/// `CWE-79 Improper Neutralization of Input ...`, or just the id.
+fn tag_text(tag: &Tag) -> String {
+    if tag.name.is_empty() {
+        tag.id.clone()
+    } else {
+        cell(&format!("{} {}", tag.id, tag.name))
+    }
+}
+
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+/// The hashes of an evidence item for a report line. A redacted copy says so
+/// and gives both, so a reader can tell it is not the captured original.
+fn hashes(v: &Evidence) -> String {
+    let short = |h: &str| h.get(..12).unwrap_or(h).to_owned();
+    match &v.redacted_sha256 {
+        Some(red) => format!(
+            "redacted copy, sha256 `{}…`; original sha256 `{}…`",
+            short(red),
+            short(&v.sha256)
+        ),
+        None => format!("sha256 `{}…`", short(&v.sha256)),
+    }
 }
 
 /// A code block whose fence is longer than any backtick run inside it.
@@ -587,11 +730,19 @@ mod tests {
                 reported_by: "Tester".into(),
                 created_at: "2026-12-01 10:00".into(),
                 updated_at: "2026-12-01 10:00".into(),
+                assignee: Some(AssigneeRef {
+                    username: "tess".into(),
+                    display_name: "Tess".into(),
+                }),
+                cwe: super::super::taxonomy::refs(Kind::Cwe, &["CWE-79".to_owned()]),
+                attack: vec![],
                 evidence: vec![],
             }],
             checklist: vec![],
             oplog: vec![],
             cleanup: vec![],
+            assets: vec![],
+            rules_of_engagement: None,
         };
         let j = json(&export).unwrap();
         assert!(j.contains("\"fix_status\": \"pending_fix\""), "{j}");
@@ -602,5 +753,14 @@ mod tests {
         );
         assert!(md.contains("| 1 | XSS | Medium | Pending fix |"), "{md}");
         assert!(md.contains("- **Fix status:** Pending fix"), "{md}");
+        assert!(md.contains("- **Assignee:** Tess"), "{md}");
+        assert!(j.contains("\"assignee\""), "{j}");
+        assert!(j.contains("\"username\": \"tess\""), "{j}");
+        assert!(
+            md.contains("- **CWE:** CWE-79 Improper Neutralization"),
+            "{md}"
+        );
+        assert!(j.contains("\"id\": \"CWE-79\""), "{j}");
+        assert!(!j.contains("\"attack\""), "empty lists are left out: {j}");
     }
 }

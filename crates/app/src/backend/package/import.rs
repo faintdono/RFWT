@@ -70,10 +70,16 @@ impl Count {
 pub struct Changes {
     pub findings: Count,
     pub evidence: Count,
+    pub redactions: Count,
     pub checklist: Count,
     pub comments: Count,
     pub oplog: Count,
     pub cleanup: Count,
+    pub assets: Count,
+    pub assignees: Count,
+    pub scope: Count,
+    /// CWE and ATT&CK ids on findings and log entries.
+    pub taxonomy: Count,
     pub activity: u32,
     /// Findings whose PM review changed (issue packages).
     pub reviews: u32,
@@ -87,10 +93,15 @@ impl fmt::Display for Changes {
         for (name, c) in [
             ("findings", self.findings),
             ("evidence", self.evidence),
+            ("redactions", self.redactions),
             ("checklist items", self.checklist),
             ("checklist comments", self.comments),
             ("log entries", self.oplog),
             ("cleanup items", self.cleanup),
+            ("assets", self.assets),
+            ("assignees", self.assignees),
+            ("scope entries", self.scope),
+            ("CWE/ATT&CK ids", self.taxonomy),
         ] {
             if !c.is_empty() {
                 parts.push(format!("{name} +{} ~{} -{}", c.added, c.changed, c.removed));
@@ -417,10 +428,24 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE evidence SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE evidence_redactions SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
         "UPDATE oplog_entries SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE cleanup_items SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE assets SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE finding_assets SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
+        "UPDATE finding_weaknesses SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
+        "UPDATE oplog_techniques SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND oplog_id IN (SELECT id FROM oplog_entries WHERE engagement_id = ?1)",
         "UPDATE evidence_links SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
@@ -615,6 +640,7 @@ impl<'c, 'p> Merge<'c, 'p> {
 
     /// Engagement details, team, custom fields and library: the PM's.
     async fn managed(&mut self) -> Result<(), PackageError> {
+        self.scope().await?;
         let e = self
             .pkg
             .contents
@@ -763,9 +789,16 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.findings().await?;
         self.checklist().await?;
         self.evidence(files).await?;
+        self.redactions().await?;
         self.oplog().await?;
         self.cleanup().await?;
+        self.assets().await?;
+        self.taxonomy().await?;
         self.deletions(files).await?;
+        // After the findings exist (and the removed ones are gone).
+        if self.from_manager {
+            self.assignees().await?;
+        }
         self.activity().await?;
         Ok(())
     }
@@ -1346,6 +1379,94 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    /// Redacted copies, once the evidence they belong to is in place. The
+    /// original always arrives with the evidence itself.
+    async fn redactions(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for r in &pkg.contents.redactions {
+            if r.redacted_sha256 != crate::backend::evidence::text_digest(&r.body, &r.body2) {
+                return Err(PackageError::tampered(
+                    "a redaction does not match its recorded hash",
+                ));
+            }
+            let evidence: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM evidence WHERE uuid = ? AND engagement_id = ?")
+                    .bind(&r.evidence_uuid)
+                    .bind(self.eid)
+                    .fetch_optional(&mut *self.conn)
+                    .await?;
+            let Some((evidence_id,)) = evidence else {
+                continue;
+            };
+            let local = self
+                .local(
+                    "SELECT r.id, r.origin_instance FROM evidence_redactions r
+                     JOIN evidence v ON v.id = r.evidence_id
+                     WHERE r.uuid = ? AND v.engagement_id = ?",
+                    &r.uuid,
+                )
+                .await?;
+            let owner = self.owner(&r.origin).to_owned();
+            let spans = serde_json::to_string(&r.spans).map_err(|_| PackageError::Internal)?;
+            match self.decide("a redaction", local, &r.origin) {
+                Act::Insert => {
+                    // One redaction per piece of evidence: another one here wins.
+                    let taken: Option<(i64,)> =
+                        sqlx::query_as("SELECT id FROM evidence_redactions WHERE evidence_id = ?")
+                            .bind(evidence_id)
+                            .fetch_optional(&mut *self.conn)
+                            .await?;
+                    if taken.is_some() {
+                        self.changes.warnings.push(
+                            "evidence already has a redaction here; the package's copy was not applied"
+                                .into(),
+                        );
+                        continue;
+                    }
+                    sqlx::query(
+                        "INSERT INTO evidence_redactions (uuid, evidence_id, body, body2,
+                             original_sha256, redacted_sha256, spans, created_by, created_at,
+                             origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&r.uuid)
+                    .bind(evidence_id)
+                    .bind(&r.body)
+                    .bind(&r.body2)
+                    .bind(&r.original_sha256)
+                    .bind(&r.redacted_sha256)
+                    .bind(&spans)
+                    .bind(self.person(&r.created_by)?)
+                    .bind(&r.created_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.redactions.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE evidence_redactions SET body = ?1, body2 = ?2, original_sha256 = ?3,
+                                redacted_sha256 = ?4, spans = ?5, created_by = ?6, created_at = ?7
+                         WHERE id = ?8 AND (redacted_sha256 IS NOT ?4 OR original_sha256 IS NOT ?3)",
+                    )
+                    .bind(&r.body)
+                    .bind(&r.body2)
+                    .bind(&r.original_sha256)
+                    .bind(&r.redacted_sha256)
+                    .bind(&spans)
+                    .bind(self.person(&r.created_by)?)
+                    .bind(&r.created_at)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.redactions.changed += changed.rows_affected() as u32;
+                }
+                Act::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
     async fn cleanup(&mut self) -> Result<(), PackageError> {
         let pkg = self.pkg;
         for c in &pkg.contents.cleanup {
@@ -1403,6 +1524,284 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    // Assets ----------------------------------------------------------------
+
+    /// Assets and their links to findings, after the findings they refer to.
+    async fn assets(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        for a in &pkg.contents.assets.assets {
+            if crate::model::AssetKind::from_key(&a.kind).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown asset kind {}",
+                    a.kind
+                )));
+            }
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM assets WHERE uuid = ? AND engagement_id = ?",
+                    &a.uuid,
+                )
+                .await?;
+            let owner = self.owner(&a.origin).to_owned();
+            match self.decide(&format!("asset \"{}\"", a.name), local, &a.origin) {
+                Act::Insert => {
+                    sqlx::query(
+                        "INSERT INTO assets (uuid, engagement_id, name, kind, addresses, notes,
+                                             added_by, created_at, updated_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&a.uuid)
+                    .bind(self.eid)
+                    .bind(&a.name)
+                    .bind(&a.kind)
+                    .bind(&a.addresses)
+                    .bind(&a.notes)
+                    .bind(&a.added_by)
+                    .bind(&a.created_at)
+                    .bind(&a.updated_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.assets.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE assets SET name = ?1, kind = ?2, addresses = ?3, notes = ?4,
+                                updated_at = ?5
+                         WHERE id = ?6 AND (name IS NOT ?1 OR kind IS NOT ?2
+                             OR addresses IS NOT ?3 OR notes IS NOT ?4)",
+                    )
+                    .bind(&a.name)
+                    .bind(&a.kind)
+                    .bind(&a.addresses)
+                    .bind(&a.notes)
+                    .bind(&a.updated_at)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.assets.changed += changed.rows_affected() as u32;
+                }
+                Act::Skip => {}
+            }
+        }
+        for l in &pkg.contents.assets.links {
+            let owner = self.owner(&l.origin).to_owned();
+            // Links made on this RFWT come back as relays and stay as they are.
+            if owner == self.me {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO finding_assets (finding_id, asset_id, origin_instance)
+                 SELECT f.id, a.id, ?3
+                 FROM findings f, assets a
+                 WHERE f.uuid = ?1 AND f.engagement_id = ?4
+                   AND a.uuid = ?2 AND a.engagement_id = ?4",
+            )
+            .bind(&l.finding)
+            .bind(&l.asset)
+            .bind(&owner)
+            .bind(self.eid)
+            .execute(&mut *self.conn)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Replaces who findings are assigned to with the PM's. Only called for
+    /// packages from the manager; one without `assignees.json` means none.
+    /// An assignment for a finding that is not here is skipped with a warning.
+    async fn assignees(&mut self) -> Result<(), PackageError> {
+        let pkg = self.pkg;
+        let old: Vec<(String, String)> = sqlx::query_as(
+            "SELECT f.uuid, u.uuid FROM finding_assignees a
+             JOIN findings f ON f.id = a.finding_id
+             JOIN users u ON u.id = a.assignee_user_id
+             WHERE f.engagement_id = ?",
+        )
+        .bind(self.eid)
+        .fetch_all(&mut *self.conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM finding_assignees
+             WHERE finding_id IN (SELECT id FROM findings WHERE engagement_id = ?)",
+        )
+        .bind(self.eid)
+        .execute(&mut *self.conn)
+        .await?;
+        let mut now = BTreeSet::new();
+        for a in &pkg.contents.assignees {
+            let user = self.person(&a.user_uuid)?;
+            let by = self.person_opt(&a.assigned_by)?;
+            let finding: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM findings WHERE uuid = ? AND engagement_id = ?")
+                    .bind(&a.finding_uuid)
+                    .bind(self.eid)
+                    .fetch_optional(&mut *self.conn)
+                    .await?;
+            let Some((finding,)) = finding else {
+                self.changes
+                    .warnings
+                    .push("an assignment for a finding that is not here was skipped".into());
+                continue;
+            };
+            sqlx::query(
+                "INSERT INTO finding_assignees (finding_id, assignee_user_id, assigned_by,
+                                                assigned_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (finding_id) DO UPDATE SET
+                    assignee_user_id = excluded.assignee_user_id,
+                    assigned_by = excluded.assigned_by,
+                    assigned_at = excluded.assigned_at",
+            )
+            .bind(finding)
+            .bind(user)
+            .bind(by)
+            .bind(&a.assigned_at)
+            .execute(&mut *self.conn)
+            .await?;
+            now.insert((a.finding_uuid.clone(), a.user_uuid.clone()));
+        }
+        let old: BTreeSet<_> = old.into_iter().collect();
+        self.changes.assignees.added = now.difference(&old).count() as u32;
+        self.changes.assignees.removed = old.difference(&now).count() as u32;
+        Ok(())
+    }
+
+    // Taxonomy -------------------------------------------------------------
+
+    /// CWE and ATT&CK ids the signer put on findings and log entries. They
+    /// are added to rows that exist here; an id the signer owns and no longer
+    /// sends is removed in [`Self::deletions`]. Ids are checked for form, not
+    /// against the bundled list: the sender's list may be newer than this one.
+    async fn taxonomy(&mut self) -> Result<(), PackageError> {
+        use crate::taxonomy_data::{Kind, canonical};
+        let pkg = self.pkg;
+        for t in &pkg.contents.taxonomy {
+            let bad = |what: &str| PackageError::format(format!("taxonomy.json: bad {what}"));
+            let kind = Kind::from_key(&t.kind).ok_or_else(|| bad("kind"))?;
+            let id = canonical(kind, &t.id).ok_or_else(|| bad("id"))?;
+            let (parent_sql, link_sql, insert_sql) = match (t.parent.as_str(), kind) {
+                ("finding", _) => (
+                    "SELECT id FROM findings WHERE uuid = ? AND engagement_id = ?",
+                    "SELECT 1 FROM finding_weaknesses
+                     WHERE finding_id = ?1 AND kind = ?2 AND ref_id = ?3",
+                    "INSERT INTO finding_weaknesses (finding_id, kind, ref_id, origin_instance)
+                     VALUES (?1, ?2, ?3, ?4)",
+                ),
+                ("oplog", Kind::Attack) => (
+                    "SELECT id FROM oplog_entries WHERE uuid = ? AND engagement_id = ?",
+                    "SELECT 1 FROM oplog_techniques
+                     WHERE oplog_id = ?1 AND ?2 = 'attack' AND technique = ?3",
+                    "INSERT INTO oplog_techniques (oplog_id, technique, origin_instance)
+                     VALUES (?1, ?3, ?4)",
+                ),
+                _ => return Err(bad("parent")),
+            };
+            let owner = self.owner(&t.origin).to_owned();
+            if owner == self.me {
+                continue;
+            }
+            let parent: Option<(i64,)> = sqlx::query_as(parent_sql)
+                .bind(&t.uuid)
+                .bind(self.eid)
+                .fetch_optional(&mut *self.conn)
+                .await?;
+            let Some((parent,)) = parent else { continue };
+            let have = sqlx::query(link_sql)
+                .bind(parent)
+                .bind(kind.key())
+                .bind(&id)
+                .fetch_optional(&mut *self.conn)
+                .await?;
+            if have.is_some() {
+                continue;
+            }
+            sqlx::query(insert_sql)
+                .bind(parent)
+                .bind(kind.key())
+                .bind(&id)
+                .bind(&owner)
+                .execute(&mut *self.conn)
+                .await?;
+            self.changes.taxonomy.added += 1;
+        }
+        Ok(())
+    }
+
+    // Scope ----------------------------------------------------------------
+
+    /// Replaces the rules of engagement with the PM's. Only called for
+    /// packages from the manager; one without `scope.json` means none.
+    async fn scope(&mut self) -> Result<(), PackageError> {
+        let new = &self.pkg.contents.scope;
+        let conn = &mut *self.conn;
+        let old: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT section, value, detail, note FROM scope_entries WHERE engagement_id = ?",
+        )
+        .bind(self.eid)
+        .fetch_all(&mut *conn)
+        .await?;
+        let old: BTreeSet<_> = old.into_iter().collect();
+        let now: BTreeSet<_> = new
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.section.clone(),
+                    e.value.clone(),
+                    e.detail.clone(),
+                    e.note.clone(),
+                )
+            })
+            .collect();
+        self.changes.scope.added = now.difference(&old).count() as u32;
+        self.changes.scope.removed = old.difference(&now).count() as u32;
+        let rules: Option<(String,)> =
+            sqlx::query_as("SELECT rules FROM scope_rules WHERE engagement_id = ?")
+                .bind(self.eid)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if rules.map(|(r,)| r).unwrap_or_default() != new.rules {
+            self.changes.scope.changed = 1;
+        }
+        for sql in [
+            "DELETE FROM scope_entries WHERE engagement_id = ?",
+            "DELETE FROM scope_rules WHERE engagement_id = ?",
+        ] {
+            sqlx::query(sql).bind(self.eid).execute(&mut *conn).await?;
+        }
+        for e in &new.entries {
+            if crate::model::ScopeSection::from_key(&e.section).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown scope section {}",
+                    e.section
+                )));
+            }
+            sqlx::query(
+                "INSERT INTO scope_entries (engagement_id, section, value, detail, note,
+                                            added_by, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(self.eid)
+            .bind(&e.section)
+            .bind(&e.value)
+            .bind(&e.detail)
+            .bind(&e.note)
+            .bind(&e.added_by)
+            .bind(&e.created_at)
+            .execute(&mut *conn)
+            .await?;
+        }
+        if !new.rules.is_empty() {
+            sqlx::query("INSERT INTO scope_rules (engagement_id, rules) VALUES (?, ?)")
+                .bind(self.eid)
+                .bind(&new.rules)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Rows the signer owns here that its snapshot no longer has. From the
     /// PM's RFWT this also removes checklist items it took off.
     async fn deletions(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
@@ -1417,6 +1816,14 @@ impl<'c, 'p> Merge<'c, 'p> {
         let evidence = keep(c.evidence.iter().map(|v| &v.uuid).collect());
         let oplog = keep(c.oplog.iter().map(|o| &o.uuid).collect());
         let cleanup = keep(c.cleanup.iter().map(|x| &x.uuid).collect());
+        let assets = keep(c.assets.assets.iter().map(|x| &x.uuid).collect());
+        let asset_links: BTreeSet<String> = c
+            .assets
+            .links
+            .iter()
+            .map(|l| format!("{}/{}", l.finding, l.asset))
+            .collect();
+        let redactions = keep(c.redactions.iter().map(|x| &x.uuid).collect());
         let comments = keep(
             c.checklist
                 .iter()
@@ -1433,7 +1840,29 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 6] = [
+        let plan: [Step; 9] = [
+            (
+                "SELECT l.rowid, f.uuid || '/' || a.uuid FROM finding_assets l
+                 JOIN findings f ON f.id = l.finding_id JOIN assets a ON a.id = l.asset_id
+                 WHERE a.engagement_id = ?1 AND l.origin_instance = ?2",
+                "DELETE FROM finding_assets WHERE rowid = ?",
+                &asset_links,
+                None,
+            ),
+            (
+                "SELECT id, uuid FROM assets WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM assets WHERE id = ?",
+                &assets,
+                Some(|c| &mut c.assets.removed),
+            ),
+            (
+                "SELECT r.id, r.uuid FROM evidence_redactions r
+                 JOIN evidence v ON v.id = r.evidence_id
+                 WHERE v.engagement_id = ?1 AND r.origin_instance = ?2",
+                "DELETE FROM evidence_redactions WHERE id = ?",
+                &redactions,
+                Some(|c| &mut c.redactions.removed),
+            ),
             (
                 "SELECT id, uuid FROM cleanup_items
                  WHERE engagement_id = ?1 AND origin_instance = ?2",
@@ -1501,6 +1930,51 @@ impl<'c, 'p> Merge<'c, 'p> {
                 if let Some(counter) = counter {
                     *counter(&mut self.changes) += 1;
                 }
+            }
+        }
+        // Ids the signer owns that its snapshot no longer has.
+        let sent: BTreeSet<(&str, &str, &str, &str)> = c
+            .taxonomy
+            .iter()
+            .map(|t| {
+                (
+                    t.parent.as_str(),
+                    t.uuid.as_str(),
+                    t.kind.as_str(),
+                    t.id.as_str(),
+                )
+            })
+            .collect();
+        for (parent, select, delete) in [
+            (
+                "finding",
+                "SELECT w.id, f.uuid, w.kind, w.ref_id
+                 FROM finding_weaknesses w JOIN findings f ON f.id = w.finding_id
+                 WHERE f.engagement_id = ?1 AND w.origin_instance = ?2",
+                "DELETE FROM finding_weaknesses WHERE id = ?",
+            ),
+            (
+                "oplog",
+                "SELECT t.id, o.uuid, 'attack', t.technique
+                 FROM oplog_techniques t JOIN oplog_entries o ON o.id = t.oplog_id
+                 WHERE o.engagement_id = ?1 AND t.origin_instance = ?2",
+                "DELETE FROM oplog_techniques WHERE id = ?",
+            ),
+        ] {
+            let rows: Vec<(i64, String, String, String)> = sqlx::query_as(select)
+                .bind(self.eid)
+                .bind(&self.signer)
+                .fetch_all(&mut *self.conn)
+                .await?;
+            for (id, uuid, kind, ref_id) in rows {
+                if sent.contains(&(parent, uuid.as_str(), kind.as_str(), ref_id.as_str())) {
+                    continue;
+                }
+                sqlx::query(delete)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                self.changes.taxonomy.removed += 1;
             }
         }
         if self.from_manager {

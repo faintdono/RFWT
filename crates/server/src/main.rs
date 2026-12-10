@@ -471,10 +471,14 @@ fn backup_dir(args: &[String]) -> Result<PathBuf, Box<dyn std::error::Error>> {
 
 /// Creates `dir` for this user only: a backup holds everything the server does.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    // Windows has no mode bits: the folder takes its parent's permissions.
+    #[cfg(not(unix))]
+    std::fs::create_dir(dir)
 }
 
 fn copy_files(from: &Path, to: &Path) -> Result<usize, Box<dyn std::error::Error>> {

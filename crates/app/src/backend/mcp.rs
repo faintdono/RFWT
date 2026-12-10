@@ -194,7 +194,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
         }),
         json!({
             "name": "get_finding",
-            "description": "Get full details of a finding including description, impact, remediation, CVSS vector, references, and all attached evidence.",
+            "description": "Get full details of a finding including description, impact, remediation, CVSS vector, references, assignee, CWE and MITRE ATT&CK ids, and all attached evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -231,8 +231,30 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
+            "name": "get_assets",
+            "description": "Get the asset inventory (hosts, web applications, services, account domains) with addresses, scope status, linked findings and the findings and log entries that mention each asset's addresses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "engagement_id": { "type": "integer" } },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "get_scope",
+            "description": "Get the rules of engagement (in-scope and out-of-scope targets, testing windows, emergency contacts, rules) and the findings and log entries outside the scope. Check it before acting on a target.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "engagement_id": { "type": "integer" } },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
             "name": "get_oplog",
-            "description": "Get an engagement's operation log (timeline of operator commands, tools, targets, outputs, and notes).",
+            "description": "Get an engagement's operation log (timeline of operator commands, tools, targets, outputs, notes, and MITRE ATT&CK techniques).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -299,8 +321,10 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "impact": { "type": "string" },
                         "remediation": { "type": "string" },
                         "refs": { "type": "string", "description": "One URL, CWE, or CVE per line" },
-                        "cvss_vector": { "type": "string", "description": "Optional score vector (CVSS:3.1/..., RISK:1.0/..., OWASP:5L/SL:..., OWASP:3L/SL:..., bare SL:..., or DREAD:1.0/...)" },
-                        "checklist_ref": { "type": "string", "description": "Optional checklist item ref on this engagement" }
+                        "cvss_vector": { "type": "string", "description": "Optional score vector (CVSS:4.0/..., CVSS:3.1/..., RISK:1.0/..., OWASP:5L/SL:..., OWASP:3L/SL:..., bare SL:..., or DREAD:1.0/...)" },
+                        "checklist_ref": { "type": "string", "description": "Optional checklist item ref on this engagement" },
+                        "cwe": { "type": "array", "items": { "type": "string" }, "description": "CWE ids from the bundled CWE list, for example CWE-79" },
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "MITRE ATT&CK technique ids, for example T1059.001" }
                     },
                     "required": ["engagement_id", "title", "severity"],
                     "additionalProperties": false
@@ -323,7 +347,9 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "remediation": { "type": "string" },
                         "refs": { "type": "string" },
                         "cvss_vector": { "type": "string" },
-                        "checklist_ref": { "type": "string" }
+                        "checklist_ref": { "type": "string" },
+                        "cwe": { "type": "array", "items": { "type": "string" }, "description": "Replaces the CWE ids when given" },
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "Replaces the ATT&CK technique ids when given" }
                     },
                     "required": ["engagement_id", "finding_id"],
                     "additionalProperties": false
@@ -413,7 +439,8 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "tool": { "type": "string" },
                         "output": { "type": "string" },
                         "note": { "type": "string" },
-                        "finding_id": { "type": "integer" }
+                        "finding_id": { "type": "integer" },
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "MITRE ATT&CK technique ids, for example T1059.001" }
                     },
                     "required": ["engagement_id", "command"],
                     "additionalProperties": false
@@ -488,13 +515,13 @@ async fn dispatch_tool(
             let eid = req_i64("engagement_id")?;
             let q = args.get("query").and_then(Value::as_str);
             let sev = args.get("severity").and_then(Value::as_str);
-            let findings = rest_api::list_findings(pool, token, eid, q, sev).await?;
+            let findings = super::assignee::api_findings(pool, token, eid, q, sev).await?;
             to_json(&findings)
         }
         "get_finding" => {
             let eid = req_i64("engagement_id")?;
             let fid = req_i64("finding_id")?;
-            let finding = rest_api::get_finding(pool, token, eid, fid).await?;
+            let finding = super::assignee::api_finding(pool, token, eid, fid).await?;
             to_json(&finding)
         }
         "get_checklist" => {
@@ -505,6 +532,14 @@ async fn dispatch_tool(
         "get_cleanup" => {
             let eid = req_i64("engagement_id")?;
             to_json(&rest_api::list_cleanup(pool, token, eid).await?)
+        }
+        "get_assets" => {
+            let eid = req_i64("engagement_id")?;
+            to_json(&rest_api::list_assets(pool, token, eid).await?)
+        }
+        "get_scope" => {
+            let eid = req_i64("engagement_id")?;
+            to_json(&rest_api::get_scope(pool, token, eid).await?)
         }
         "get_oplog" => {
             let eid = req_i64("engagement_id")?;

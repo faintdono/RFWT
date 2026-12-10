@@ -10,12 +10,12 @@ use axum::{
 };
 use rfwt_app::{
     backend::{
-        AppError, AppState,
+        AppError, AppState, assignee,
         files::max_attachment_bytes,
         mcp,
         rest_api::{
-            self, AddCleanupInput, AddEvidenceInput, AddOplogInput, CreateFindingInput,
-            UpdateChecklistItemInput, UpdateCleanupInput, UpdateFindingInput,
+            self, AddAssetInput, AddCleanupInput, AddEvidenceInput, AddOplogInput,
+            CreateFindingInput, UpdateChecklistItemInput, UpdateCleanupInput, UpdateFindingInput,
         },
         tokens::authenticate_bearer,
     },
@@ -50,6 +50,15 @@ pub fn router() -> Router<ServerState> {
             post(add_finding_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
         .route(
+            "/api/v1/engagements/{id}/findings/{finding_id}/assignee",
+            get(get_finding_assignee).put(set_finding_assignee),
+        )
+        .route("/api/v1/engagements/{id}/scope", get(get_scope))
+        .route(
+            "/api/v1/engagements/{id}/assets",
+            get(list_assets).post(add_asset),
+        )
+        .route(
             "/api/v1/engagements/{id}/cleanup",
             get(list_cleanup).post(add_cleanup),
         )
@@ -72,6 +81,7 @@ pub fn router() -> Router<ServerState> {
         )
         .route("/api/v1/engagements/{id}/activity", get(list_activity))
         .route("/api/v1/library", get(list_library))
+        .route("/api/v1/search", get(search))
         .route("/api/v1/checklists", get(list_checklist_templates))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
 }
@@ -204,7 +214,7 @@ async fn list_findings(
 ) -> Response {
     let result = async {
         let tok = auth(&state.app, &headers).await?;
-        rest_api::list_findings(
+        assignee::api_findings(
             &state.app.pool,
             &tok,
             id,
@@ -227,7 +237,41 @@ async fn get_finding(
 ) -> Response {
     let result = async {
         let tok = auth(&state.app, &headers).await?;
-        rest_api::get_finding(&state.app.pool, &tok, id, finding_id).await
+        assignee::api_finding(&state.app.pool, &tok, id, finding_id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn get_finding_assignee(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        assignee::api_get(&state.app.pool, &tok, id, finding_id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+/// Body: `{"assignee": "username"}`, or `null` to clear.
+async fn set_finding_assignee(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, finding_id)): Path<(i64, i64)>,
+    Json(input): Json<assignee::SetAssigneeInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        assignee::api_set(&state.app.pool, &tok, id, finding_id, input).await
     }
     .await;
     match result {
@@ -514,6 +558,30 @@ async fn list_checklist_templates(
     }
 }
 
+// Search ---------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<SearchQuery>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rfwt_app::backend::search::for_token(&state.app.pool, &tok, &params.q).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
 // MCP Streamable HTTP handlers -----------------------------------------------
 
 /// `POST /mcp`: stateless MCP Streamable HTTP JSON-RPC 2.0 endpoint.
@@ -541,4 +609,57 @@ async fn mcp_get() -> Response {
 /// `DELETE /mcp`: stateless session teardown acknowledgement.
 async fn mcp_delete() -> Response {
     StatusCode::OK.into_response()
+}
+
+// Scope ----------------------------------------------------------------
+
+async fn get_scope(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::get_scope(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+// Assets ----------------------------------------------------------------
+
+async fn list_assets(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_assets(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn add_asset(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<AddAssetInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::add_asset(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(asset) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": asset })),
+        Err(e) => api_error(e),
+    }
 }
