@@ -1,0 +1,63 @@
+name: Mend
+
+# Mend scans: open-source dependencies (SCA: vulnerabilities and licenses) and
+# the source code (SAST). Results are uploaded to the Mend Platform.
+#
+# Needs three repository secrets (Settings > Secrets and variables > Actions):
+#   MEND_URL       Your Mend Platform URL, for example https://saas.mend.io
+#   MEND_EMAIL     The email of the Mend user (preferably a service user)
+#   MEND_USER_KEY  That user's key (Administration > Users > service user > Copy Token)
+# Without them the job is skipped, so forks and unconfigured clones stay green.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mend-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MEND_URL: ${{ secrets.MEND_URL }}
+      MEND_EMAIL: ${{ secrets.MEND_EMAIL }}
+      MEND_USER_KEY: ${{ secrets.MEND_USER_KEY }}
+      # Mend application and project the results are filed under.
+      MEND_SCOPE: "*//RFWT//rfwt"
+    steps:
+      - name: Check Mend credentials
+        id: creds
+        run: |
+          if [ -n "$MEND_URL" ] && [ -n "$MEND_EMAIL" ] && [ -n "$MEND_USER_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Mend secrets are not set; skipping the Mend scans."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.creds.outputs.ready == 'true'
+
+      - name: Install the Mend CLI
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          curl -fsSL https://downloads.mend.io/cli/linux_amd64/mend -o /usr/local/bin/mend
+          chmod +x /usr/local/bin/mend
+          mend version
+
+      # Reads Cargo.lock: every crate, its vulnerabilities and its license.
+      - name: Dependency scan (SCA)
+        if: steps.creds.outputs.ready == 'true'
+        run: mend dep -u -s "$MEND_SCOPE"
+
+      - name: Source code scan (SAST)
+        if: steps.creds.outputs.ready == 'true'
+        run: mend code -u -s "$MEND_SCOPE"
