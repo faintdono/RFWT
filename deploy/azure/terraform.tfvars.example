@@ -1,0 +1,24 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars is not committed.
+
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "southeastasia"
+name            = "rfwt"
+environment     = "prod"
+
+rfwt_hostname        = "rfwt.corp.example"
+user_cidrs           = ["10.0.0.0/8"]       # corporate ranges allowed on 443
+admin_cidrs          = ["10.20.30.0/27"]    # jump hosts or admin VPN (SSH, Key Vault)
+admin_ssh_public_key = "ssh-ed25519 AAAA... admin@example"
+
+# Entra object IDs of the people or group who import the TLS certificate.
+key_vault_admin_principal_ids = ["00000000-0000-0000-0000-000000000000"]
+
+# Use the platform team's spoke VNet instead of creating one:
+# app_subnet_id            = "/subscriptions/.../resourceGroups/.../providers/Microsoft.Network/virtualNetworks/vnet-spoke/subnets/snet-app"
+# endpoint_subnet_id       = "/subscriptions/.../virtualNetworks/vnet-spoke/subnets/snet-endpoints"
+# blob_private_dns_zone_id = "/subscriptions/.../privateDnsZones/privatelink.blob.core.windows.net"
+
+# Minimum size (about $58 a month):
+# vm_size          = "Standard_B2s"
+# data_disk_type   = "StandardSSD_LRS"
+# enable_vm_backup = false
