@@ -1,0 +1,338 @@
+#cloud-config
+# Prepares the VM for RFWT: data disk, service account, nginx, Litestream,
+# azcopy, systemd units and timers. The rfwt-server binary and the TLS
+# certificate are added afterwards (README steps 4 and 5).
+#
+# This file is a Terraform template: only $${...} is interpolated, so the
+# shell scripts below avoid that form.
+
+package_update: true
+package_upgrade: true
+packages:
+  - nginx
+  - sqlite3
+  - jq
+  - curl
+
+write_files:
+  # ------------------------------------------------------------ settings
+  - path: /etc/rfwt/rfwt.env
+    permissions: "0640"
+    content: |
+      RFWT_DATABASE_URL=sqlite:///var/lib/rfwt/rfwt.db
+      RFWT_FILES_DIR=/var/lib/rfwt/files
+      RFWT_MAX_ATTACHMENT_MB=${max_attachment_mb}
+      LEPTOS_OUTPUT_NAME=rfwt
+      LEPTOS_SITE_ADDR=127.0.0.1:3000
+
+  - path: /etc/rfwt/azure.env
+    permissions: "0644"
+    content: |
+      STORAGE_ACCOUNT=${storage_account}
+      STORAGE_ACCOUNT_ID=${storage_account_id}
+      KEY_VAULT=${key_vault}
+      TLS_CERT_NAME=${tls_cert_name}
+
+  # ------------------------------------------------------------ RFWT
+  - path: /etc/systemd/system/rfwt.service
+    content: |
+      [Unit]
+      Description=RFWT
+      After=network-online.target
+      Wants=network-online.target
+      RequiresMountsFor=/var/lib/rfwt
+      ConditionPathExists=/opt/rfwt/rfwt-server
+
+      [Service]
+      User=rfwt
+      Group=rfwt
+      WorkingDirectory=/opt/rfwt
+      EnvironmentFile=/etc/rfwt/rfwt.env
+      # First start only: RFWT_ADMIN_USERNAME and RFWT_ADMIN_PASSWORD. Delete after.
+      EnvironmentFile=-/etc/rfwt/first-admin.env
+      ExecStart=/opt/rfwt/rfwt-server
+      Restart=on-failure
+      UMask=0077
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      ReadWritePaths=/var/lib/rfwt
+      PrivateTmp=true
+
+      [Install]
+      WantedBy=multi-user.target
+
+  # ------------------------------------------------------------ helpers
+  - path: /usr/local/sbin/rfwt-azure-token
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Prints an access token for the VM's managed identity. $1: resource.
+      set -eu
+      curl -fsS -H Metadata:true \
+        "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=$1" \
+        | jq -r .access_token
+
+  - path: /usr/local/sbin/rfwt-mount-data
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Formats the data disk on first boot and mounts it at /var/lib/rfwt.
+      # The disk is attached after the VM is created, so wait for it.
+      set -eu
+      dev=
+      i=0
+      while [ -z "$dev" ]; do
+        for p in /dev/disk/azure/data/by-lun/0 /dev/disk/azure/scsi1/lun0; do
+          [ -e "$p" ] && dev=$p
+        done
+        [ -n "$dev" ] && break
+        i=$((i + 1))
+        if [ "$i" -gt 120 ]; then echo "data disk (LUN 0) not attached" >&2; exit 1; fi
+        sleep 5
+      done
+      if ! blkid "$dev" >/dev/null 2>&1; then
+        mkfs.ext4 -L rfwtdata "$dev"
+        udevadm settle
+      fi
+      mkdir -p /var/lib/rfwt
+      grep -q '^LABEL=rfwtdata ' /etc/fstab ||
+        echo 'LABEL=rfwtdata /var/lib/rfwt ext4 defaults,nofail,x-systemd.device-timeout=60s 0 2' >> /etc/fstab
+      systemctl daemon-reload
+      mountpoint -q /var/lib/rfwt || mount /var/lib/rfwt
+
+  # ------------------------------------------------------------ TLS
+  - path: /usr/local/sbin/rfwt-tls-refresh
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Copies the PEM certificate (key and chain) from Key Vault for nginx,
+      # and reloads nginx when it changed. Runs at boot and twice a day.
+      set -eu
+      . /etc/rfwt/azure.env
+      token=$(rfwt-azure-token https://vault.azure.net)
+      tmp=$(mktemp)
+      trap 'rm -f "$tmp"' EXIT
+      curl -fsS -H "Authorization: Bearer $token" \
+        "https://$KEY_VAULT.vault.azure.net/secrets/$TLS_CERT_NAME?api-version=7.4" \
+        | jq -r .value > "$tmp"
+      if ! grep -q 'PRIVATE KEY' "$tmp" || ! grep -q 'BEGIN CERTIFICATE' "$tmp"; then
+        echo "$TLS_CERT_NAME is not a PEM certificate with its key; import it with content type application/x-pem-file" >&2
+        exit 1
+      fi
+      if ! cmp -s "$tmp" /etc/ssl/rfwt/rfwt.pem; then
+        install -m 600 "$tmp" /etc/ssl/rfwt/rfwt.pem
+        ln -sf /etc/nginx/sites-available/rfwt /etc/nginx/sites-enabled/rfwt
+        nginx -t
+        systemctl reload-or-restart nginx
+        echo "installed certificate $TLS_CERT_NAME"
+      fi
+
+  - path: /etc/systemd/system/rfwt-tls-refresh.service
+    content: |
+      [Unit]
+      Description=Copy the RFWT TLS certificate from Key Vault
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/rfwt-tls-refresh
+
+  - path: /etc/systemd/system/rfwt-tls-refresh.timer
+    content: |
+      [Unit]
+      Description=Refresh the RFWT TLS certificate
+
+      [Timer]
+      OnBootSec=1min
+      OnUnitActiveSec=12h
+      RandomizedDelaySec=10min
+
+      [Install]
+      WantedBy=timers.target
+
+  - path: /etc/nginx/sites-available/rfwt
+    content: |
+      # RFWT sets its own security headers (CSP, HSTS and others); do not add them here.
+      server {
+          listen 443 ssl;
+          server_name ${hostname};
+
+          ssl_certificate     /etc/ssl/rfwt/rfwt.pem;
+          ssl_certificate_key /etc/ssl/rfwt/rfwt.pem;
+          ssl_protocols       TLSv1.2 TLSv1.3;
+
+          # Largest evidence file plus form overhead (RFWT_MAX_ATTACHMENT_MB).
+          client_max_body_size ${body_limit_mb}m;
+
+          location / {
+              proxy_pass http://127.0.0.1:3000;
+              proxy_set_header Host $host;
+          }
+
+          # Engagement package imports are up to 512 MiB.
+          location ~ ^/engagements/[^/]+/package/import$ {
+              client_max_body_size 520m;
+              proxy_read_timeout 300s;
+              proxy_pass http://127.0.0.1:3000;
+              proxy_set_header Host $host;
+          }
+      }
+
+  # ------------------------------------------------------------ Litestream
+  - path: /etc/litestream.yml
+    permissions: "0644"
+    content: |
+      dbs:
+        - path: /var/lib/rfwt/rfwt.db
+          replicas:
+            - type: abs
+              account-name: ${storage_account}
+              bucket: rfwt-litestream
+              path: rfwt.db
+              sync-interval: 10s
+              retention: 168h
+
+  - path: /usr/local/sbin/rfwt-litestream-key
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Reads the storage account key through the VM's managed identity and
+      # hands it to Litestream as LITESTREAM_AZURE_ACCOUNT_KEY.
+      set -eu
+      . /etc/rfwt/azure.env
+      token=$(rfwt-azure-token https://management.azure.com/)
+      key=$(curl -fsS -X POST -H "Authorization: Bearer $token" -H "Content-Length: 0" \
+        "https://management.azure.com$STORAGE_ACCOUNT_ID/listKeys?api-version=2023-05-01" \
+        | jq -r '.keys[0].value')
+      umask 077
+      printf 'LITESTREAM_AZURE_ACCOUNT_KEY=%s\n' "$key" > /run/rfwt-litestream.env
+
+  - path: /etc/systemd/system/rfwt-litestream-key.service
+    content: |
+      [Unit]
+      Description=Fetch the storage key for Litestream
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/rfwt-litestream-key
+
+  - path: /etc/systemd/system/litestream.service.d/rfwt.conf
+    content: |
+      [Unit]
+      Requires=rfwt-litestream-key.service
+      After=rfwt-litestream-key.service
+      RequiresMountsFor=/var/lib/rfwt
+
+      [Service]
+      # Same owner as the database, so files Litestream creates next to it
+      # (rfwt.db-wal, .rfwt.db-litestream/) stay usable by rfwt-server.
+      User=rfwt
+      Group=rfwt
+      EnvironmentFile=/run/rfwt-litestream.env
+
+  # ------------------------------------------------------------ evidence files
+  - path: /usr/local/sbin/rfwt-files-sync
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Copies new and changed evidence files to Blob storage. Nothing is
+      # deleted there: rows restored from an older database still find their file.
+      set -eu
+      . /etc/rfwt/azure.env
+      export AZCOPY_AUTO_LOGIN_TYPE=MSI
+      export AZCOPY_LOG_LOCATION=/var/log/azcopy
+      export AZCOPY_JOB_PLAN_LOCATION=/var/lib/azcopy
+      exec azcopy sync /var/lib/rfwt/files \
+        "https://$STORAGE_ACCOUNT.blob.core.windows.net/rfwt-files" \
+        --recursive --delete-destination=false --log-level=WARNING
+
+  - path: /etc/systemd/system/rfwt-files-sync.service
+    content: |
+      [Unit]
+      Description=Copy RFWT evidence files to Blob storage
+      RequiresMountsFor=/var/lib/rfwt
+      ConditionPathIsDirectory=/var/lib/rfwt/files
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/rfwt-files-sync
+
+  - path: /etc/systemd/system/rfwt-files-sync.timer
+    content: |
+      [Unit]
+      Description=Copy RFWT evidence files to Blob storage every hour
+
+      [Timer]
+      OnCalendar=hourly
+      RandomizedDelaySec=5min
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+  # ------------------------------------------------------------ nightly copy
+  - path: /usr/local/sbin/rfwt-nightly-backup
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Consistent copy of the database and files with `rfwt-server backup`,
+      # taken before the Azure Backup snapshot at 01:30 UTC. Keeps the latest only.
+      set -eu
+      dir=/var/lib/rfwt/backups/rfwt-$(date -u +%Y%m%dT%H%M%SZ)
+      /opt/rfwt/rfwt-server backup "$dir"
+      find /var/lib/rfwt/backups -mindepth 1 -maxdepth 1 -type d ! -path "$dir" -exec rm -rf {} +
+
+  - path: /etc/systemd/system/rfwt-backup.service
+    content: |
+      [Unit]
+      Description=Nightly RFWT backup copy
+      RequiresMountsFor=/var/lib/rfwt
+      ConditionPathExists=/opt/rfwt/rfwt-server
+
+      [Service]
+      Type=oneshot
+      User=rfwt
+      Group=rfwt
+      UMask=0077
+      EnvironmentFile=/etc/rfwt/rfwt.env
+      ExecStart=/usr/local/sbin/rfwt-nightly-backup
+
+  - path: /etc/systemd/system/rfwt-backup.timer
+    content: |
+      [Unit]
+      Description=Nightly RFWT backup copy
+
+      [Timer]
+      OnCalendar=*-*-* 00:45:00 UTC
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - [/usr/local/sbin/rfwt-mount-data]
+  - useradd --system --home-dir /var/lib/rfwt --no-create-home --shell /usr/sbin/nologin rfwt
+  - chown rfwt:rfwt /var/lib/rfwt
+  - chmod 700 /var/lib/rfwt
+  - install -d -o rfwt -g rfwt -m 700 /var/lib/rfwt/files /var/lib/rfwt/backups
+  - install -d -m 755 /opt/rfwt
+  - install -d -m 700 /etc/ssl/rfwt /var/log/azcopy /var/lib/azcopy
+  - chgrp rfwt /etc/rfwt/rfwt.env
+  # Litestream (Apache-2.0) and azcopy (MIT)
+  - curl -fsSL -o /tmp/litestream.deb https://github.com/benbjohnson/litestream/releases/download/v${litestream_version}/litestream-v${litestream_version}-linux-amd64.deb
+  - dpkg -i /tmp/litestream.deb
+  - rm -f /tmp/litestream.deb
+  - sh -c 'curl -fsSL https://aka.ms/downloadazcopy-v10-linux | tar -xz --strip-components=1 -C /usr/local/bin --wildcards "*/azcopy"'
+  # nginx serves nothing until the certificate is installed.
+  - rm -f /etc/nginx/sites-enabled/default
+  - systemctl reload-or-restart nginx
+  - systemctl daemon-reload
+  # Litestream starts after RFWT has created the database (README step 6).
+  - systemctl disable --now litestream
+  - systemctl enable rfwt.service
+  - systemctl enable --now rfwt-tls-refresh.timer rfwt-files-sync.timer rfwt-backup.timer
