@@ -409,8 +409,11 @@ fn OplogRow(
             </div>
             // Inert text: the command and its output are never interpreted.
             <span class="sr-only">"Command"</span>
-            <pre class="code oplog-command">{e.command.clone()}</pre>
-            <super::CopyButton text=e.command.clone() label="command"/>
+            // The copy button sits beside the command, not on a row of its own.
+            <div class="oplog-command-row">
+                <pre class="code oplog-command">{e.command.clone()}</pre>
+                <super::CopyButton text=e.command.clone() label="command"/>
+            </div>
             {(!e.output.is_empty())
                 .then(|| {
                     view! {

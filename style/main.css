@@ -1176,9 +1176,11 @@
     border-left: 2px solid var(--color-ground);
   }
 
+  /* Four across when there is room, two by two in a narrow card: a cell is
+     never so narrow that "Not started" is cut off. */
   .meter-legend {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
     gap: var(--space-2);
     font-size: var(--text-sm);
     color: var(--color-ink-muted);
@@ -1254,7 +1256,8 @@
   }
 
   /* Detail pages: main column plus a 280px aside of facts and actions (the
-     GitHub issue-sidebar pattern). Below 1024px the aside stacks on top. */
+     GitHub issue-sidebar pattern). At 1024px and below it is one column: facts,
+     then the main column, then the actions. */
   .detail-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 280px;
@@ -2047,11 +2050,23 @@
       gap: var(--space-6);
     }
 
+    /* One column: the facts stay on top, then the write-up and evidence, then
+       the panels that change the finding (assets, assignee, retest, delete).
+       The aside itself steps out of the way so its parts can be ordered
+       around the main column. */
     .detail-aside {
+      display: contents;
+    }
+
+    .detail-aside > .meta-list {
       order: -1;
     }
 
-    /* Stacked above the main column, metadata reads as a compact grid panel rather than a tall list. */
+    .detail-aside > :not(.meta-list) {
+      order: 1;
+    }
+
+    /* On top, metadata reads as a compact grid panel rather than a tall list. */
     .detail-aside .meta-list {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
@@ -3361,8 +3376,11 @@
   .findings-table .col-severity { width: 8rem; }
   .findings-table .col-cvss { width: 5rem; }
   .findings-table .col-fix { width: 8.5rem; }
-  .findings-table .col-target { width: 28%; }
-  .findings-table .col-evidence { width: 10rem; }
+  /* The title takes every pixel the other columns do not need; without this
+     the browser shares spare width out among all seven. */
+  .findings-table .col-title { width: 100%; }
+  .findings-table .col-target { width: 1%; }
+  .findings-table .col-evidence { width: 6rem; }
   .findings-table .col-updated { width: 10.5rem; }
 
   .finding-title-cell a {
@@ -4224,7 +4242,7 @@
 
   .library-table .col-severity { width: 8rem; }
   .library-table .col-cvss { width: 7.5rem; }
-  .findings-table .col-cvss { width: 7.5rem; }
+  .findings-table .col-cvss { width: 6.5rem; }
 
   .library-editor {
     margin-top: var(--space-8);
@@ -4269,6 +4287,23 @@
   @media (max-width: 1100px) {
     .findings-table .cell-clip {
       max-width: 12rem;
+    }
+
+    /* Seven columns in a narrow window: tighter cells keep the table inside
+       its panel instead of scrolling sideways. */
+    .findings-table th,
+    .findings-table td {
+      padding-inline: 10px;
+    }
+  }
+
+  /* Between the phone layout and a full-width window there is no room for
+     seven columns. "Updated" goes: the sort menu still orders by it, and the
+     finding's own page shows it. */
+  @media (min-width: 768px) and (max-width: 1100px) {
+    .findings-table .col-updated,
+    .findings-table .cell-updated {
+      display: none;
     }
   }
 
@@ -5204,6 +5239,35 @@
     overflow: auto;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .oplog-command-row {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .oplog-command-row > .oplog-command {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .oplog-command-row > .copy-button {
+    flex: none;
+    margin: 0;
+  }
+
+  /* The summary is a flex row, which drops the browser's own triangle; this
+     one shows that the output opens. */
+  .oplog-output > summary::before {
+    content: "\25B8";
+    width: 1ch;
+    color: var(--color-ink-muted);
+  }
+
+  .oplog-output[open] > summary::before {
+    content: "\25BE";
   }
 
   .oplog-output > summary {
@@ -6357,37 +6421,9 @@
   }
 }
 
-/* scope */
+/* scope: the page itself is styled with utilities in pages/scope.rs. */
 @layer components {
-  .scope-section {
-    margin-block-end: 2rem;
-  }
-
-  .scope-list li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
-    padding-block: 0.375rem;
-  }
-
-  .scope-list .scope-value {
-    overflow-wrap: anywhere;
-  }
-
-  .scope-add {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: end;
-    gap: 0.5rem;
-    margin-block-start: 0.5rem;
-  }
-
-  .scope-rules {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
+  /* The out-of-scope chip after a finding's title in the findings table. */
   .finding-title-cell .scope-flag {
     margin-inline-start: 0.5rem;
   }

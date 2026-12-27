@@ -407,10 +407,12 @@ struct RadarAxis {
 }
 
 fn short_axis_label(label: &str) -> String {
-    if label.chars().count() <= 16 {
+    // Long enough for the built-in category names ("Information gathering",
+    // "Session management"); the legend beside the chart has every name in full.
+    if label.chars().count() <= 22 {
         label.to_owned()
     } else {
-        let mut s: String = label.chars().take(15).collect();
+        let mut s: String = label.chars().take(21).collect();
         s.push('…');
         s
     }

@@ -572,7 +572,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                 "Score"
                                                             </button>
                                                         </th>
-                                                        <th scope="col">"Finding"</th>
+                                                        <th scope="col" class="col-title">"Finding"</th>
                                                         <th scope="col" class="col-fix">"Status"</th>
                                                         <th scope="col" class="col-target">"Target"</th>
                                                         <th scope="col" class="num col-evidence">"Evidence"</th>
