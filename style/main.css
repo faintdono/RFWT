@@ -824,21 +824,6 @@
 
   /* Tags: status and role ------------------------------------------------- */
 
-  .tag {
-    display: inline-block;
-    padding: 1px 7px;
-    border: 1px solid var(--color-rule);
-    border-radius: var(--radius);
-    font: 500 var(--text-sm) / 1.5 var(--font-ui);
-    color: var(--color-ink-muted);
-    white-space: nowrap;
-  }
-
-  .tag[data-status="active"] {
-    color: var(--color-ink);
-    border-color: var(--color-control-edge);
-  }
-
   /* Severity pill: hue plus weight plus a dot. Critical is filled, high,
      medium and low are tinted with an edge in their hue, info stays neutral. */
   .sev-pill {
@@ -870,85 +855,12 @@
     background: var(--color-sev-info);
   }
 
-  /* State chips. Each state has a cue beyond its colour: warn is dashed,
-     danger is bold, neutral has no fill. */
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 1px var(--space-2);
-    border: 1px solid var(--color-rule);
-    border-radius: var(--radius);
-    color: var(--color-ink-muted);
-    font: 500 var(--text-sm) / 18px var(--font-ui);
-    white-space: nowrap;
-  }
-
-  .chip .num {
-    font-family: var(--font-data);
-    font-weight: 600;
-  }
-
-  .chip.neutral {
-    border-color: var(--color-control-edge);
-  }
-
-  .chip.warn {
-    border: 1px dashed color-mix(in srgb, var(--color-warn) 60%, transparent);
-    background: var(--color-warn-soft);
-    color: var(--color-warn);
-  }
-
-  .chip.ok {
-    border-color: color-mix(in srgb, var(--color-ok) 45%, transparent);
-    background: var(--color-ok-soft);
-    color: var(--color-ok);
-  }
-
-  .chip.danger {
-    border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
-    background: var(--color-danger-soft);
-    color: var(--color-danger);
-    font-weight: 600;
-  }
-
-  .chip.action {
-    border-color: color-mix(in srgb, var(--color-action) 45%, transparent);
-    background: var(--color-action-soft);
-    color: var(--color-action);
-  }
-
   /* Filter chips are buttons (aria-pressed): pill shape, full-size target. */
   .filter-chips {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-2);
     margin-bottom: var(--space-6);
-  }
-
-  button.chip {
-    min-height: var(--control-h);
-    padding: var(--space-1) var(--space-3);
-    border-color: var(--color-control-edge);
-    border-radius: var(--radius-pill);
-    background: none;
-    font-size: var(--text-base);
-    cursor: pointer;
-  }
-
-  button.chip:hover {
-    color: var(--color-ink);
-    border-color: var(--color-ink-muted);
-  }
-
-  button.chip:active {
-    transform: scale(0.98);
-  }
-
-  button.chip[aria-pressed="true"] {
-    border-color: var(--color-action);
-    background: var(--color-action-soft);
-    color: var(--color-ink);
   }
 
   /* Avatar initials: round for people, square for groups. Decorative; the
@@ -1459,20 +1371,6 @@
     color: var(--color-ink-muted);
   }
 
-  .code {
-    margin: 0;
-    max-width: 100%;
-    overflow-x: auto;
-    padding: 14px var(--space-4);
-    background: var(--color-ground);
-    border: 1px solid var(--color-rule);
-    border-radius: var(--radius);
-    font: var(--text-base) / 1.6 var(--font-data);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    tab-size: 4;
-  }
-
   /* Inside a viewer the well runs edge to edge between head and foot. */
   .viewer > .code {
     border: 0;
@@ -1752,26 +1650,6 @@
     margin-top: var(--space-2);
   }
 
-  .empty {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-2);
-    padding: var(--space-7);
-    border: 1px dashed var(--color-rule);
-    border-radius: var(--radius);
-  }
-
-  .empty p {
-    max-width: 60ch;
-  }
-
-  /* The way out of an empty, not-found or no-access page: a full-size target. */
-  .empty > a {
-    display: inline-block;
-    padding-block: var(--space-1);
-  }
-
   .section {
     display: flex;
     flex-direction: column;
@@ -1799,26 +1677,8 @@
     flex: 0 0 auto;
   }
 
-  /* Buttons. One shape for every action; colour carries intent. */
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    max-width: 100%;
-    min-height: var(--control-h);
-    padding: 0 var(--space-3);
-    border: 1px solid var(--color-control-edge);
-    border-radius: var(--radius);
-    background: var(--color-raised);
-    color: var(--color-ink);
-    font: 500 var(--text-base) / 1.25 var(--font-ui);
-    white-space: nowrap;
-    text-decoration: none;
-    cursor: pointer;
-    user-select: none;
-    touch-action: manipulation;
-  }
+  /* Buttons: the base `.btn`, its states and variants are in tailwind.css.
+     The rules here are buttons in a particular place. */
 
   /* Dynamic names and narrow side/sync buttons wrap rather than overflowing. */
   .confirm-body .btn,
@@ -1829,81 +1689,6 @@
     text-align: center;
     padding-block: 5px;
     overflow-wrap: anywhere;
-  }
-
-  .btn:hover {
-    border-color: var(--color-ink-muted);
-    background: color-mix(in srgb, var(--color-raised) 88%, var(--color-ink));
-  }
-
-  .btn:active {
-    transform: scale(0.98);
-  }
-
-  .btn:disabled,
-  .btn[aria-disabled="true"] {
-    opacity: 0.55;
-    cursor: not-allowed;
-    transform: none;
-  }
-
-  /* Submitting: the label already says "Saving…"; the cursor agrees. */
-  .btn[aria-busy="true"] {
-    cursor: progress;
-  }
-
-  .btn.primary {
-    border-color: var(--color-action);
-    background: var(--color-action);
-    color: var(--color-on-action);
-    font-weight: 600;
-  }
-
-  .btn.primary:hover {
-    background: color-mix(in srgb, var(--color-action) 86%, var(--color-ink));
-  }
-
-  .btn.danger {
-    border-color: var(--color-danger);
-    background: var(--color-danger);
-    color: var(--color-ground);
-    font-weight: 600;
-  }
-
-  .btn.danger:hover {
-    background: color-mix(in srgb, var(--color-danger) 86%, var(--color-ink));
-  }
-
-  .btn.danger-quiet {
-    border-color: currentColor;
-    background: transparent;
-    color: var(--color-danger);
-  }
-
-  .btn.danger-quiet:hover {
-    background: var(--color-danger-soft);
-  }
-
-  .btn.small {
-    min-height: var(--control-h-small);
-    padding: 0 10px;
-    font-size: var(--text-sm);
-  }
-
-  /* Toggle filters: a button with aria-pressed reads as selected when on. */
-  .btn[aria-pressed="true"] {
-    border-color: var(--color-action);
-    background: var(--color-action-soft);
-    color: var(--color-ink);
-  }
-
-  summary.btn {
-    width: fit-content;
-    list-style: none;
-  }
-
-  summary.btn::-webkit-details-marker {
-    display: none;
   }
 
   /* A button that reads as a link, for actions inside a sentence or a help line. */
@@ -1936,130 +1721,13 @@
     width: 100%;
   }
 
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .field.wide {
-    grid-column: 1 / -1;
-  }
+  /* Form fields: `.field`, its label and controls are in tailwind.css. The
+     rules here are fields in a particular place. */
 
   .field-row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-4);
-  }
-
-  .field > label {
-    font-size: var(--text-base);
-    font-weight: 500;
-  }
-
-  .field input:not([type="checkbox"], [type="radio"]),
-  .field select,
-  .field textarea {
-    width: 100%;
-    max-width: 100%;
-    min-height: var(--control-h);
-    padding: 5px 10px;
-    border: 1px solid var(--color-control-edge);
-    border-radius: var(--radius);
-    background: var(--color-ground);
-    color: var(--color-ink);
-    font: inherit;
-    text-overflow: ellipsis;
-  }
-
-  .field input:not([type="checkbox"], [type="radio"]):hover,
-  .field select:hover,
-  .field textarea:hover {
-    border-color: var(--color-ink-muted);
-  }
-
-  .field [aria-invalid="true"] {
-    border-color: var(--color-danger);
-  }
-
-  .field :disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  .field textarea {
-    resize: vertical;
-    line-height: 1.5;
-  }
-
-  .field textarea.mono {
-    font: var(--text-base) / 1.6 var(--font-data);
-  }
-
-  .field input.mono {
-    font-family: var(--font-data);
-    font-size: var(--text-base);
-  }
-
-  .field input[type="file"] {
-    padding: 5px;
-    color: var(--color-ink-muted);
-  }
-
-  .field input[type="file"]::file-selector-button {
-    margin-right: var(--space-3);
-    padding: var(--space-1) var(--space-3);
-    border: 1px solid var(--color-control-edge);
-    border-radius: var(--radius);
-    background: var(--color-raised);
-    color: var(--color-ink);
-    font: 500 var(--text-base) / 1.25 var(--font-ui);
-    cursor: pointer;
-  }
-
-  .field input[type="file"]::file-selector-button:hover {
-    border-color: var(--color-ink-muted);
-  }
-
-  .field.checkbox {
-    flex-direction: row;
-    align-items: center;
-    gap: var(--space-2);
-    align-self: end;
-    padding-bottom: 7px;
-  }
-
-  .field.checkbox input {
-    width: 16px;
-    height: 16px;
-    margin: 0;
-  }
-
-  .help {
-    font-size: var(--text-sm);
-    color: var(--color-ink-muted);
-  }
-
-  .help.is-error {
-    color: var(--color-danger);
-  }
-
-  .form-error,
-  .form-ok {
-    padding: var(--space-2) var(--space-3);
-    border: 1px solid currentColor;
-    border-radius: var(--radius);
-    font-size: var(--text-base);
-  }
-
-  .form-error {
-    color: var(--color-danger);
-    background: var(--color-danger-soft);
-  }
-
-  .form-ok {
-    color: var(--color-ok);
   }
 
   /* Offline handoff: the field-copy note under the engagement bar, and the
@@ -2411,50 +2079,29 @@
       grid-template-columns: minmax(0, 1fr);
     }
 
-    .field.checkbox {
-      align-self: start;
-      padding-bottom: 0;
-    }
-
     .toolbar-search {
       flex: 1 1 14rem;
     }
   }
 
   @media (pointer: coarse) {
-    .btn,
-    .btn.small,
     .row-actions .btn,
     .row-actions summary.btn,
-    .field input:not([type="checkbox"], [type="radio"]),
-    .field select,
     .status-select,
     .toolbar-search,
     .toolbar-select,
     .tab,
-    button.chip,
     .segmented label,
     .sidebar nav a,
-    .field.checkbox,
     .wordmark,
     .data-table thead th button {
       min-height: 44px;
     }
 
-    .btn {
-      min-width: 44px;
-    }
-
-    .empty > a,
     .data-table tbody th a {
       display: inline-flex;
       align-items: center;
       min-height: 44px;
-    }
-
-    .field input[type="file"]::file-selector-button {
-      min-height: 36px;
-      padding-block: 6px;
     }
 
     .segmented {
@@ -2467,11 +2114,6 @@
       display: flex;
       flex-direction: column;
       gap: var(--space-2);
-    }
-
-    .field.checkbox input {
-      width: 20px;
-      height: 20px;
     }
 
     .toolbar-search,
@@ -2492,12 +2134,6 @@
 
     .not-found-page {
       padding: var(--space-4);
-    }
-
-    .btn {
-      white-space: normal;
-      text-align: center;
-      padding-block: 5px;
     }
 
     .meter-legend {
@@ -2660,8 +2296,7 @@
 
     .panel > :not(summary),
     .panel-static,
-    .danger-zone,
-    .empty {
+    .danger-zone {
       padding: var(--space-4);
     }
 
@@ -2798,12 +2433,6 @@
 
   /* Compact phones: 2-column summary strip, full-width segmented pickers and user actions. */
   @media (max-width: 480px) {
-    .btn {
-      white-space: normal;
-      text-align: center;
-      padding-block: 5px;
-    }
-
     .summary-strip {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
