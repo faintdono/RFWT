@@ -353,7 +353,7 @@ pub fn CustomizationPage() -> impl IntoView {
                                             <th scope="col">"Key"</th>
                                             <th scope="col">"Type"</th>
                                             <th scope="col">"Required"</th>
-                                            <th scope="col"><span class="visually-hidden">"Actions"</span></th>
+                                            <th scope="col"><span class="sr-only">"Actions"</span></th>
                                         </tr>
                                     </thead>
                                     <tbody>

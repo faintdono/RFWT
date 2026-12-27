@@ -221,7 +221,7 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                         <th scope="col">"Checklist"</th>
                                                         <th scope="col">"Engagement type"</th>
                                                         <th scope="col" class="num">"Items"</th>
-                                                        <th scope="col"><span class="visually-hidden">"Actions"</span></th>
+                                                        <th scope="col"><span class="sr-only">"Actions"</span></th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
@@ -484,7 +484,7 @@ fn Builder(
                                     <th scope="col">"Ref"</th>
                                     <th scope="col">"Category"</th>
                                     <th scope="col">"Title"</th>
-                                    <th scope="col"><span class="visually-hidden">"Remove"</span></th>
+                                    <th scope="col"><span class="sr-only">"Remove"</span></th>
                                 </tr>
                             </thead>
                             <tbody>

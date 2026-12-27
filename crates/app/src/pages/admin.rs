@@ -113,7 +113,7 @@ pub fn UsersPage() -> impl IntoView {
                                             <th scope="col">"Status"</th>
                                             <th scope="col">"Created"</th>
                                             <th scope="col">
-                                                <span class="visually-hidden">"Actions"</span>
+                                                <span class="sr-only">"Actions"</span>
                                             </th>
                                         </tr>
                                     </thead>

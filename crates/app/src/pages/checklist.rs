@@ -347,7 +347,7 @@ pub fn ChecklistPage() -> impl IntoView {
                                                                             <span class="check-group-name">{category}</span>
                                                                             <span class="check-group-count num">
                                                                                 {format!("{group_tested}/{group_total}")}
-                                                                                <span class="visually-hidden">" tested"</span>
+                                                                                <span class="sr-only">" tested"</span>
                                                                             </span>
                                                                         </h2>
                                                                         <ul class="plain check-list">
@@ -531,7 +531,7 @@ fn ChecklistTabs(
                                 <span class="tab-name">{name}</span>
                                 <span class="tab-count mono">
                                     {format!("{tested}/{total}")}
-                                    <span class="visually-hidden">" tested"</span>
+                                    <span class="sr-only">" tested"</span>
                                 </span>
                             </button>
                         }
@@ -691,7 +691,7 @@ fn CheckRow(
                 </span>
                 {if role.can_contribute() {
                     view! {
-                        <label class="visually-hidden" for=select_id.clone()>
+                        <label class="sr-only" for=select_id.clone()>
                             "Status for " {item.item_ref.clone()}
                         </label>
                         <select
@@ -872,7 +872,7 @@ fn CheckDetail(
                             >
                                 <input type="hidden" name="id" value=eid/>
                                 <input type="hidden" name="item_id" value=item_id/>
-                                <label class="visually-hidden" for=note_id.clone()>"Testing note"</label>
+                                <label class="sr-only" for=note_id.clone()>"Testing note"</label>
                                 <textarea
                                     id=note_id.clone()
                                     name="note"
@@ -1101,7 +1101,7 @@ fn CheckDetail(
                                 >
                                     <input type="hidden" name="id" value=eid/>
                                     <input type="hidden" name="item_id" value=item_id/>
-                                    <label class="visually-hidden" for=comment_id.clone()>"New comment"</label>
+                                    <label class="sr-only" for=comment_id.clone()>"New comment"</label>
                                     <textarea
                                         id=comment_id.clone()
                                         name="body"

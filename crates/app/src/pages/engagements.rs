@@ -623,7 +623,7 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                     .then(|| {
                         view! {
                             <fieldset class="segmented radar-switch">
-                                <legend class="visually-hidden">"Radar metric mode"</legend>
+                                <legend class="sr-only">"Radar metric mode"</legend>
                                 <label>
                                     <input
                                         type="radio"

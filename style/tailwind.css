@@ -1,0 +1,86 @@
+/* Tailwind CSS v4, built by cargo-leptos and appended to main.css in
+   pkg/rfwt.css. Nothing is fetched at runtime: the output is plain CSS.
+
+   This file owns the role tokens (what a value is for). Their raw values, and
+   the light theme, are the world tokens in main.css. Markup uses the utilities
+   generated from these names: bg-panel, text-ink-muted, border-rule, text-sm,
+   rounded-base, max-md:hidden and so on.
+
+   Layer order is declared at the top of main.css: theme sits below the
+   hand-written layers, utilities above them, so a utility on an element wins
+   over the older component rule while pages are moved across. */
+
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+/* Class names are read from the Rust view code. */
+@source "../crates/app/src";
+@source "../crates/frontend/src";
+
+/* `static`: every token is written out, because main.css reads them too. */
+@theme static {
+  /* Only this project's tokens; none of Tailwind's default palette or scale. */
+  --color-*: initial;
+  --font-*: initial;
+  --text-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+  --breakpoint-*: initial;
+
+  --color-ground: var(--w-ground);
+  --color-panel: var(--w-panel);
+  --color-raised: var(--w-raised);
+  --color-rule: var(--w-hairline);
+  --color-control-edge: var(--w-control-edge);
+  --color-ink: var(--w-ink);
+  --color-ink-muted: var(--w-muted);
+  --color-action: var(--w-blue);
+  --color-on-action: var(--w-on-blue);
+  --color-action-soft: var(--w-blue-soft);
+  --color-focus: var(--w-blue);
+  --color-danger: var(--w-coral);
+  --color-danger-soft: var(--w-coral-soft);
+  --color-ok: var(--w-green);
+  --color-ok-soft: var(--w-green-soft);
+  --color-warn: var(--w-amber);
+  --color-warn-soft: var(--w-amber-soft);
+  --color-sev-critical: var(--w-red);
+  --color-on-critical: var(--w-on-red);
+  --color-sev-high: var(--w-sev-high);
+  --color-sev-rather-high: var(--w-sev-rather-high);
+  --color-sev-medium: var(--w-sev-medium);
+  --color-sev-rather-low: var(--w-sev-rather-low);
+  --color-sev-low: var(--w-sev-low);
+  /* Info gets no hue: its text is muted ink, its marks the control edge. */
+  --color-sev-info: var(--w-control-edge);
+
+  --font-ui: var(--w-font-sans);
+  --font-data: var(--w-font-mono);
+
+  /* Sizes grow on very wide screens; see the roles layer in main.css. */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 22px;
+
+  /* p-1 is 4px, p-2 8px, p-3 12px, p-4 16px, p-6 24px, p-8 32px, p-12 48px. */
+  --spacing: 4px;
+
+  --radius-mark: 2px;
+  --radius-base: 4px;
+  --radius-pill: 999px;
+
+  --shadow-float: var(--w-shadow);
+
+  /* The widths main.css already breaks at. max-md: is "narrower than 768px". */
+  --breakpoint-xs: 481px;
+  --breakpoint-sm: 641px;
+  --breakpoint-md: 768px;
+  --breakpoint-lg: 961px;
+  --breakpoint-xl: 1025px;
+  --breakpoint-2xl: 1101px;
+  --breakpoint-3xl: 1920px;
+  --breakpoint-4xl: 2560px;
+}

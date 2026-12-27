@@ -202,7 +202,7 @@ fn tokens_table(
                         <th scope="col">"Last used"</th>
                         <th scope="col">"Status"</th>
                         <th scope="col">
-                            <span class="visually-hidden">"Actions"</span>
+                            <span class="sr-only">"Actions"</span>
                         </th>
                     </tr>
                 </thead>

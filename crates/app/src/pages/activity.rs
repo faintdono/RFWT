@@ -204,7 +204,7 @@ pub fn ActivityPage() -> impl IntoView {
                                     <section class="activity-day" aria-labelledby=format!("activity-day-{day}")>
                                         <h2 class="activity-date mono" id=format!("activity-day-{day}")>
                                             {day.clone()}
-                                            <span class="visually-hidden">" UTC"</span>
+                                            <span class="sr-only">" UTC"</span>
                                         </h2>
                                         <ol class="plain activity-list">
                                             {entries

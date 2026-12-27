@@ -11,13 +11,18 @@
    (text 4.5:1, control edges 3:1) in both themes.
 
    Cascade layers set the order rules win in on purpose:
+   - theme:      Tailwind's tokens (style/tailwind.css): the colour, type and
+                 radius roles, also available as utilities.
    - world:      raw palette values per theme. Change the look here.
-   - roles:      what each value is for. Components use only these names.
+   - roles:      the remaining roles (sizes, spacing). Components use only
+                 role names.
    - base:       element defaults and browser-drawn surfaces.
    - components: the shared class contract (system design section 4).
-   - pages:      page-scoped partials, merged in by the integrator. */
+   - pages:      page-scoped partials, merged in by the integrator.
+   - utilities:  Tailwind utilities written in the markup. They win over the
+                 layers above, so markup can move to them one page at a time. */
 
-@layer world, roles, base, components, pages;
+@layer theme, world, roles, base, components, pages, utilities;
 
 /* World ------------------------------------------------------------------ */
 
@@ -102,40 +107,11 @@
 /* Roles ------------------------------------------------------------------ */
 
 @layer roles {
+  /* Colours, fonts, text sizes, radii and the float shadow are role tokens
+     declared in tailwind.css (@theme), which also turns them into utilities.
+     The rest of the roles, and the wide-screen sizes, stay here. */
   :root {
-    --color-ground: var(--w-ground);
-    --color-panel: var(--w-panel);
-    --color-raised: var(--w-raised);
-    --color-rule: var(--w-hairline);
-    --color-control-edge: var(--w-control-edge);
-    --color-ink: var(--w-ink);
-    --color-ink-muted: var(--w-muted);
-    --color-action: var(--w-blue);
-    --color-on-action: var(--w-on-blue);
-    --color-action-soft: var(--w-blue-soft);
-    --color-focus: var(--w-blue);
-    --color-danger: var(--w-coral);
-    --color-danger-soft: var(--w-coral-soft);
-    --color-ok: var(--w-green);
-    --color-ok-soft: var(--w-green-soft);
-    --color-warn: var(--w-amber);
-    --color-warn-soft: var(--w-amber-soft);
-    --color-sev-critical: var(--w-red);
-    --color-on-critical: var(--w-on-red);
-    --color-sev-high: var(--w-sev-high);
-    --color-sev-rather-high: var(--w-sev-rather-high);
-    --color-sev-medium: var(--w-sev-medium);
-    --color-sev-rather-low: var(--w-sev-rather-low);
-    --color-sev-low: var(--w-sev-low);
-    /* Info gets no hue: its text is muted ink, its marks the control edge. */
-    --color-sev-info: var(--w-control-edge);
-    --shadow-float: var(--w-shadow);
-
-    --font-ui: var(--w-font-sans);
-    --font-data: var(--w-font-mono);
-
-    --radius: 4px;
-    --radius-pill: 999px;
+    --radius: var(--radius-base);
 
     --space-1: 4px;
     --space-2: 8px;
@@ -145,13 +121,6 @@
     --space-6: 24px;
     --space-7: 32px;
     --space-8: 48px;
-
-    --text-xs: 11px;
-    --text-sm: 12px;
-    --text-base: 13px;
-    --text-md: 14px;
-    --text-lg: 16px;
-    --text-xl: 22px;
 
     --row-h: 40px;
     --control-h: 32px;
@@ -327,15 +296,6 @@
 
   .muted {
     color: var(--color-ink-muted);
-  }
-
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
   }
 
   .skip-link {

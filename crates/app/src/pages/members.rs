@@ -124,7 +124,7 @@ pub fn MembersPage() -> impl IntoView {
                                         <th scope="col">"Name"</th>
                                         <th scope="col">"Username"</th>
                                         <th scope="col">"Role"</th>
-                                        {manage.then(|| view! { <th scope="col"><span class="visually-hidden">"Actions"</span></th> })}
+                                        {manage.then(|| view! { <th scope="col"><span class="sr-only">"Actions"</span></th> })}
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -149,7 +149,7 @@ pub fn MembersPage() -> impl IntoView {
                                                     <td class="cell-role" data-label="Role">
                                                         {if manage {
                                                             view! {
-                                                                <label class="visually-hidden" for=select_id.clone()>
+                                                                <label class="sr-only" for=select_id.clone()>
                                                                     "Role for "
                                                                     {m.display_name.clone()}
                                                                 </label>

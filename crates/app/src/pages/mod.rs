@@ -121,7 +121,7 @@ pub fn Loading() -> impl IntoView {
             <span aria-hidden="true"></span>
             // A <p>, last, so the `.skeleton span` bar rules and their
             // nth-child widths never reach it.
-            <p class="visually-hidden">"Loading…"</p>
+            <p class="sr-only">"Loading…"</p>
         </div>
     }
 }

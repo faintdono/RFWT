@@ -128,7 +128,7 @@ pub fn LibraryPage() -> impl IntoView {
                                         <th scope="col" class="num col-cvss">"Score"</th>
                                         <th scope="col">"Entry"</th>
                                         <th scope="col">
-                                            <span class="visually-hidden">"Actions"</span>
+                                            <span class="sr-only">"Actions"</span>
                                         </th>
                                     </tr>
                                 </thead>

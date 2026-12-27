@@ -523,7 +523,7 @@ pub(super) fn FindingAssetsPanel(
                             <ActionForm action=link>
                                 <input type="hidden" name="id" value=engagement/>
                                 <input type="hidden" name="finding_id" value=finding/>
-                                <label class="visually-hidden" for="link-asset">"Asset to link"</label>
+                                <label class="sr-only" for="link-asset">"Asset to link"</label>
                                 <select id="link-asset" name="asset_id">
                                     {a
                                         .available

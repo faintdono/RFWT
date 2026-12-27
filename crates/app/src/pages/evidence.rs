@@ -188,7 +188,7 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
             <p class="help">
                 "Evidence is stored once per engagement. Linking it here keeps one copy, so the checklist and the finding always show the same proof."
             </p>
-            <label class="visually-hidden" for=search.clone()>"Filter evidence and log entries"</label>
+            <label class="sr-only" for=search.clone()>"Filter evidence and log entries"</label>
             <input
                 id=search
                 node_ref=filter_box

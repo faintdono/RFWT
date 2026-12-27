@@ -107,7 +107,7 @@ fn severity_rank(s: Severity) -> usize {
 pub(super) fn not_scored() -> impl IntoView {
     view! {
         <span aria-hidden="true">"\u{2014}"</span>
-        <span class="visually-hidden">"Not scored"</span>
+        <span class="sr-only">"Not scored"</span>
     }
 }
 
@@ -1055,7 +1055,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                     <div class="calc-head-title">
                         <span class="calc-label">"Risk & score calculator"</span>
                         <fieldset class="segmented calc-tabs">
-                            <legend class="visually-hidden">"Scoring calculator"</legend>
+                            <legend class="sr-only">"Scoring calculator"</legend>
                             {CalcMode::ALL
                                 .into_iter()
                                 .map(|m| {
@@ -1296,7 +1296,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                         <div class="owasp-level-switch">
                             <span class="calc-metric-label">"Select risk levels"</span>
                             <fieldset class="segmented">
-                                <legend class="visually-hidden">"OWASP risk level scale"</legend>
+                                <legend class="sr-only">"OWASP risk level scale"</legend>
                                 {OwaspScale::ALL
                                     .into_iter()
                                     .map(|sc| {
@@ -3245,7 +3245,7 @@ pub(super) fn AddEvidence(
         <div on:paste=on_paste on:drop=on_drop on:dragover=move |ev: leptos::ev::DragEvent| ev.prevent_default()>
         <div class="evidence-layout">
             <fieldset class="segmented evidence-types">
-                <legend class="visually-hidden">"Evidence type"</legend>
+                <legend class="sr-only">"Evidence type"</legend>
                 {EvidenceKind::ALL
                     .iter()
                     .map(|k| {
@@ -3360,7 +3360,7 @@ pub(super) fn AddEvidence(
                         <input
                             node_ref=file_input
                             id="up-file"
-                            class="visually-hidden"
+                            class="sr-only"
                             name="file"
                             type="file"
                             accept=move || (kind.get() != EvidenceKind::File).then_some("image/png,image/jpeg,image/gif,image/webp")
