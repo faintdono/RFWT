@@ -7021,6 +7021,8 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
+  }
+}
 
 /* live */
 @layer pages {
@@ -7052,6 +7054,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
+  }
+}
 
 /* redaction ---------------------------------------------------------------- */
 @layer pages {
@@ -7114,6 +7118,9 @@
   .redaction-compare .code {
     max-height: 18rem;
     overflow: auto;
+  }
+}
+
 /* taxonomy */
 @layer pages {
   .tax-chips,

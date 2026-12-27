@@ -431,17 +431,53 @@ fn AssetRow(
     }
 }
 
-/// The assets on a finding's page: the ones linked to it, the ones its
-/// target names, and a picker to link more.
-#[component]
-pub(super) fn FindingAssetsPanel(engagement: i64, finding: i64, can: bool) -> impl IntoView {
+/// What [`FindingAssetsPanel`] loads and changes.
+#[derive(Clone, Copy)]
+pub(super) struct FindingAssetsState {
+    link: ServerAction<LinkAsset>,
+    unlink: ServerAction<UnlinkAsset>,
+    data: Resource<Result<crate::model::FindingAssets, ServerFnError>>,
+}
+
+/// The assets of the finding in the address, loaded again when `reload`
+/// changes.
+///
+/// Call it from the page component, not from inside its `Suspend`: a resource
+/// made there gets a different id on the server and in the browser, and
+/// hydration fails.
+pub(super) fn use_finding_assets<R>(
+    id: Memo<Option<i64>>,
+    fid: Memo<Option<i64>>,
+    reload: impl Fn() -> R + Send + Sync + 'static,
+) -> FindingAssetsState
+where
+    R: PartialEq + Clone + Send + Sync + 'static,
+{
     let link = ServerAction::<LinkAsset>::new();
     let unlink = ServerAction::<UnlinkAsset>::new();
     let (linked, unlinked) = (ok_trigger(link), ok_trigger(unlink));
     let data = Resource::new(
-        move || (linked.get(), unlinked.get()),
-        move |_| get_finding_assets(engagement, finding),
+        move || (id.get(), fid.get(), linked.get(), unlinked.get(), reload()),
+        |(id, fid, ..)| async move {
+            with_id(id, |id| {
+                with_id(fid, move |fid| get_finding_assets(id, fid))
+            })
+            .await
+        },
     );
+    FindingAssetsState { link, unlink, data }
+}
+
+/// The assets on a finding's page: the ones linked to it, the ones its
+/// target names, and a picker to link more.
+#[component]
+pub(super) fn FindingAssetsPanel(
+    engagement: i64,
+    finding: i64,
+    can: bool,
+    state: FindingAssetsState,
+) -> impl IntoView {
+    let FindingAssetsState { link, unlink, data } = state;
     view! {
         <section class="section panel-static finding-assets" aria-labelledby="finding-assets-h">
             <h2 id="finding-assets-h">"Assets"</h2>

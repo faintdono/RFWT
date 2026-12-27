@@ -268,6 +268,38 @@ impl Assignments {
     }
 }
 
+/// What [`AssigneeField`] loads and changes.
+#[derive(Clone, Copy)]
+pub(super) struct AssigneeState {
+    set: ServerAction<SetAssignee>,
+    assignment: Resource<Result<Vec<FindingAssignment>, ServerFnError>>,
+    members: Resource<Result<Vec<Assignee>, ServerFnError>>,
+}
+
+/// The assignments of the engagement in the address and the people a finding
+/// can be assigned to (anyone who can read the engagement may list them).
+///
+/// Call it from the page component, not from inside its `Suspend`: a resource
+/// made there gets a different id on the server and in the browser, and
+/// hydration fails.
+pub(super) fn use_assignee(id: Memo<Option<i64>>, live: Live) -> AssigneeState {
+    let set = ServerAction::<SetAssignee>::new();
+    // Any outcome loads it again: a refused stale save shows the newer value.
+    let assignment = Resource::new(
+        move || (id.get(), live.tick.get(), set.version().get()),
+        |(id, ..)| with_id(id, list_assignments),
+    );
+    let members = Resource::new(
+        move || (id.get(), live.tick.get(), set.version().get()),
+        |(id, ..)| with_id(id, list_assignable),
+    );
+    AssigneeState {
+        set,
+        assignment,
+        members,
+    }
+}
+
 /// The assignee of a finding, with a form to change it for the PM.
 #[component]
 pub(super) fn AssigneeField(
@@ -275,24 +307,13 @@ pub(super) fn AssigneeField(
     finding: i64,
     /// Show the form (PM on the PM's RFWT).
     can_set: bool,
-    live: Live,
+    state: AssigneeState,
 ) -> impl IntoView {
-    let set = ServerAction::<SetAssignee>::new();
-    // Any outcome loads it again: a refused stale save shows the newer value.
-    let assignment = Resource::new(
-        move || (live.tick.get(), set.version().get()),
-        move |_| list_assignments(engagement),
-    );
-    let members = Resource::new(
-        move || (live.tick.get(), set.version().get()),
-        move |_| async move {
-            if can_set {
-                list_assignable(engagement).await
-            } else {
-                Ok(Vec::new())
-            }
-        },
-    );
+    let AssigneeState {
+        set,
+        assignment,
+        members,
+    } = state;
     view! {
         <section class="section panel-static finding-assignee" aria-labelledby="assignee-h">
             <h2 id="assignee-h">"Assignee"</h2>

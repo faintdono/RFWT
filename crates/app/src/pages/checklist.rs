@@ -13,7 +13,8 @@ use super::{
 use crate::{
     api::*,
     model::{
-        ChecklistEntry, CurrentUser, EvidenceOwner, FindingSummary, ItemStatus, Role, item_count,
+        ChecklistEntry, ChecklistTemplate, CurrentUser, EvidenceOwner, FindingSummary, ItemStatus,
+        Role, item_count,
     },
 };
 
@@ -57,6 +58,8 @@ pub fn ChecklistPage() -> impl IntoView {
     let add_comment = ServerAction::<AddChecklistComment>::new();
     let delete_comment = ServerAction::<DeleteChecklistComment>::new();
     let add_checklist = ServerAction::<AddChecklistToEngagement>::new();
+    // For the "Add a checklist" dialog. Made here, outside the `Suspend` below.
+    let templates = Resource::new(|| (), |_| list_checklist_templates());
     let remove_checklist = ServerAction::<RemoveChecklistFromEngagement>::new();
     let add_evidence = ServerAction::<AddTextEvidence>::new();
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
@@ -411,7 +414,7 @@ pub fn ChecklistPage() -> impl IntoView {
                         .then(|| {
                             view! {
                                 <Modal open=adding title="Add a checklist">
-                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen open=adding/>
+                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen open=adding templates=templates/>
                                 </Modal>
                             }
                         })}
@@ -1186,8 +1189,11 @@ fn AddChecklist(
     action: ServerAction<AddChecklistToEngagement>,
     chosen: RwSignal<Option<String>>,
     open: RwSignal<bool>,
+    /// Created by the page, not here: a resource made inside the page's
+    /// `Suspend` gets a different id on the server and in the browser, and
+    /// hydration fails.
+    templates: Resource<Result<Vec<ChecklistTemplate>, ServerFnError>>,
 ) -> impl IntoView {
-    let templates = Resource::new(|| (), |_| list_checklist_templates());
     let picker = NodeRef::<leptos::html::Select>::new();
     let submitted_here = RwSignal::new(false);
     let has_templates =

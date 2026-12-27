@@ -208,13 +208,17 @@ pub fn TaxonomyPicker(
 /// the ids it has. Remount it (as the form is) to start over.
 #[component]
 pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl IntoView {
+    // A new finding has no ids to load. Its form is part of the page the
+    // server sends, inside a `Suspend`, where a resource must not be made
+    // (the server and the browser would give it different ids).
+    let Some(fid) = finding_id else {
+        return view! { <FindingTaxonomyInner initial=Taxonomy::default() editing=false/> }
+            .into_any();
+    };
     let id = use_id("id");
     let current = Resource::new(
         move || id.get(),
         move |eid| async move {
-            let Some(fid) = finding_id else {
-                return Ok(Taxonomy::default());
-            };
             with_id(eid, get_taxonomy).await.map(|all| {
                 all.findings
                     .into_iter()
@@ -231,7 +235,7 @@ pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl 
                     .get()
                     .map(|loaded| match loaded {
                         Ok(initial) => {
-                            view! { <FindingTaxonomyInner initial=initial editing=finding_id.is_some()/> }
+                            view! { <FindingTaxonomyInner initial=initial editing=true/> }
                                 .into_any()
                         }
                         // No pickers and no ids sent: saving leaves the ids as they are.
@@ -248,6 +252,7 @@ pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl 
             }}
         </Suspense>
     }
+    .into_any()
 }
 
 #[component]
@@ -321,22 +326,38 @@ pub fn TaxonomyChips(
     })
 }
 
-/// The ids of one finding as chips, loaded on its own so the finding page
-/// shows a missing or failed lookup as nothing.
-#[component]
-pub fn FindingChips(finding_id: i64) -> impl IntoView {
-    let id = use_id("id");
-    let tags = Resource::new(
-        move || id.get(),
-        move |eid| async move {
+/// The ids of the finding in the address, loaded again when `reload` changes.
+/// A missing or failed lookup is no ids.
+///
+/// Call it from the page component, not from inside its `Suspend`: a resource
+/// made there gets a different id on the server and in the browser, and
+/// hydration fails.
+pub fn use_finding_tags<R>(
+    id: Memo<Option<i64>>,
+    fid: Memo<Option<i64>>,
+    reload: impl Fn() -> R + Send + Sync + 'static,
+) -> Resource<Taxonomy>
+where
+    R: PartialEq + Clone + Send + Sync + 'static,
+{
+    Resource::new(
+        move || (id.get(), fid.get(), reload()),
+        |(eid, fid, _)| async move {
             with_id(eid, get_taxonomy)
                 .await
                 .ok()
-                .and_then(|all| all.findings.into_iter().find(|(f, _)| *f == finding_id))
+                .and_then(|all| all.findings.into_iter().find(|(f, _)| Some(*f) == fid))
                 .map(|(_, t)| t)
                 .unwrap_or_default()
         },
-    );
+    )
+}
+
+/// The ids of one finding as chips, loaded on its own so the finding page
+/// shows a missing or failed lookup as nothing.
+#[component]
+pub fn FindingChips(tags: Resource<Taxonomy>) -> impl IntoView {
+    let id = use_id("id");
     view! {
         <Suspense fallback=|| ()>
             {move || {

@@ -2238,6 +2238,13 @@ pub fn FindingPage() -> impl IntoView {
     let ok_review = ok_trigger(review);
 
     let engagement = use_engagement();
+    // The panels inside the `Suspend` below load their own data. Their
+    // resources are made here, where the server and the browser make them in
+    // the same order.
+    let saved = move || (update.version().get(), live.tick());
+    let tags = super::taxonomy::use_finding_tags(id, fid, saved);
+    let assets = super::assets::use_finding_assets(id, fid, saved);
+    let assignee = super::live::use_assignee(id, live);
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let roe = Resource::new(
         move || (id.get(), fid.get(), update.version().get(), live.tick()),
@@ -2416,7 +2423,7 @@ pub fn FindingPage() -> impl IntoView {
                                 }}
                                 {super::scope::chip_for(&scope_flags, f.id)}
                             </p>
-                            <super::taxonomy::FindingChips finding_id=f.id/>
+                            <super::taxonomy::FindingChips tags=tags/>
                         </div>
                         {(can_edit || is_admin)
                                             .then(|| {
@@ -2691,14 +2698,14 @@ pub fn FindingPage() -> impl IntoView {
                                         }
                                     })}
                             </dl>
-                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit/> }.into_any()}
+                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit state=assets/> }.into_any()}
 
                             {view! {
                                 <super::live::AssigneeField
                                     engagement=eid
                                     finding=finding_id
                                     can_set=role.can_manage() && !field
-                                    live=live
+                                    state=assignee
                                 />
                             }.into_any()}
                             {can_edit.then(|| {
