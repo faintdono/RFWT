@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::{Avatar, form_status};
+use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::{ChangePassword, ConfirmTotp, DisableTotp, StartTotp, totp_status},
     model::CurrentUser,
@@ -21,10 +22,10 @@ pub fn AccountPage() -> impl IntoView {
 
     view! {
         <Title text="Your account | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Your account"</h1>
-                <p class="page-meta">
+                <p class=PAGE_META>
                     <span class="mono">{me.username.clone()}</span>
                     " · "
                     {if me.is_admin { "Administrator" } else { "User" }}

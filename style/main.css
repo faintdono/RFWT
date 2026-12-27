@@ -669,57 +669,6 @@
     border-style: dashed;
   }
 
-  /* Page header: title and meta line at left, actions at right. */
-  .page-header {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    margin-bottom: var(--space-5);
-  }
-
-  .page-header:has(> .page-actions),
-  .page-header.page-header-actions {
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: var(--space-3) var(--space-4);
-  }
-
-  .page-title,
-  .page-header-actions > div:first-child {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    min-width: 0;
-  }
-
-  .page-meta {
-    color: var(--color-ink-muted);
-    font-size: var(--text-base);
-    line-height: 20px;
-  }
-
-  /* Counts and timestamps in the meta line never break inside themselves. */
-  .page-meta .num,
-  .page-meta .mono {
-    white-space: nowrap;
-  }
-
-  .page-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  /* A page-header-actions header keeps its other blocks laid out in a column. */
-  .page-header-actions > div:not(:first-child, .page-actions) {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-
   .breadcrumb {
     margin-bottom: var(--space-2);
     font-size: var(--text-base);
@@ -2173,7 +2122,6 @@
 
   .panel form,
   .panel-static form,
-  .login form,
   .confirm-body form {
     display: flex;
     flex-direction: column;
@@ -2210,66 +2158,6 @@
 
   .confirm-body {
     margin-top: var(--space-3);
-  }
-
-  /* Sign-in page, outside the workspace layout: brand header over one panel. */
-  .login {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: stretch;
-    gap: var(--space-5);
-    width: 100%;
-    max-width: 26rem;
-    min-height: 100dvh;
-    margin: 0 auto;
-    padding:
-      max(var(--space-6), env(safe-area-inset-top))
-      max(var(--space-4), env(safe-area-inset-right))
-      clamp(var(--space-7), 10dvh, 6rem)
-      max(var(--space-4), env(safe-area-inset-left));
-  }
-
-  .login-header {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: var(--space-2);
-  }
-
-  .login .wordmark {
-    align-self: flex-start;
-    max-width: 100%;
-    min-width: 0;
-    padding-inline: 0;
-  }
-
-  .login-about {
-    color: var(--color-ink-muted);
-    font-size: var(--text-md);
-    line-height: 1.45;
-    max-width: 60ch;
-  }
-
-  .login-panel {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-5);
-    padding: var(--space-6);
-    border: 1px solid var(--color-rule);
-    border-radius: var(--radius);
-    background: var(--color-panel);
-  }
-
-  .login .page-header {
-    margin-bottom: 0;
-  }
-
-  .login form .field,
-  .login .form-error,
-  .login .form-ok,
-  .login .btn {
-    width: 100%;
   }
 
   /* Admin Customization: Company CI & custom engagement fields. */
@@ -2773,23 +2661,8 @@
     .panel > :not(summary),
     .panel-static,
     .danger-zone,
-    .empty,
-    .login-panel {
+    .empty {
       padding: var(--space-4);
-    }
-
-    .login .field input:not([type="checkbox"], [type="radio"]) {
-      font-size: 16px;
-    }
-
-    .page-header:has(> .page-actions),
-    .page-header.page-header-actions {
-      flex-direction: column;
-      align-items: flex-start;
-    }
-
-    .page-actions {
-      width: 100%;
     }
 
     .viewer-head {

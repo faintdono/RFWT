@@ -8,6 +8,7 @@ use super::{
     Avatar, ConfirmDelete, Loading, action_error, error_view, findings::ok_trigger, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::assets_api::get_asset_matches;
 use crate::scope_api::get_scope;
 use crate::{
@@ -159,10 +160,10 @@ pub fn OplogPage() -> impl IntoView {
                                 let list = StoredValue::new(list);
                                 view! {
                                     <Title text=format!("Operation log | {ename} | RFWT")/>
-                                    <header class="page-header">
-                                        <div class="page-title">
+                                    <header class=PAGE_HEADER>
+                                        <div class=PAGE_TITLE>
                                             <h1>"Operation log"</h1>
-                                            <p class="page-meta">
+                                            <p class=PAGE_META>
                                                 <span class="num">{total}</span>
                                                 {if total == 1 { " entry" } else { " entries" }}
                                                 " · times in UTC"
@@ -171,7 +172,7 @@ pub fn OplogPage() -> impl IntoView {
                                         {(!empty || can_log)
                                             .then(|| {
                                                 view! {
-                                                    <div class="page-actions">
+                                                    <div class=PAGE_ACTIONS>
                                                         {(!empty)
                                                             .then(|| {
                                                                 view! {

@@ -17,6 +17,10 @@
 @source "../crates/app/src";
 @source "../crates/frontend/src";
 
+/* `with-actions:` applies when the element has a PAGE_ACTIONS block as a
+   direct child (pages/mod.rs). */
+@custom-variant with-actions (&:has(> .page-actions));
+
 /* `static`: every token is written out, because main.css reads them too. */
 @theme static {
   /* Only this project's tokens; none of Tailwind's default palette or scale. */

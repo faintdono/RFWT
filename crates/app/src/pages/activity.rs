@@ -7,6 +7,7 @@ use super::{
     Avatar, ConfirmDelete, Loading, action_error, err_text, error_view, form_status, ok_version,
     use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::{PurgeDeleted, RestoreDeleted, list_activity, list_deleted},
     model::{ActivityEntry, DeletedItem},
@@ -126,17 +127,17 @@ pub fn ActivityPage() -> impl IntoView {
                 };
                 view! {
                     <Title text=format!("Activity | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Activity"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{total_loaded}</span>
                                 {move || if total_loaded() == 1 { " entry" } else { " entries" }}
                                 {move || if more.get() { " loaded" } else { "" }}
                                 " · times in UTC · append-only: entries can't be edited or deleted"
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             <a class="btn" href=format!("/engagements/{eid}/activity/csv") download="">
                                 "Download CSV"
                             </a>

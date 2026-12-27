@@ -9,6 +9,7 @@ use super::{
     picker::{PeoplePicker, SearchScope},
     use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{CurrentUser, PackageRecord, Role, SearchHit, people_count},
@@ -78,10 +79,10 @@ pub fn MembersPage() -> impl IntoView {
                     let member_total = members.len();
                     view! {
                         <Title text=format!("Team | {} | RFWT", e.name)/>
-                        <header class="page-header">
-                            <div class="page-title">
+                        <header class=PAGE_HEADER>
+                            <div class=PAGE_TITLE>
                                 <h1>"Team and roles"</h1>
-                                <p class="page-meta">
+                                <p class=PAGE_META>
                                     <span class="num">{member_total}</span>
                                     {if member_total == 1 { " member" } else { " members" }}
                                 </p>
@@ -89,7 +90,7 @@ pub fn MembersPage() -> impl IntoView {
                             {manage
                                 .then(|| {
                                     view! {
-                                        <div class="page-actions">
+                                        <div class=PAGE_ACTIONS>
                                             <button
                                                 type="button"
                                                 class="btn primary"

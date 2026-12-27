@@ -8,6 +8,7 @@ use super::{
     modal::Modal,
     ok_version,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{api::*, model::FindingTemplate};
 
 /// Administrators keep the approved write-ups that findings start from.
@@ -63,10 +64,10 @@ pub fn LibraryPage() -> impl IntoView {
 
     view! {
         <Title text="Finding library | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Finding library"</h1>
-                <p class="page-meta">
+                <p class=PAGE_META>
                     <Transition fallback=|| ()>
                         {move || Suspend::new(async move {
                             entries
@@ -84,7 +85,7 @@ pub fn LibraryPage() -> impl IntoView {
                     </Transition>
                 </p>
             </div>
-            <div class="page-actions">
+            <div class=PAGE_ACTIONS>
                 <button
                     type="button"
                     class="btn primary"

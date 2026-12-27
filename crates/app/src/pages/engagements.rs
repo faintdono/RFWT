@@ -7,6 +7,7 @@ use super::{
     Avatar, EngagementContext, Loading, ProgressMeter, RoleTag, SeverityStrip, StatusTag,
     error_view, form_status, modal::Modal, ok_version, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
@@ -35,8 +36,8 @@ pub fn EngagementsPage() -> impl IntoView {
 
     view! {
         <Title text="Engagements | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Engagements"</h1>
                 // Counts arrive with the list; the title shows at once.
                 <Suspense fallback=|| ()>
@@ -51,7 +52,7 @@ pub fn EngagementsPage() -> impl IntoView {
                                     .filter(|e| e.status == EngagementStatus::Active)
                                     .count();
                                 view! {
-                                    <p class="page-meta">
+                                    <p class=PAGE_META>
                                         <span class="num">{total}</span>
                                         {if total == 1 { " engagement" } else { " engagements" }}
                                         " · "
@@ -66,7 +67,7 @@ pub fn EngagementsPage() -> impl IntoView {
             </div>
             {is_admin.then(|| {
                 view! {
-                    <div class="page-actions">
+                    <div class=PAGE_ACTIONS>
                         <button
                             type="button"
                             class="btn primary"
@@ -899,10 +900,10 @@ pub fn OverviewPage() -> impl IntoView {
                     let id = e.id;
                     view! {
                         <Title text=format!("{} | RFWT", e.name)/>
-                        <header class="page-header">
-                            <div class="page-title">
+                        <header class=PAGE_HEADER>
+                            <div class=PAGE_TITLE>
                                 <h1>"Overview"</h1>
-                                <p class="page-meta">
+                                <p class=PAGE_META>
                                     <span class="num">{finding_total}</span>
                                     {if finding_total == 1 { " finding" } else { " findings" }}
                                     " · "
@@ -914,7 +915,7 @@ pub fn OverviewPage() -> impl IntoView {
                                     {if member_total == 1 { " team member" } else { " team members" }}
                                 </p>
                             </div>
-                            <div class="page-actions">
+                            <div class=PAGE_ACTIONS>
                                 <a class="btn" href=format!("/engagements/{id}/checklist")>
                                     "Open checklist"
                                 </a>

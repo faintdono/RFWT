@@ -6,6 +6,7 @@ use leptos_meta::Title;
 use super::{
     Loading, error_view, findings::ok_trigger, form_status, use_engagement, use_id, with_id,
 };
+use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     model::{EngagementStatus, ScopeEntry, ScopeFlag, ScopeSection, ScopeVerdict},
     scope_api::{AddScopeEntry, RemoveScopeEntry, SaveScopeRules, get_scope},
@@ -107,10 +108,10 @@ pub fn ScopePage() -> impl IntoView {
                 let rules = roe.rules;
                 view! {
                     <Title text=format!("Scope | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Scope"</h1>
-                            <p class="page-meta">"Scope and rules of engagement"</p>
+                            <p class=PAGE_META>"Scope and rules of engagement"</p>
                         </div>
                     </header>
                     {form_status(remove.value(), None)}

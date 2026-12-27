@@ -10,6 +10,7 @@ use super::{
     ConfirmDelete, Loading, SeverityTag, action_error, error_view, findings::ok_trigger,
     form_status, modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     assets_api::{
         AddAsset, CreateAssetsFromTargets, DeleteAsset, LinkAsset, UnlinkAsset, UpdateAsset,
@@ -122,10 +123,10 @@ pub fn AssetsPage() -> impl IntoView {
                 let out = list.iter().filter(|a| a.scope == AssetScope::Out).count();
                 view! {
                     <Title text=format!("Assets | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Assets"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{list.len()}</span>
                                 {if list.len() == 1 { " asset" } else { " assets" }}
                                 {(out > 0).then(|| view! {
@@ -135,7 +136,7 @@ pub fn AssetsPage() -> impl IntoView {
                                 })}
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             {can.then(|| view! {
                                 <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| picking.set(true)>
                                     "Create from targets"

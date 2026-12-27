@@ -7,6 +7,7 @@ use super::{
     ConfirmDelete, Loading, action_error, error_view, form_status, modal::Modal, ok_version,
     use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::{AddCleanupItem, DeleteCleanupItem, SetCleanupStatus, list_cleanup},
     model::{CleanupItem, CleanupKind, CleanupStatus},
@@ -58,17 +59,17 @@ pub fn CleanupPage() -> impl IntoView {
                 let present = list.iter().filter(|i| i.status == CleanupStatus::Present).count();
                 view! {
                     <Title text=format!("Cleanup | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Cleanup"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{present}</span>
                                 " still on targets · "
                                 <span class="num">{list.len()}</span>
                                 " recorded"
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             {can.then(|| view! {
                                 <button type="button" class="btn primary" aria-haspopup="dialog" on:click=move |_| adding.set(true)>
                                     "Add item"

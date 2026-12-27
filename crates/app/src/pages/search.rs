@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::err_text;
+use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::search_workspace,
     model::{SEARCH_MAX_CHARS, SEARCH_MIN_CHARS, SearchKind, SearchResults, WorkspaceHit},
@@ -35,10 +36,10 @@ pub fn SearchPage() -> impl IntoView {
 
     view! {
         <Title text="Search | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Search"</h1>
-                <p class="page-meta">
+                <p class=PAGE_META>
                     "Findings, evidence, operation logs, checklist notes and cleanup lists of your engagements."
                 </p>
             </div>

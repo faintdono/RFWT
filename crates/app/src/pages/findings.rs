@@ -9,6 +9,7 @@ use super::{
     ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::scope_api::get_scope;
 use crate::{
     api::*,
@@ -385,10 +386,10 @@ pub fn FindingsPage() -> impl IntoView {
                 });
                 view! {
                     <Title text=format!("Findings | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Findings"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{total}</span>
                                 {if total == 1 { " finding" } else { " findings" }}
                                 " · "
@@ -409,7 +410,7 @@ pub fn FindingsPage() -> impl IntoView {
                         {can_contribute
                             .then(|| {
                                 view! {
-                                    <div class="page-actions">
+                                    <div class=PAGE_ACTIONS>
                                         <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| importing.set(true)>
                                             "Import scan"
                                         </button>
@@ -2409,13 +2410,13 @@ pub fn FindingPage() -> impl IntoView {
                     // as one static type this page overflows rustc's query depth
                     // limit in the release build of rfwt-server.
                     {view! {
-                    <header class="page-header finding-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <div class="finding-title-row">
                                 <h1>{f.title.clone()}</h1>
                                 <SeverityTag severity=f.severity/>
                             </div>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 {if f.target.is_empty() {
                                     view! { <span>"No target recorded"</span> }.into_any()
                                 } else {
@@ -2428,7 +2429,7 @@ pub fn FindingPage() -> impl IntoView {
                         {(can_edit || is_admin)
                                             .then(|| {
                                 view! {
-                                    <div class="page-actions">
+                                    <div class=PAGE_ACTIONS>
                                         {can_edit
                                             .then(|| {
                                                 view! {

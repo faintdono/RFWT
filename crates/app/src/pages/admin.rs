@@ -7,6 +7,7 @@ use super::{
     ok_version,
     picker::{PeoplePicker, SearchScope},
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{CurrentUser, Group, SearchHit, people_count},
@@ -52,8 +53,8 @@ pub fn UsersPage() -> impl IntoView {
         // Transition keeps the header and table on screen while they refresh.
         <Transition fallback=move || {
             view! {
-                <header class="page-header">
-                    <div class="page-title">
+                <header class=PAGE_HEADER>
+                    <div class=PAGE_TITLE>
                         <h1>"Users"</h1>
                     </div>
                 </header>
@@ -68,10 +69,10 @@ pub fn UsersPage() -> impl IntoView {
                         let admins = users.iter().filter(|u| u.is_admin).count();
                         let disabled = users.iter().filter(|u| u.disabled).count();
                         view! {
-                            <header class="page-header">
-                                <div class="page-title">
+                            <header class=PAGE_HEADER>
+                                <div class=PAGE_TITLE>
                                     <h1>"Users"</h1>
-                                    <p class="page-meta">
+                                    <p class=PAGE_META>
                                         <span class="num">{total}</span>
                                         {if total == 1 { " user · " } else { " users · " }}
                                         <span class="num">{admins}</span>
@@ -86,7 +87,7 @@ pub fn UsersPage() -> impl IntoView {
                                             })}
                                     </p>
                                 </div>
-                                <div class="page-actions">
+                                <div class=PAGE_ACTIONS>
                                     <button
                                         type="button"
                                         class="btn primary"
@@ -415,8 +416,8 @@ pub fn GroupsPage() -> impl IntoView {
         // Transition keeps the groups on screen while they refresh after a change.
         <Transition fallback=move || {
             view! {
-                <header class="page-header">
-                    <div class="page-title">
+                <header class=PAGE_HEADER>
+                    <div class=PAGE_TITLE>
                         <h1>"Groups"</h1>
                     </div>
                 </header>
@@ -430,16 +431,16 @@ pub fn GroupsPage() -> impl IntoView {
                 };
                 let total = groups.len();
                 view! {
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Groups"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{total}</span>
                                 {if total == 1 { " group" } else { " groups" }}
                                 " · adding a group to an engagement copies its members at that moment"
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             <button
                                 type="button"
                                 class="btn primary"

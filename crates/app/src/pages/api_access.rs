@@ -4,6 +4,7 @@ use leptos_meta::Title;
 use super::{
     ConfirmDelete, Loading, action_error, error_view, form_status, modal::Modal, ok_version,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{ApiTokenSummary, CreatedApiToken, EngagementOption, TokenScope},
@@ -56,8 +57,8 @@ pub fn ApiPage() -> impl IntoView {
         <Title text="API | RFWT"/>
         <Transition fallback=move || {
             view! {
-                <header class="page-header">
-                    <div class="page-title">
+                <header class=PAGE_HEADER>
+                    <div class=PAGE_TITLE>
                         <h1>"API"</h1>
                     </div>
                 </header>
@@ -75,16 +76,16 @@ pub fn ApiPage() -> impl IntoView {
                     .count();
 
                 view! {
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"API"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{active_count}</span>
                                 {if active_count == 1 { " active token" } else { " active tokens" }}
                                 " · REST API (/api/v1) and MCP (/mcp)"
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             <button
                                 type="button"
                                 class="btn primary"
@@ -151,7 +152,7 @@ fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
             <p class="muted">
                 "Copy this bearer token now. Only its SHA-256 hash is stored, so it will not be shown again."
             </p>
-            <p class="page-meta">
+            <p class=PAGE_META>
                 {created.scope.label()} " · " {scope_target} " · " {expiry_text}
             </p>
             <pre class="code api-secret">{created.token}</pre>

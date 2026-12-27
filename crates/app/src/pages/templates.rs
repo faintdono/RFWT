@@ -6,6 +6,7 @@ use leptos::{html, prelude::*};
 use leptos_meta::Title;
 
 use super::{ConfirmDelete, Loading, action_error, err_text, error_view, ok_version};
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
@@ -151,12 +152,12 @@ pub fn ChecklistsPage() -> impl IntoView {
                                 Err(e) => error_view(e),
                                 Ok(list) if list.is_empty() => {
                                     view! {
-                                        <header class="page-header">
-                                            <div class="page-title">
+                                        <header class=PAGE_HEADER>
+                                            <div class=PAGE_TITLE>
                                                 <h1>"Checklists"</h1>
-                                                <p class="page-meta">"No checklists yet"</p>
+                                                <p class=PAGE_META>"No checklists yet"</p>
                                             </div>
-                                            <div class="page-actions">
+                                            <div class=PAGE_ACTIONS>
                                                 <button
                                                     type="button"
                                                     class="btn primary"
@@ -190,17 +191,17 @@ pub fn ChecklistsPage() -> impl IntoView {
                                     let list_total = list.len();
                                     let items_total: i64 = list.iter().map(|t| t.item_count).sum();
                                     view! {
-                                        <header class="page-header">
-                                            <div class="page-title">
+                                        <header class=PAGE_HEADER>
+                                            <div class=PAGE_TITLE>
                                                 <h1>"Checklists"</h1>
-                                                <p class="page-meta">
+                                                <p class=PAGE_META>
                                                     <span class="num">{list_total}</span>
                                                     {if list_total == 1 { " checklist · " } else { " checklists · " }}
                                                     <span class="num">{items_total}</span>
                                                     {if items_total == 1 { " item" } else { " items" }}
                                                 </p>
                                             </div>
-                                            <div class="page-actions">
+                                            <div class=PAGE_ACTIONS>
                                                 <button
                                                     type="button"
                                                     class="btn primary"
@@ -283,10 +284,10 @@ pub fn ChecklistsPage() -> impl IntoView {
                 }
             }
         >
-            <header class="page-header">
-                <div class="page-title">
+            <header class=PAGE_HEADER>
+                <div class=PAGE_TITLE>
                     <h1>"Checklists"</h1>
-                    <p class="page-meta">
+                    <p class=PAGE_META>
                         {move || match editing.get() {
                             Some(t) => format!("Editing {}", t.name),
                             None => "New checklist".to_owned(),

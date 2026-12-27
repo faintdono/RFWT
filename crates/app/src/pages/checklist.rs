@@ -10,6 +10,7 @@ use super::{
     modal::Modal,
     ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
@@ -228,13 +229,13 @@ pub fn ChecklistPage() -> impl IntoView {
 
                                 view! {
                                     <Title text=format!("Checklist | {ename} | RFWT")/>
-                                    <header class="page-header">
-                                        <div class="page-title">
+                                    <header class=PAGE_HEADER>
+                                        <div class=PAGE_TITLE>
                                             <h1>"Checklist"</h1>
                                             {(!items.is_empty())
                                                 .then(|| {
                                                     view! {
-                                                        <p class="page-meta">
+                                                        <p class=PAGE_META>
                                                             {(list_total > 1)
                                                                 .then(|| {
                                                                     view! {
@@ -253,7 +254,7 @@ pub fn ChecklistPage() -> impl IntoView {
                                         {(!items.is_empty() || role.can_manage())
                                             .then(|| {
                                                 view! {
-                                                    <div class="page-actions">
+                                                    <div class=PAGE_ACTIONS>
                                                         {(!items.is_empty())
                                                             .then(|| {
                                                                 view! {

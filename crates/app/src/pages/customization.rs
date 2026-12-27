@@ -8,6 +8,7 @@ use leptos_router::hooks::use_query_map;
 use super::{
     ConfirmDelete, Loading, action_error, error_view, form_status, modal::Modal, ok_version,
 };
+use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{BrandContext, api::*, model::EngagementFieldType};
 
 const STANDARD_FIELDS: &[(&str, &str, &str, &str)] = &[
@@ -106,10 +107,10 @@ pub fn CustomizationPage() -> impl IntoView {
 
     view! {
         <Title text="Customization | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Customization"</h1>
-                <p class="page-meta">
+                <p class=PAGE_META>
                     "Company CI branding and custom fields for engagements."
                 </p>
             </div>
