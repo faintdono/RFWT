@@ -46,9 +46,9 @@ Licenses of the CI actions and `cargo-leptos` are as GitHub reports them for eac
 | Component | Where | Shipped | License |
 |---|---|---|---|
 | SQLite (via `libsqlite3-sys`) | Server binary | Yes | Public domain |
-| `rust:1.99-bookworm` image | Docker build stage | No | Debian packages (various, including GPL) and Rust (MIT OR Apache-2.0) |
-| `debian:bookworm-slim` image | Docker runtime stage | Yes, in the image | Debian packages (various, including GPL and LGPL) |
-| `cargo-leptos 0.3.12` | Build tool | No | MIT |
+| `rust:1.99-trixie` image | Docker build stage | No | Debian packages (various, including GPL) and Rust (MIT OR Apache-2.0) |
+| `debian:trixie-slim` image | Docker runtime stage | Yes, in the image | Debian packages (various, including GPL and LGPL) |
+| `cargo-leptos 0.3.14` | Build tool | No | MIT |
 | `actions/checkout`, `actions/upload-artifact` | CI | No | MIT |
 | `Swatinem/rust-cache` | CI | No | LGPL-3.0 |
 | `dtolnay/rust-toolchain` | CI | No | MIT |
@@ -386,4 +386,4 @@ Licenses of the CI actions and `cargo-leptos` are as GitHub reports them for eac
 ## Obligations when distributing
 
 - MIT, BSD and Apache-2.0 require the copyright notices and license texts of these crates to be included with binaries or images you distribute. RFWT does not yet ship a NOTICE file; tools such as `cargo about` can generate one.
-- Distributing the Docker image also distributes the Debian packages in `debian:bookworm-slim`, including the source-offer obligations of their GPL and LGPL packages.
+- Distributing the Docker image also distributes the Debian packages in `debian:trixie-slim`, including the source-offer obligations of their GPL and LGPL packages.

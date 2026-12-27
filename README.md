@@ -78,11 +78,11 @@ The workspace has three crates:
 | `crates/frontend` | WASM entry point that hydrates the page in the browser |
 | `crates/server` | Axum server that renders pages, serves the WASM bundle and the REST/MCP endpoints |
 
-Prerequisites: Rust stable, the `wasm32-unknown-unknown` target and `cargo-leptos` (0.3.12, the version CI uses). On Windows you also need the Visual Studio C++ build tools.
+Prerequisites: Rust stable, the `wasm32-unknown-unknown` target and `cargo-leptos` (0.3.14, the version CI uses). On Windows you also need the Visual Studio C++ build tools.
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install --locked cargo-leptos --version 0.3.12
+cargo install --locked cargo-leptos --version 0.3.14
 cargo leptos watch          # dev server on http://127.0.0.1:3000 with live reload
 cargo leptos build --release
 ```

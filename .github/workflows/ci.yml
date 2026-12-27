@@ -45,7 +45,7 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           # Same version as local development, so CI builds the site the same way.
-          tool: cargo-leptos@0.3.12
+          tool: cargo-leptos@0.3.14
       - run: cargo fmt --all --check
       # Server (ssr) and browser (hydrate) are linted separately so their features don't unify.
       - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
@@ -73,7 +73,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
-          tool: cargo-leptos@0.3.12
+          tool: cargo-leptos@0.3.14
       # .gitattributes keeps LF; a CRLF checkout would change migration checksums.
       - name: Checkout has LF line endings
         run: "! git ls-files --eol | grep -E '^i/lf +w/crlf'"
@@ -127,7 +127,7 @@ jobs:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
-          tool: cargo-leptos@0.3.12
+          tool: cargo-leptos@0.3.14
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo leptos build --release
       # LEPTOS_OUTPUT_NAME is normally set by cargo-leptos; the page needs it to
@@ -171,21 +171,37 @@ jobs:
       - run: gh run download "$GITHUB_RUN_ID" --dir dist --pattern 'rfwt-server-*'
       - run: gh release create "$GITHUB_REF_NAME" dist/*/* LICENSE --draft --verify-tag --generate-notes
 
-  # Builds the server image the way docs/deployment.md says to, then checks that
-  # the container starts, serves the site and does not run as root. On demand
-  # only: the image build takes over half an hour.
+  # Builds the server image, checks that the container starts, serves the site
+  # and does not run as root, then publishes it to GHCR for version tags.
+  # Tags and on demand only: the image build takes a long time.
   image:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker compose config --quiet
-      - run: docker build --tag rfwt:ci .
+      - name: Log in to GHCR
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Layers are kept in the registry between runs, which needs the
+      # docker-container builder.
+      - name: Build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker buildx create --use
+          docker buildx build --load --tag rfwt:ci \
+            --cache-from "type=registry,ref=$image:buildcache" \
+            --cache-to "type=registry,ref=$image:buildcache,mode=max" .
       - name: Smoke test
         run: |
           docker run --detach --name rfwt --publish 127.0.0.1:3000:3000 \
-            --env RFWT_ADMIN_USERNAME=ci \
+            --env RFWT_ADMIN_USERNAME=ci-admin \
             --env RFWT_ADMIN_PASSWORD="$(openssl rand -hex 16)" rfwt:ci
           trap 'docker logs rfwt' EXIT
           curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors \
@@ -195,6 +211,13 @@ jobs:
           done
           test "$(docker exec rfwt id -u)" = 10001
           docker exec rfwt test -s /data/rfwt.db
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for tag in "$GITHUB_REF_NAME" latest; do
+            docker tag rfwt:ci "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
 
   audit:
     runs-on: ubuntu-latest
