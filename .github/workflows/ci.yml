@@ -53,6 +53,9 @@ jobs:
       - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
       - run: cargo leptos build --release
+        env:
+          # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
+          RUSTFLAGS: ""
 
   # Windows: tests on a Windows runner, then a standalone rfwt-server.exe (site
   # embedded, C runtime linked in) smoke-tested like the Linux binaries. Runs
@@ -80,6 +83,9 @@ jobs:
       - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
       - run: cargo leptos build --release
+        env:
+          # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
+          RUSTFLAGS: ""
       - name: Build standalone rfwt-server.exe with the site embedded
         env:
           LEPTOS_OUTPUT_NAME: rfwt
@@ -130,12 +136,17 @@ jobs:
           tool: cargo-leptos@0.3.14
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo leptos build --release
+        env:
+          # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
+          RUSTFLAGS: ""
       # LEPTOS_OUTPUT_NAME is normally set by cargo-leptos; the page needs it to
       # reference pkg/rfwt.js and pkg/rfwt.wasm.
       - name: Build static binary with the site embedded
         env:
           LEPTOS_OUTPUT_NAME: rfwt
           RFWT_EMBED_SITE: target/site
+          # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
+          RUSTFLAGS: ""
         run: cargo build -p rfwt-server --release --locked --target ${{ matrix.target }}
       - name: Smoke test and checksum
         run: |

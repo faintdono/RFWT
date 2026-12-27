@@ -11,6 +11,8 @@ target/
 .git/
 .claude/
 .impeccable/
+# Dev-only compiler flags; release images build without them.
+.cargo/config.toml
 .env
 **/*.pem
 **/*.key
