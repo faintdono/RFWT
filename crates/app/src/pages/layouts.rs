@@ -33,9 +33,10 @@ const BAR_SEP: &str = "h-4 w-px bg-control-edge opacity-60 max-2xl:hidden";
 /// is the shared `tag`, here uppercase with a neutral edge, dashed for the
 /// read-only role.
 const BAR_ROLE: &str = "ml-auto flex items-center gap-3 text-sm text-ink-muted [&_.tag]:border-control-edge [&_.tag]:px-2 [&_.tag]:py-0.5 [&_.tag]:text-xs [&_.tag]:leading-[16px] [&_.tag]:font-[600] [&_.tag]:tracking-[0.06em] [&_.tag]:text-ink [&_.tag]:uppercase data-[role=viewer]:[&_.tag]:border-dashed";
-/// The role sentence. Where the bar is narrow only screen readers get it;
-/// the pill carries it visually.
-const BAR_ROLE_SUMMARY: &str = "max-w-[44ch] text-right max-2xl:absolute max-2xl:h-px max-2xl:w-px max-2xl:overflow-hidden max-2xl:whitespace-nowrap max-2xl:[clip-path:inset(50%)]";
+/// The role sentence. Below 1500px, where it would push the role onto a
+/// second line of the bar, only screen readers get it; the pill carries it
+/// visually.
+const BAR_ROLE_SUMMARY: &str = "max-w-[44ch] text-right max-[1499px]:absolute max-[1499px]:h-px max-[1499px]:w-px max-[1499px]:overflow-hidden max-[1499px]:whitespace-nowrap max-[1499px]:[clip-path:inset(50%)]";
 /// The account block at the foot of the sidebar; a row at the end of the
 /// open menu on phones, and hidden there while the menu is closed
 /// (`group/sidebar` is the `<aside>` in lib.rs).

@@ -321,7 +321,7 @@
 
   /* Page content scales up to --content-max and centers on ultrawide/4K displays;
      the context bar spans edge-to-edge while matching the same inner bounds. */
-  .content > :where(:not(.context-bar, .engagement-bar)) {
+  .content > :where(:not(.context-bar)) {
     width: 100%;
     max-width: var(--content-max);
     margin-inline: auto;
@@ -734,16 +734,12 @@
 
   /* Row-level delete in tables: quiet until hovered or focused, like comments.
      The confirm step inside the dialog still shows the red button. */
-  .data-table .confirm > summary.btn,
   .data-table .row-actions .btn.danger-quiet {
     border-color: transparent;
     background: none;
     color: var(--color-ink-muted);
   }
 
-  .data-table .confirm > summary.btn:hover,
-  .data-table .confirm > summary.btn:focus-visible,
-  .data-table .confirm[open] > summary.btn,
   .data-table .row-actions .btn.danger-quiet:hover,
   .data-table .row-actions .btn.danger-quiet:focus-visible {
     border-color: currentColor;
@@ -762,22 +758,12 @@
     min-height: var(--row-h);
   }
 
-  /* Delete is a confirm toggle; match the small Edit and Export buttons. */
+  /* Row buttons are the small size, and so is a summary used as a button. */
   .row-actions .btn,
   .row-actions summary.btn {
     min-height: var(--control-h-small);
     padding: 0 10px;
     font-size: var(--text-sm);
-  }
-
-  .row-actions .confirm[open] {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-  }
-
-  .row-actions .confirm-body form {
-    align-items: flex-end;
   }
 
   /* Compact select inside rows and lists (checklist status, team role). */
@@ -840,6 +826,7 @@
 
   /* Checklist progress: percentage headline, stacked bar, 4-cell breakdown. */
   .meter-block {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     gap: var(--space-3);
@@ -880,14 +867,21 @@
     border-left: 2px solid var(--color-ground);
   }
 
-  /* Four across when there is room, two by two in a narrow card: a cell is
-     never so narrow that "Not started" is cut off. */
+  /* Two by two, or four across once the block itself has room for four:
+     never three and one, and a cell is never so narrow that "Not started"
+     is cut off. */
   .meter-legend {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-2);
     font-size: var(--text-sm);
     color: var(--color-ink-muted);
+  }
+
+  @container (min-width: 40rem) {
+    .meter-legend {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
   }
 
   .meter-legend li {
@@ -1287,8 +1281,6 @@
      The rules here are buttons in a particular place. */
 
   /* Dynamic names and narrow side/sync buttons wrap rather than overflowing. */
-  .confirm-body .btn,
-  .confirm-body .btn.small,
   .danger-zone .btn,
   .danger-zone .btn.small,
   .calc-sync-line .btn,
@@ -1360,8 +1352,7 @@
   }
 
   .panel form,
-  .panel-static form,
-  .confirm-body form {
+  .panel-static form {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -1393,10 +1384,6 @@
     padding: var(--space-5);
     border: 1px solid color-mix(in srgb, var(--color-danger) 45%, transparent);
     border-radius: var(--radius);
-  }
-
-  .confirm-body {
-    margin-top: var(--space-3);
   }
 
   @media (prefers-reduced-motion: no-preference) {
@@ -1551,10 +1538,6 @@
   @media (max-width: 767px) {
     html {
       scroll-padding-top: 5.5rem;
-    }
-
-    .meter-legend {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
     .tabbar {
@@ -1712,8 +1695,7 @@
       text-transform: uppercase;
     }
 
-    /* No hover on phones: show the quiet border on row confirm toggles. */
-    .data-table .confirm > summary.btn,
+    /* No hover on phones: show the quiet border on row delete buttons. */
     .data-table .row-actions .btn.danger-quiet {
       border-color: var(--color-control-edge);
     }
@@ -1727,16 +1709,6 @@
       padding-top: var(--space-1);
     }
 
-    .data-table td.row-actions .confirm[open] {
-      flex-basis: 100%;
-      align-items: flex-start;
-    }
-
-    .data-table td.row-actions .confirm-body,
-    .data-table td.row-actions .confirm-body form {
-      width: 100%;
-      align-items: flex-start;
-    }
   }
 
   /* Compact phones: 2-column summary strip, full-width segmented pickers and user actions. */
@@ -2571,14 +2543,8 @@
     margin-left: auto;
   }
 
-  .comment-delete:has(.confirm[open]) {
-    flex-basis: 100%;
-    margin-left: 0;
-  }
-
   /* Quiet until hovered: it sits on every comment and oplog entry. Only the
      trigger is quiet; the confirm button inside the modal stays red. */
-  .comment-delete .confirm > summary.btn,
   .comment-delete .btn.danger-quiet,
   .oplog-delete .btn.danger-quiet {
     min-height: var(--control-h-small);
@@ -2589,9 +2555,6 @@
     font-size: var(--text-sm);
   }
 
-  .comment-delete .confirm > summary.btn:hover,
-  .comment-delete .confirm > summary.btn:focus-visible,
-  .comment-delete .confirm[open] > summary.btn,
   .comment-delete .btn.danger-quiet:hover,
   .comment-delete .btn.danger-quiet:focus-visible,
   .oplog-delete .btn.danger-quiet:hover,
@@ -2672,7 +2635,6 @@
   }
 
   @media (max-width: 640px) {
-    .comment-delete .confirm > summary.btn,
     .comment-delete .btn.danger-quiet,
     .oplog-delete .btn.danger-quiet {
       border-color: var(--color-control-edge);

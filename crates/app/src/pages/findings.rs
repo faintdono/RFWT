@@ -42,7 +42,7 @@ const PART_LABEL: &str =
 /// Where a file is dropped, pasted or picked: a dashed box, lit while the
 /// pointer or a dragged file is over it, outlined while its hidden file input
 /// has keyboard focus. `field` gives it the column layout of a form field.
-const DROPZONE: &str = "field wide min-h-[14rem] cursor-pointer items-center justify-center rounded-base border border-dashed border-control-edge bg-ground p-4 text-center has-[input:focus-visible]:[outline:2px_solid_var(--color-focus)] has-[input:focus-visible]:outline-offset-2 [&.dragging]:border-action [&.dragging]:bg-action-soft [&:hover]:border-action [&:hover]:bg-action-soft";
+const DROPZONE: &str = "field wide min-h-[14rem] cursor-pointer items-center justify-center gap-2 rounded-base border border-dashed border-control-edge bg-ground p-4 text-center has-[input:focus-visible]:[outline:2px_solid_var(--color-focus)] has-[input:focus-visible]:outline-offset-2 [&.dragging]:border-action [&.dragging]:bg-action-soft [&:hover]:border-action [&:hover]:bg-action-soft";
 /// A column of parts in the score calculator: one scheme's controls, or a
 /// group of metrics.
 const CALC_STACK: &str = "flex min-w-0 flex-col gap-3";

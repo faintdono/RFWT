@@ -821,20 +821,27 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                                     let pct_round = ax.pct.round() as i64;
                                     let width = format!("width: {:.1}%", ax.pct.clamp(0.0, 100.0));
                                     view! {
-                                        <li class="flex min-w-0 flex-col gap-[5px]">
-                                            <div class=BAR_LINE>
-                                                <span class="mr-auto min-w-0 font-[500] text-ink wrap-anywhere">{ax.label}</span>
-                                                {(ax.findings > 0)
-                                                    .then(|| {
-                                                        view! {
-                                                            <span class="chip danger">
-                                                                <span class="num">{ax.findings}</span>
-                                                                {if ax.findings == 1 { " finding" } else { " findings" }}
-                                                            </span>
-                                                        }
-                                                    })}
-                                                <span class="mono muted text-xs">{ax.detail}</span>
-                                                <span class="mono num min-w-[2.75rem] text-right text-sm font-[600]">{format!("{pct_round}%")}</span>
+                                        <li class="@container flex min-w-0 flex-col gap-[5px]">
+                                            // One line where the list has room. Beside the
+                                            // chart at laptop widths it does not: there the
+                                            // name and percentage keep the first line and
+                                            // the findings and count go under them, so every
+                                            // row breaks the same way.
+                                            <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 text-sm @[22rem]:grid-cols-[minmax(0,1fr)_auto_auto]">
+                                                <span class="min-w-0 font-[500] text-ink wrap-anywhere">{ax.label}</span>
+                                                <span class="mono num min-w-[2.75rem] text-right text-sm font-[600] @[22rem]:col-start-3 @[22rem]:row-start-1">{format!("{pct_round}%")}</span>
+                                                <span class="col-span-2 flex flex-wrap items-center gap-2 @[22rem]:col-span-1 @[22rem]:col-start-2 @[22rem]:row-start-1">
+                                                    {(ax.findings > 0)
+                                                        .then(|| {
+                                                            view! {
+                                                                <span class="chip danger">
+                                                                    <span class="num">{ax.findings}</span>
+                                                                    {if ax.findings == 1 { " finding" } else { " findings" }}
+                                                                </span>
+                                                            }
+                                                        })}
+                                                    <span class="mono muted text-xs">{ax.detail}</span>
+                                                </span>
                                             </div>
                                             <div class=BAR aria-hidden="true">
                                                 <span class=BAR_FILL style=width></span>
@@ -948,9 +955,6 @@ pub fn OverviewPage() -> impl IntoView {
                                 </p>
                             </div>
                             <div class=PAGE_ACTIONS>
-                                <a class="btn" href=format!("/engagements/{id}/checklist")>
-                                    "Open checklist"
-                                </a>
                                 <a class="btn primary" href=format!("/engagements/{id}/findings")>
                                     "View findings"
                                 </a>
