@@ -13,13 +13,35 @@ use crate::{
     redaction_api::{GetOriginalEvidence, RemoveRedaction, SaveRedaction},
 };
 
-/// One text part (request, response or output) as a labelled `<pre>`.
-fn part(label: &'static str, text: String) -> impl IntoView {
+// Layout of the panel and its dialog, as Tailwind utilities.
+
+/// One labelled part of an item's text: a small heading over its well.
+const PART: &str = "flex flex-col gap-2 bg-panel px-4 py-3";
+/// A part that follows another: set off by a rule.
+const PART_NEXT: &str = "mt-3 flex flex-col gap-2 border-t border-t-rule bg-panel px-4 py-3";
+/// The heading of a part, in small capitals.
+const PART_LABEL: &str =
+    "mb-1 text-xs leading-[16px] font-[600] tracking-[0.06em] text-ink-muted uppercase";
+/// A band across the evidence viewer: the notice of a redacted copy, or the
+/// original shown on request. Every paragraph in it, however deep, gets the
+/// same spacing and breaks long words.
+const BAND: &str = "border-b border-b-rule bg-raised px-4 py-3 text-sm [&_p]:mx-0 [&_p]:mt-0 [&_p]:mb-2 [&_p]:wrap-anywhere";
+/// A slim line across the viewer: the Redact button, or the note that files
+/// cannot be redacted.
+const LINE: &str = "m-0 px-4 py-2 text-sm";
+/// A paragraph of the dialog's explanation.
+const HELP_TEXT: &str = "m-0 mb-2";
+/// A SHA-256 line: small, and broken anywhere to fit.
+const HASH: &str = "mono text-sm wrap-anywhere";
+
+/// One text part (request, response or output) as a labelled `<pre>`; `next`
+/// when it follows another part.
+fn part(label: &'static str, text: String, next: bool) -> impl IntoView {
     view! {
-        <div class="evidence-part">
-            <h4 class="evidence-part-label">{label}</h4>
+        <div class=if next { PART_NEXT } else { PART }>
+            <h4 class=PART_LABEL>{label}</h4>
             {if text.is_empty() {
-                view! { <p class="muted evidence-part-empty">"Empty."</p> }.into_any()
+                view! { <p class="muted text-sm">"Empty."</p> }.into_any()
             } else {
                 view! { <pre class="code">{text}</pre> }.into_any()
             }}
@@ -31,11 +53,11 @@ fn part(label: &'static str, text: String) -> impl IntoView {
 fn parts(kind: EvidenceKind, body: String, body2: String) -> impl IntoView {
     match kind {
         EvidenceKind::Http => view! {
-            {part("Request", body)}
-            {part("Response", body2)}
+            {part("Request", body, false)}
+            {part("Response", body2, true)}
         }
         .into_any(),
-        _ => part("Output", body).into_any(),
+        _ => part("Output", body, false).into_any(),
     }
 }
 
@@ -56,7 +78,7 @@ pub(super) fn RedactionPanel(
         return can_redact
             .then(|| {
                 view! {
-                    <p class="muted redaction-note">
+                    <p class=format!("muted {LINE}")>
                         "Images and attached files cannot be redacted, only text evidence."
                     </p>
                 }
@@ -157,7 +179,7 @@ pub(super) fn RedactionPanel(
 
     let notice = info.map(|r| {
         view! {
-            <div class="redaction-notice" role="note">
+            <div class=BAND role="note">
                 <p>
                     <span class="chip neutral">"Redacted copy"</span>
                     " Shown here, in reports, exports, the API and MCP instead of the original. "
@@ -169,9 +191,9 @@ pub(super) fn RedactionPanel(
                         "The evidence changed after this redaction was made. Check it, or redact again."
                     </p>
                 })}
-                <p class="hash mono">"original sha256 " {r.original_sha256.clone()}</p>
-                <p class="hash mono">"redacted sha256 " {r.redacted_sha256.clone()}</p>
-                <div class="redaction-actions">
+                <p class=HASH>"original sha256 " {r.original_sha256.clone()}</p>
+                <p class=HASH>"redacted sha256 " {r.redacted_sha256.clone()}</p>
+                <div class="flex flex-wrap gap-2">
                     {pm.then(|| view! {
                         <button
                             type="button"
@@ -212,7 +234,7 @@ pub(super) fn RedactionPanel(
             match peek.value().get() {
                 Some(Ok(OriginalText { body, body2 })) => {
                     view! {
-                        <section class="redaction-original" aria-label="Original, not redacted">
+                        <section class=BAND aria-label="Original, not redacted">
                             <p class="form-error" role="status">
                                 "Original text, not redacted. Viewing it is logged. Do not paste it into reports."
                             </p>
@@ -231,7 +253,7 @@ pub(super) fn RedactionPanel(
         {can_redact
             .then(|| {
                 view! {
-                    <div class="redaction-bar">
+                    <div class=LINE>
                         <button
                             type="button"
                             class="btn small"
@@ -243,13 +265,13 @@ pub(super) fn RedactionPanel(
                         </button>
                     </div>
                     <Modal open=open title="Redact evidence" xl=true>
-                        <div class="redaction-help muted">
-                            <p>
+                        <div class="muted">
+                            <p class=HELP_TEXT>
                                 "Makes a redacted copy for reports. The original text and its SHA-256 are never changed, "
                                 "and only PMs can view the original afterwards. Once a copy exists, this page, reports, "
                                 "exports, the API and MCP show the copy, with both hashes."
                             </p>
-                            <p>
+                            <p class=HELP_TEXT>
                                 "Not covered: the activity log is append-only and keeps what it recorded, and copies kept "
                                 "in Deleted items keep the original text (evidence restored from there comes back without "
                                 "its redaction). Titles are not redacted. Images and attached files cannot be redacted."
@@ -275,13 +297,13 @@ pub(super) fn RedactionPanel(
                                 "A string cannot contain a line break."
                             </p>
                         </div>
-                        <fieldset class="redaction-patterns">
+                        <fieldset class="mx-0 my-3 grid gap-1 border border-rule px-3 py-2">
                             <legend>"Common secrets"</legend>
                             {redact::patterns()
                                 .into_iter()
                                 .map(|(key, label)| {
                                     view! {
-                                        <label class="check">
+                                        <label class="flex items-center gap-2">
                                             <input
                                                 type="checkbox"
                                                 prop:checked=move || picked.with(|p| p.iter().any(|k| k == key))
@@ -309,15 +331,17 @@ pub(super) fn RedactionPanel(
                                 Some(Ok(r)) => format!("{} regions will be replaced.", r.spans.len()),
                             }}
                         </p>
-                        <div class="redaction-compare">
-                            <section aria-label="Original">
+                        // Original and copy side by side, stacked when narrow;
+                        // their wells scroll rather than stretch the dialog.
+                        <div class="mx-0 my-3 grid grid-cols-[repeat(auto-fit,minmax(18rem,1fr))] gap-3 [&_.code]:max-h-[18rem] [&_.code]:overflow-auto">
+                            <section class="min-w-0" aria-label="Original">
                                 <h3>"Original"</h3>
                                 {move || match original.get() {
                                     Some(o) => parts(kind, o.body, o.body2).into_any(),
                                     None => view! { <p class="muted">"Loading…"</p> }.into_any(),
                                 }}
                             </section>
-                            <section aria-label="Redacted copy">
+                            <section class="min-w-0" aria-label="Redacted copy">
                                 <h3>"Redacted copy"</h3>
                                 {move || match preview.get() {
                                     Some(Ok(r)) => parts(kind, r.body, r.body2).into_any(),

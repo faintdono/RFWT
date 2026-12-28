@@ -49,6 +49,7 @@ Licenses of the CI actions and `cargo-leptos` are as GitHub reports them for eac
 | `rust:1.99-trixie` image | Docker build stage | No | Debian packages (various, including GPL) and Rust (MIT OR Apache-2.0) |
 | `debian:trixie-slim` image | Docker runtime stage | Yes, in the image | Debian packages (various, including GPL and LGPL) |
 | `cargo-leptos 0.3.14` | Build tool | No | MIT |
+| Tailwind CSS 4.2.1 (standalone binary, fetched by `cargo-leptos`) | Build tool; the generated CSS is in `pkg/rfwt.css` | Generated CSS only | MIT |
 | `actions/checkout`, `actions/upload-artifact` | CI | No | MIT |
 | `Swatinem/rust-cache` | CI | No | LGPL-3.0 |
 | `dtolnay/rust-toolchain` | CI | No | MIT |

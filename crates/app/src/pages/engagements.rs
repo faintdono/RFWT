@@ -7,6 +7,7 @@ use super::{
     Avatar, EngagementContext, Loading, ProgressMeter, RoleTag, SeverityStrip, StatusTag,
     error_view, form_status, modal::Modal, ok_version, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
@@ -15,6 +16,33 @@ use crate::{
         item_count, people_count,
     },
 };
+
+// Layout of these pages, as Tailwind utilities.
+
+/// A column of boxes on the overview: the main one and the side one.
+const COLUMN: &str = "flex min-w-0 flex-col gap-6";
+/// A titled box on the overview.
+const CARD: &str = "panel-static flex min-w-0 flex-col gap-4";
+/// The top line of a box: its title, then a link or a tag at the far end.
+const CARD_HEAD: &str = "flex flex-wrap items-center justify-between gap-x-3 gap-y-2";
+/// The title of a box.
+const CARD_TITLE: &str = "m-0 text-lg font-[600]";
+/// A warning chip that is a link; the chip's edge takes its text colour on hover.
+const GAP_LINK: &str = "inline-flex min-h-6 items-center py-[0.1875rem] [text-decoration:none] pointer-coarse:min-h-[44px] [&:hover_.chip]:border-current";
+/// One line of a breakdown, above its bar: a name, then figures at the far end.
+const BAR_LINE: &str = "flex flex-wrap items-center gap-2 text-sm";
+/// The track of a small progress bar.
+const BAR: &str = "h-1.5 overflow-hidden rounded-pill bg-raised";
+/// The filled part of a bar; its width is set inline.
+const BAR_FILL: &str = "block h-full rounded-pill bg-action";
+/// The filled part of a bar that counts finished work.
+const BAR_FILL_OK: &str = "block h-full rounded-pill bg-ok";
+/// A date, which never breaks inside.
+const DATE: &str = "mono whitespace-nowrap";
+/// A checklist to attach, as a tile holding a checkbox. Ticked tiles take the
+/// action colour, the tile shows the checkbox's focus, and hover only marks
+/// tiles that are not ticked.
+const TEMPLATE_TILE: &str = "flex cursor-pointer items-start gap-3 rounded-base border border-rule bg-panel p-3 [transition:border-color_120ms_ease-out,background-color_120ms_ease-out] pointer-coarse:min-h-[2.75rem] motion-reduce:[transition:none] has-[:checked]:border-action has-[:checked]:bg-action-soft has-[:focus-visible]:[outline:2px_solid_var(--color-focus)] has-[:focus-visible]:outline-offset-2 [&:hover:not(:has(:checked))]:border-control-edge [&:hover:not(:has(:checked))]:bg-raised";
 
 #[component]
 pub fn EngagementsPage() -> impl IntoView {
@@ -35,8 +63,8 @@ pub fn EngagementsPage() -> impl IntoView {
 
     view! {
         <Title text="Engagements | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Engagements"</h1>
                 // Counts arrive with the list; the title shows at once.
                 <Suspense fallback=|| ()>
@@ -51,7 +79,7 @@ pub fn EngagementsPage() -> impl IntoView {
                                     .filter(|e| e.status == EngagementStatus::Active)
                                     .count();
                                 view! {
-                                    <p class="page-meta">
+                                    <p class=PAGE_META>
                                         <span class="num">{total}</span>
                                         {if total == 1 { " engagement" } else { " engagements" }}
                                         " · "
@@ -66,7 +94,7 @@ pub fn EngagementsPage() -> impl IntoView {
             </div>
             {is_admin.then(|| {
                 view! {
-                    <div class="page-actions">
+                    <div class=PAGE_ACTIONS>
                         <button
                             type="button"
                             class="btn primary"
@@ -113,7 +141,7 @@ pub fn EngagementsPage() -> impl IntoView {
                     Ok(items) => {
                         view! {
                             <div class="table-wrap" tabindex="0" role="region" aria-label="Engagements">
-                                <table class="data-table engagements-table">
+                                <table class="data-table">
                                     <thead>
                                         <tr>
                                             <th scope="col">"Engagement"</th>
@@ -130,15 +158,15 @@ pub fn EngagementsPage() -> impl IntoView {
                                             .map(|e| {
                                                 view! {
                                                     <tr>
-                                                        <th scope="row" class="engagement-title-cell">
+                                                        <th scope="row">
                                                             <a href=format!("/engagements/{}", e.id)>{e.name}</a>
-                                                            <span class="row-sub muted">{e.kind}</span>
+                                                            <span class="muted block text-sm font-[400]">{e.kind}</span>
                                                         </th>
                                                         <td data-label="Client">{e.client}</td>
-                                                        <td class="muted dates" data-label="Window">
-                                                            <span class="mono">{e.starts_on}</span>
+                                                        <td class="muted" data-label="Window">
+                                                            <span class=DATE>{e.starts_on}</span>
                                                             " to "
-                                                            <span class="mono">{e.ends_on}</span>
+                                                            <span class=DATE>{e.ends_on}</span>
                                                         </td>
                                                         <td data-label="Status">
                                                             <StatusTag status=e.status/>
@@ -204,7 +232,6 @@ fn NewEngagement(action: ServerAction<CreateEngagement>, open: RwSignal<bool>) -
             <ActionForm
                 action=action
                 node_ref=form
-                attr:class="new-engagement"
                 on:submit=move |_| show_status.set(true)
             >
                 <div class="form-grid">
@@ -299,8 +326,8 @@ fn NewEngagement(action: ServerAction<CreateEngagement>, open: RwSignal<bool>) -
                         chosen.get().iter().map(i64::to_string).collect::<Vec<_>>().join(",")
                     }
                 />
-                <fieldset class="template-picker">
-                    <legend>"Checklists"</legend>
+                <fieldset class="m-0 mt-5 mb-4 w-full min-w-0 [border:0] p-0">
+                    <legend class="mb-2 p-0 text-sm font-[500] text-ink">"Checklists"</legend>
                     <Suspense fallback=Loading>
                         {move || Suspend::new(async move {
                             let list = match templates.await {
@@ -321,7 +348,7 @@ fn NewEngagement(action: ServerAction<CreateEngagement>, open: RwSignal<bool>) -
                                     view! { <p class="muted">"No checklists yet. Add them on the Checklists page."</p> }.into_any()
                                 } else {
                                     view! {
-                                        <div class="template-grid">
+                                        <div class="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-2 max-md:grid-cols-[minmax(0,1fr)]">
                                             {list
                                                 .into_iter()
                                                 .map(|t| {
@@ -329,16 +356,17 @@ fn NewEngagement(action: ServerAction<CreateEngagement>, open: RwSignal<bool>) -
                                                     let input_id = format!("ne-cl-{id}");
                                                     let label_for = input_id.clone();
                                                     view! {
-                                                        <label class="template-option" for=label_for>
+                                                        <label class=TEMPLATE_TILE for=label_for>
                                                             <input
                                                                 id=input_id
                                                                 type="checkbox"
+                                                                class="m-0 mt-[0.125rem] h-[1rem] w-[1rem] shrink-0 accent-action focus-visible:[outline:none]"
                                                                 prop:checked=move || chosen.get().contains(&id)
                                                                 on:change=move |_| toggle(id)
                                                             />
-                                                            <span class="template-text">
-                                                                <span class="template-name">{t.name}</span>
-                                                                <span class="muted">
+                                                            <span class="flex min-w-0 flex-col gap-[0.125rem] text-sm">
+                                                                <span class="font-[500] text-ink">{t.name}</span>
+                                                                <span class="muted text-xs tabular-nums">
                                                                     {t.engagement_type} ", " {item_count(t.item_count)}
                                                                 </span>
                                                             </span>
@@ -406,10 +434,12 @@ struct RadarAxis {
 }
 
 fn short_axis_label(label: &str) -> String {
-    if label.chars().count() <= 16 {
+    // Long enough for the built-in category names ("Information gathering",
+    // "Session management"); the legend beside the chart has every name in full.
+    if label.chars().count() <= 22 {
         label.to_owned()
     } else {
-        let mut s: String = label.chars().take(15).collect();
+        let mut s: String = label.chars().take(21).collect();
         s.push('…');
         s
     }
@@ -604,11 +634,11 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
     };
 
     view! {
-        <section class="panel-static radar-panel" aria-labelledby="radar-h">
-            <div class="radar-head">
+        <section class=CARD aria-labelledby="radar-h">
+            <div class="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                    <h2 id="radar-h">"Engagement radar"</h2>
-                    <p class="muted radar-sub">
+                    <h2 id="radar-h" class="m-0 text-lg">"Engagement radar"</h2>
+                    <p class="muted mt-0.5 max-w-[56ch] text-sm">
                         {move || match mode.get() {
                             RadarMode::Categories if has_category_polygon => {
                                 "Testing completion (%) across checklist categories; coral rings mark categories with findings."
@@ -622,8 +652,8 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                 {has_category_polygon
                     .then(|| {
                         view! {
-                            <fieldset class="segmented radar-switch">
-                                <legend class="visually-hidden">"Radar metric mode"</legend>
+                            <fieldset class="segmented">
+                                <legend class="sr-only">"Radar metric mode"</legend>
                                 <label>
                                     <input
                                         type="radio"
@@ -683,10 +713,13 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                     .join(", ");
 
                 view! {
-                    <div class="radar-body">
-                        <div class="radar-canvas">
+                    // The chart beside its legend; the legend drops below when the
+                    // column is narrow, which happens twice as the page narrows.
+                    // `max-[1181px]:` is "1180px wide or less".
+                    <div class="grid grid-cols-[minmax(240px,340px)_minmax(0,1fr)] items-center gap-5 min-[2200px]:grid-cols-[minmax(300px,420px)_minmax(0,1fr)] min-[2200px]:gap-8 max-[1181px]:grid-cols-[minmax(0,1fr)] max-[1081px]:grid-cols-[minmax(220px,300px)_minmax(0,1fr)] max-[821px]:grid-cols-[minmax(0,1fr)]">
+                        <div class="mx-auto w-full max-w-[360px] min-[2200px]:max-w-[420px]">
                             <svg
-                                class="radar-svg"
+                                class="block h-auto w-full overflow-visible"
                                 viewBox="0 0 420 300"
                                 role="img"
                                 aria-label=format!("Spider chart: {aria_summary}")
@@ -720,7 +753,7 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                                         }
                                     })
                                     .collect_view()}
-                                <polygon class="radar-area" points=value_points/>
+                                <polygon class="fill-action-soft stroke-action stroke-2 [stroke-linejoin:round]" points=value_points/>
                                 {axes
                                     .iter()
                                     .enumerate()
@@ -746,7 +779,7 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                                                     .then(|| {
                                                         view! {
                                                             <circle
-                                                                class="radar-finding-ring"
+                                                                class="fill-none stroke-danger [stroke-width:1.5]"
                                                                 cx=format!("{vx:.1}")
                                                                 cy=format!("{vy:.1}")
                                                                 r="7"
@@ -754,13 +787,13 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                                                         }
                                                     })}
                                                 <circle
-                                                    class="radar-dot"
+                                                    class="fill-action stroke-panel [stroke-width:1.5]"
                                                     cx=format!("{vx:.1}")
                                                     cy=format!("{vy:.1}")
                                                     r="3.5"
                                                 />
                                                 <text
-                                                    class="radar-label"
+                                                    class="fill-ink [font:500_11px_var(--font-ui)]"
                                                     x=format!("{lx:.1}")
                                                     y=format!("{:.1}", ly - 3.0)
                                                     text-anchor=anchor
@@ -768,7 +801,7 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                                                     {short}
                                                 </text>
                                                 <text
-                                                    class="radar-pct"
+                                                    class="fill-ink-muted [font:600_10.5px_var(--font-data)]"
                                                     x=format!("{lx:.1}")
                                                     y=format!("{:.1}", ly + 11.0)
                                                     text-anchor=anchor
@@ -781,30 +814,37 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
                                     .collect_view()}
                             </svg>
                         </div>
-                        <ul class="plain radar-legend">
+                        <ul class="plain flex min-w-0 flex-col gap-3">
                             {axes
                                 .into_iter()
                                 .map(|ax| {
                                     let pct_round = ax.pct.round() as i64;
                                     let width = format!("width: {:.1}%", ax.pct.clamp(0.0, 100.0));
                                     view! {
-                                        <li class="radar-legend-row">
-                                            <div class="radar-legend-top">
-                                                <span class="radar-legend-name">{ax.label}</span>
-                                                {(ax.findings > 0)
-                                                    .then(|| {
-                                                        view! {
-                                                            <span class="chip danger">
-                                                                <span class="num">{ax.findings}</span>
-                                                                {if ax.findings == 1 { " finding" } else { " findings" }}
-                                                            </span>
-                                                        }
-                                                    })}
-                                                <span class="mono muted radar-legend-detail">{ax.detail}</span>
-                                                <span class="mono num radar-legend-pct">{format!("{pct_round}%")}</span>
+                                        <li class="@container flex min-w-0 flex-col gap-[5px]">
+                                            // One line where the list has room. Beside the
+                                            // chart at laptop widths it does not: there the
+                                            // name and percentage keep the first line and
+                                            // the findings and count go under them, so every
+                                            // row breaks the same way.
+                                            <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 text-sm @[22rem]:grid-cols-[minmax(0,1fr)_auto_auto]">
+                                                <span class="min-w-0 font-[500] text-ink wrap-anywhere">{ax.label}</span>
+                                                <span class="mono num min-w-[2.75rem] text-right text-sm font-[600] @[22rem]:col-start-3 @[22rem]:row-start-1">{format!("{pct_round}%")}</span>
+                                                <span class="col-span-2 flex flex-wrap items-center gap-2 @[22rem]:col-span-1 @[22rem]:col-start-2 @[22rem]:row-start-1">
+                                                    {(ax.findings > 0)
+                                                        .then(|| {
+                                                            view! {
+                                                                <span class="chip danger">
+                                                                    <span class="num">{ax.findings}</span>
+                                                                    {if ax.findings == 1 { " finding" } else { " findings" }}
+                                                                </span>
+                                                            }
+                                                        })}
+                                                    <span class="mono muted text-xs">{ax.detail}</span>
+                                                </span>
                                             </div>
-                                            <div class="radar-bar" aria-hidden="true">
-                                                <span class="radar-bar-fill" style=width></span>
+                                            <div class=BAR aria-hidden="true">
+                                                <span class=BAR_FILL style=width></span>
                                             </div>
                                         </li>
                                     }
@@ -899,10 +939,10 @@ pub fn OverviewPage() -> impl IntoView {
                     let id = e.id;
                     view! {
                         <Title text=format!("{} | RFWT", e.name)/>
-                        <header class="page-header">
-                            <div class="page-title">
+                        <header class=PAGE_HEADER>
+                            <div class=PAGE_TITLE>
                                 <h1>"Overview"</h1>
-                                <p class="page-meta">
+                                <p class=PAGE_META>
                                     <span class="num">{finding_total}</span>
                                     {if finding_total == 1 { " finding" } else { " findings" }}
                                     " · "
@@ -914,10 +954,7 @@ pub fn OverviewPage() -> impl IntoView {
                                     {if member_total == 1 { " team member" } else { " team members" }}
                                 </p>
                             </div>
-                            <div class="page-actions">
-                                <a class="btn" href=format!("/engagements/{id}/checklist")>
-                                    "Open checklist"
-                                </a>
+                            <div class=PAGE_ACTIONS>
                                 <a class="btn primary" href=format!("/engagements/{id}/findings")>
                                     "View findings"
                                 </a>
@@ -929,11 +966,11 @@ pub fn OverviewPage() -> impl IntoView {
                         {(no_evidence > 0 || (finding_total > 0 && unscored > 0))
                             .then(|| {
                                 view! {
-                                    <div class="overview-alerts">
+                                    <div class="mx-0 -mt-3 mb-5 flex flex-wrap gap-2">
                                         {(no_evidence > 0)
                                             .then(|| {
                                                 view! {
-                                                    <a class="overview-gap" href=format!("/engagements/{id}/findings")>
+                                                    <a class=GAP_LINK href=format!("/engagements/{id}/findings")>
                                                         <span class="chip warn">
                                                             <span class="num">{no_evidence}</span>
                                                             {if no_evidence == 1 {
@@ -948,7 +985,7 @@ pub fn OverviewPage() -> impl IntoView {
                                         {(finding_total > 0 && unscored > 0)
                                             .then(|| {
                                                 view! {
-                                                    <a class="overview-gap" href=format!("/engagements/{id}/findings")>
+                                                    <a class=GAP_LINK href=format!("/engagements/{id}/findings")>
                                                         <span class="chip neutral">
                                                             <span class="num">{unscored}</span>
                                                             {if unscored == 1 {
@@ -964,13 +1001,15 @@ pub fn OverviewPage() -> impl IntoView {
                                 }
                             })}
 
-                        <div class="overview-grid">
-                            <div class="overview-main">
+                        // Main column and side column; one column when narrow.
+                        <div class="grid grid-cols-[minmax(0,1.55fr)_minmax(300px,1fr)] [align-items:start] gap-6 min-[2200px]:grid-cols-[minmax(0,1.65fr)_minmax(380px,1fr)] min-[2200px]:gap-8 max-[1081px]:grid-cols-[minmax(0,1fr)]">
+                            <div class=COLUMN>
                                 <EngagementRadar categories=category_axes posture=posture_axes/>
 
-                                <section class="panel-static overview-card" aria-labelledby="checklist-h">
-                                    <div class="overview-card-head">
-                                        <h2 id="checklist-h">"Checklist progress"</h2>
+                                // The meter fills the box here.
+                                <section class=format!("{CARD} [&_.meter-block]:mb-0 [&_.meter-block]:max-w-none") aria-labelledby="checklist-h">
+                                    <div class=CARD_HEAD>
+                                        <h2 id="checklist-h" class=CARD_TITLE>"Checklist progress"</h2>
                                         <a class="btn small" href=format!("/engagements/{id}/checklist")>
                                             "Open checklist"
                                         </a>
@@ -989,7 +1028,7 @@ pub fn OverviewPage() -> impl IntoView {
                                     } else {
                                         view! {
                                             <ProgressMeter statuses=checklist.iter().map(|i| i.status).collect()/>
-                                            <ul class="plain checklist-source-list">
+                                            <ul class="plain flex flex-col gap-3 border-t border-t-rule pt-3">
                                                 {by_source
                                                     .into_iter()
                                                     .map(|(source, src_tested, src_total, src_findings)| {
@@ -1004,9 +1043,9 @@ pub fn OverviewPage() -> impl IntoView {
                                                             encode_query(&source)
                                                         );
                                                         view! {
-                                                            <li class="checklist-source-row">
-                                                                <div class="checklist-source-top">
-                                                                    <a class="checklist-source-link" href=href>
+                                                            <li class="flex flex-col gap-[5px]">
+                                                                <div class=BAR_LINE>
+                                                                    <a class="mr-auto inline-flex min-h-6 items-center py-[3px] font-[500] text-ink [text-decoration:none] wrap-anywhere pointer-coarse:min-h-[44px] [&:hover]:text-action [&:hover]:[text-decoration:underline]" href=href>
                                                                         {source}
                                                                     </a>
                                                                     {(src_findings > 0)
@@ -1018,13 +1057,13 @@ pub fn OverviewPage() -> impl IntoView {
                                                                                 </span>
                                                                             }
                                                                         })}
-                                                                    <span class="mono muted checklist-source-count">
+                                                                    <span class="mono muted text-xs">
                                                                         {format!("{src_tested}/{src_total} ({pct_round}%)")}
                                                                     </span>
                                                                 </div>
-                                                                <div class="radar-bar" aria-hidden="true">
+                                                                <div class=BAR aria-hidden="true">
                                                                     <span
-                                                                        class="radar-bar-fill ok"
+                                                                        class=BAR_FILL_OK
                                                                         style=format!("width: {pct:.1}%")
                                                                     ></span>
                                                                 </div>
@@ -1038,9 +1077,9 @@ pub fn OverviewPage() -> impl IntoView {
                                     }}
                                 </section>
 
-                                <section class="panel-static overview-card" aria-labelledby="recent-h">
-                                    <div class="overview-card-head">
-                                        <h2 id="recent-h">"Recent changes"</h2>
+                                <section class=CARD aria-labelledby="recent-h">
+                                    <div class=CARD_HEAD>
+                                        <h2 id="recent-h" class=CARD_TITLE>"Recent changes"</h2>
                                         <a class="btn small" href=format!("/engagements/{id}/activity")>
                                             "Open activity"
                                         </a>
@@ -1049,16 +1088,16 @@ pub fn OverviewPage() -> impl IntoView {
                                         view! { <p class="muted">"Nothing recorded yet."</p> }.into_any()
                                     } else {
                                         view! {
-                                            <ul class="plain recent-list">
+                                            <ul class="plain m-0 flex flex-col self-stretch">
                                                 {recent
                                                     .into_iter()
                                                     .map(|a| {
                                                         let when = a.at.get(..16).unwrap_or_default().replace('T', " ");
                                                         view! {
-                                                            <li class="recent-row">
-                                                                <time class="mono muted recent-time" datetime=a.at.clone()>{when}</time>
-                                                                <span class="recent-text">
-                                                                    <span class="recent-actor">{a.actor}</span>
+                                                            <li class="grid min-h-(--row-h) grid-cols-[9.5rem_minmax(0,1fr)] items-center gap-3 text-sm not-first:border-t not-first:border-t-rule max-md:grid-cols-[minmax(0,1fr)] max-md:gap-[2px] max-md:py-2">
+                                                                <time class="mono muted text-xs whitespace-nowrap" datetime=a.at.clone()>{when}</time>
+                                                                <span class="wrap-anywhere">
+                                                                    <span class="font-[600] text-ink">{a.actor}</span>
                                                                     " "
                                                                     {a.summary.lines().next().unwrap_or_default().to_owned()}
                                                                 </span>
@@ -1073,7 +1112,7 @@ pub fn OverviewPage() -> impl IntoView {
                                 </section>
                             </div>
 
-                            <aside class="overview-side" aria-label="Team, scope and reporting">
+                            <aside class=COLUMN aria-label="Team, scope and reporting">
                                 <OverviewTeam
                                     engagement_id=id
                                     members=members
@@ -1081,22 +1120,22 @@ pub fn OverviewPage() -> impl IntoView {
                                     can_manage=can_manage
                                 />
 
-                                <section class="panel-static overview-card" aria-labelledby="scope-h">
-                                    <div class="overview-card-head">
-                                        <h2 id="scope-h">"Details and scope"</h2>
+                                <section class=CARD aria-labelledby="scope-h">
+                                    <div class=CARD_HEAD>
+                                        <h2 id="scope-h" class=CARD_TITLE>"Details and scope"</h2>
                                         <StatusTag status=e.status/>
                                     </div>
-                                    <dl class="meta-list overview-meta-list">
+                                    <dl class="meta-list">
                                         <div>
                                             <dt>"Client and type"</dt>
                                             <dd>{format!("{} · {}", e.client, e.kind)}</dd>
                                         </div>
                                         <div>
                                             <dt>"Window"</dt>
-                                            <dd class="dates">
-                                                <span class="mono">{e.starts_on.clone()}</span>
+                                            <dd>
+                                                <span class=DATE>{e.starts_on.clone()}</span>
                                                 " to "
-                                                <span class="mono">{e.ends_on.clone()}</span>
+                                                <span class=DATE>{e.ends_on.clone()}</span>
                                             </dd>
                                         </div>
                                         <div>
@@ -1106,7 +1145,7 @@ pub fn OverviewPage() -> impl IntoView {
                                                     view! { <span class="muted">"No scope recorded yet."</span> }.into_any()
                                                 } else {
                                                     view! {
-                                                        <ul class="plain mono overview-scope-list">
+                                                        <ul class="plain mono flex max-h-[14rem] flex-col gap-1 overflow-y-auto rounded-base border border-rule bg-ground px-3 py-2 text-sm wrap-anywhere">
                                                             {scope_lines
                                                                 .into_iter()
                                                                 .map(|l| view! { <li>{l}</li> })
@@ -1136,7 +1175,7 @@ pub fn OverviewPage() -> impl IntoView {
                                                                 }
                                                                     .into_any()
                                                             } else {
-                                                                view! { <span class="custom-field-val">{f.value}</span> }.into_any()
+                                                                view! { <span class="whitespace-pre-wrap wrap-anywhere">{f.value}</span> }.into_any()
                                                             }}
                                                         </dd>
                                                     </div>
@@ -1146,9 +1185,9 @@ pub fn OverviewPage() -> impl IntoView {
                                     </dl>
                                 </section>
 
-                                <section class="panel-static overview-card" aria-labelledby="report-h">
-                                    <div class="overview-card-head">
-                                        <h2 id="report-h">"Reporting"</h2>
+                                <section class=CARD aria-labelledby="report-h">
+                                    <div class=CARD_HEAD>
+                                        <h2 id="report-h" class=CARD_TITLE>"Reporting"</h2>
                                     </div>
                                     <p class="muted measure">
                                         {match unscored {
@@ -1160,7 +1199,7 @@ pub fn OverviewPage() -> impl IntoView {
                                             n => format!("{n} findings have no risk or CVSS score yet."),
                                         }}
                                     </p>
-                                    <div class="export-actions">
+                                    <div class="flex flex-wrap gap-2">
                                         <a class="btn" href=format!("/engagements/{id}/report.md") download="">
                                             "Report draft (Markdown)"
                                         </a>
@@ -1216,30 +1255,30 @@ fn OverviewTeam(
     };
 
     view! {
-        <section class="panel-static overview-card" aria-labelledby="overview-team-h">
-            <div class="overview-card-head">
+        <section class=CARD aria-labelledby="overview-team-h">
+            <div class=CARD_HEAD>
                 <div>
-                    <h2 id="overview-team-h">"Team and roles"</h2>
-                    <p class="muted overview-team-sub">{summary}</p>
+                    <h2 id="overview-team-h" class=CARD_TITLE>"Team and roles"</h2>
+                    <p class="muted mt-0.5 text-sm">{summary}</p>
                 </div>
                 <a class="btn small" href=format!("/engagements/{engagement_id}/members")>
                     {if can_manage { "Manage team" } else { "Team details" }}
                 </a>
             </div>
-            <ul class="plain overview-team-list">
+            <ul class="plain flex flex-col">
                 {members
                     .into_iter()
                     .map(|m| {
                         let is_you = m.user_id == me_id;
                         view! {
-                            <li class="overview-team-row">
+                            <li class="flex min-h-(--row-h) items-center gap-3 py-1 not-first:border-t not-first:border-t-rule">
                                 <Avatar name=m.display_name.clone()/>
-                                <div class="overview-team-who">
-                                    <span class="overview-team-name">
+                                <div class="flex min-w-0 flex-auto flex-col">
+                                    <span class="text-base font-[500] wrap-anywhere">
                                         {m.display_name}
                                         {is_you.then(|| view! { <span class="muted">" (you)"</span> })}
                                     </span>
-                                    <span class="mono muted overview-team-handle">{m.username}</span>
+                                    <span class="mono muted truncate text-xs">{m.username}</span>
                                 </div>
                                 <RoleTag role=m.role/>
                             </li>

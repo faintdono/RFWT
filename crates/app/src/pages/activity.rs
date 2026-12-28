@@ -7,6 +7,7 @@ use super::{
     Avatar, ConfirmDelete, Loading, action_error, err_text, error_view, form_status, ok_version,
     use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::{PurgeDeleted, RestoreDeleted, list_activity, list_deleted},
     model::{ActivityEntry, DeletedItem},
@@ -126,24 +127,24 @@ pub fn ActivityPage() -> impl IntoView {
                 };
                 view! {
                     <Title text=format!("Activity | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Activity"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{total_loaded}</span>
                                 {move || if total_loaded() == 1 { " entry" } else { " entries" }}
                                 {move || if more.get() { " loaded" } else { "" }}
                                 " · times in UTC · append-only: entries can't be edited or deleted"
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             <a class="btn" href=format!("/engagements/{eid}/activity/csv") download="">
                                 "Download CSV"
                             </a>
                         </div>
                     </header>
                     <DeletedItems items=deleted restore=restore purge=purge/>
-                    <div class="filter-chips" role="group" aria-label="Filter activity">
+                    <div class="mb-6 flex flex-wrap gap-2" role="group" aria-label="Filter activity">
                         {FILTERS
                             .iter()
                             .enumerate()
@@ -201,12 +202,12 @@ pub fn ActivityPage() -> impl IntoView {
                         days.into_iter()
                             .map(|(day, entries)| {
                                 view! {
-                                    <section class="activity-day" aria-labelledby=format!("activity-day-{day}")>
-                                        <h2 class="activity-date mono" id=format!("activity-day-{day}")>
+                                    <section class="mb-6" aria-labelledby=format!("activity-day-{day}")>
+                                        <h2 class="mono mb-2 text-md font-medium text-ink-muted tabular-nums" id=format!("activity-day-{day}")>
                                             {day.clone()}
-                                            <span class="visually-hidden">" UTC"</span>
+                                            <span class="sr-only">" UTC"</span>
                                         </h2>
-                                        <ol class="plain activity-list">
+                                        <ol class="plain rounded-base border border-rule bg-panel">
                                             {entries
                                                 .into_iter()
                                                 .map(|e| {
@@ -217,22 +218,24 @@ pub fn ActivityPage() -> impl IntoView {
                                                         None => (e.summary, None),
                                                     };
                                                     view! {
-                                                        <li class="activity-row">
-                                                            <time class="mono muted activity-time" datetime=e.at.clone()>{time}</time>
-                                                            <span class="chip neutral activity-kind" data-kind=category(&e.action)>
+                                                        // Time, category and sentence in one row with a rule between rows.
+                                                        // On narrow screens the sentence goes under the other two.
+                                                        <li class="grid min-h-(--row-h) grid-cols-[4.5rem_7.5rem_minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-4 py-2 not-first:border-t not-first:border-t-rule max-md:grid-cols-[auto_auto] max-md:[justify-content:start] max-md:gap-x-3 max-md:gap-y-2 max-md:px-3">
+                                                            <time class="mono muted text-sm tabular-nums" datetime=e.at.clone()>{time}</time>
+                                                            <span class="chip neutral [justify-self:start] whitespace-nowrap" data-kind=category(&e.action)>
                                                                 {category(&e.action)}
                                                             </span>
-                                                            <p class="activity-text">
+                                                            <p class="flex max-w-[80ch] min-w-0 items-center gap-2 wrap-anywhere max-md:col-span-full [&_.avatar]:flex-none">
                                                                 <Avatar name=e.actor.clone()/>
                                                                 <span>
-                                                                    <strong>{e.actor}</strong>
+                                                                    <strong class="font-semibold">{e.actor}</strong>
                                                                     " "
                                                                     {sentence}
                                                                 </span>
                                                             </p>
                                                             {record.map(|r| {
                                                                 view! {
-                                                                    <details class="oplog-output">
+                                                                    <details class="oplog-output col-3 min-w-0 max-md:col-span-full">
                                                                         <summary>"Removed entry"</summary>
                                                                         <pre class="code">{r}</pre>
                                                                     </details>
@@ -253,7 +256,7 @@ pub fn ActivityPage() -> impl IntoView {
                     <Show when=move || more.get()>
                         <button
                             type="button"
-                            class="btn load-older"
+                            class="btn self-start"
                             on:click=load_older
                             disabled=move || loading_more.get()
                             aria-busy=move || loading_more.get().to_string()
@@ -296,9 +299,9 @@ fn DeletedItems(
                                             let restore_label = format!("Restore {label}");
                                             let purge_label = format!("Remove {label} for good");
                                             view! {
-                                                <li class="deleted-row">
+                                                <li class="flex flex-wrap items-center gap-x-3 gap-y-2 py-2">
                                                     <span class="chip neutral">{item.kind}</span>
-                                                    <span class="deleted-title">{item.title}</span>
+                                                    <span class="min-w-[12rem] flex-1 wrap-anywhere">{item.title}</span>
                                                     <time class="mono muted" datetime=item.deleted_at.clone()>
                                                         {item.deleted_at.get(..16).unwrap_or_default().replace('T', " ")}
                                                     </time>

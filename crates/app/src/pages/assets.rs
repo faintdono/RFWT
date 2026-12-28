@@ -10,6 +10,7 @@ use super::{
     ConfirmDelete, Loading, SeverityTag, action_error, error_view, findings::ok_trigger,
     form_status, modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     assets_api::{
         AddAsset, CreateAssetsFromTargets, DeleteAsset, LinkAsset, UnlinkAsset, UpdateAsset,
@@ -17,6 +18,9 @@ use crate::{
     },
     model::{Asset, AssetKind, AssetRef, AssetScope, EngagementStatus},
 };
+
+/// A line of parts that wraps: chips, links, buttons or the fields of a small form.
+const LINE: &str = "flex flex-wrap items-center gap-2";
 
 fn scope_chip(scope: AssetScope) -> impl IntoView {
     let class = match scope {
@@ -32,13 +36,13 @@ fn scope_chip(scope: AssetScope) -> impl IntoView {
 #[component]
 pub(super) fn AssetChips(engagement: i64, assets: Vec<AssetRef>) -> impl IntoView {
     view! {
-        <span class="asset-chips">
+        <span class=LINE>
             {assets
                 .into_iter()
                 .map(|a| {
                     let title = format!("Matches the asset {}", a.name);
                     view! {
-                        <a class="chip neutral asset-chip" href=format!("/engagements/{engagement}/assets") title=title>
+                        <a class="chip neutral [text-decoration:none]" href=format!("/engagements/{engagement}/assets") title=title>
                             {a.name}
                         </a>
                     }
@@ -122,10 +126,10 @@ pub fn AssetsPage() -> impl IntoView {
                 let out = list.iter().filter(|a| a.scope == AssetScope::Out).count();
                 view! {
                     <Title text=format!("Assets | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Assets"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{list.len()}</span>
                                 {if list.len() == 1 { " asset" } else { " assets" }}
                                 {(out > 0).then(|| view! {
@@ -135,7 +139,7 @@ pub fn AssetsPage() -> impl IntoView {
                                 })}
                             </p>
                         </div>
-                        <div class="page-actions">
+                        <div class=PAGE_ACTIONS>
                             {can.then(|| view! {
                                 <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| picking.set(true)>
                                     "Create from targets"
@@ -172,7 +176,7 @@ pub fn AssetsPage() -> impl IntoView {
                             <p class="help">
                                 "Matching compares addresses as written: nothing is resolved, so a host name never matches an IP address."
                             </p>
-                            <ul class="plain asset-list">
+                            <ul class="plain">
                                 {list
                                     .into_iter()
                                     .map(|asset| view! { <AssetRow engagement=eid asset=asset can=can update=update remove=remove/> })
@@ -215,7 +219,7 @@ pub fn AssetsPage() -> impl IntoView {
                     }
                     let all: Vec<String> = list.iter().map(|c| c.text.clone()).collect();
                     view! {
-                        <div class="asset-actions">
+                        <div class=LINE>
                             <button type="button" class="btn small" on:click={
                                 let all = all.clone();
                                 move |_| chosen.set(all.iter().cloned().collect())
@@ -224,7 +228,7 @@ pub fn AssetsPage() -> impl IntoView {
                                 "Select none"
                             </button>
                         </div>
-                        <ul class="plain asset-candidates">
+                        <ul class="plain max-h-[22rem] overflow-auto overscroll-contain">
                             {list
                                 .into_iter()
                                 .enumerate()
@@ -233,7 +237,7 @@ pub fn AssetsPage() -> impl IntoView {
                                     let toggled = text.clone();
                                     let input_id = format!("cand-{n}");
                                     view! {
-                                        <li>
+                                        <li class=format!("{LINE} py-1")>
                                             <input
                                                 type="checkbox"
                                                 id=input_id.clone()
@@ -353,21 +357,21 @@ fn AssetRow(
         asset.notes.clone(),
     );
     view! {
-        <li class="asset-row">
-            <div class="asset-head">
-                <span class="asset-name">{asset.name.clone()}</span>
+        <li class="flex flex-col gap-2 border-t border-t-rule py-3">
+            <div class=LINE>
+                <span class="font-semibold wrap-anywhere">{asset.name.clone()}</span>
                 <span class="chip neutral">{asset.kind.label()}</span>
                 {scope_chip(asset.scope)}
                 {asset.foreign.then(|| view! { <span class="chip neutral">"From another RFWT"</span> })}
             </div>
             {(!asset.addresses.is_empty()).then(|| view! {
-                <ul class="asset-addresses mono">
+                <ul class="mono m-0 list-none p-0 wrap-anywhere">
                     {asset.addresses.iter().map(|a| view! { <li>{a.clone()}</li> }).collect_view()}
                 </ul>
             })}
-            {(!asset.notes.is_empty()).then(|| view! { <p class="asset-notes">{asset.notes.clone()}</p> })}
+            {(!asset.notes.is_empty()).then(|| view! { <p class="m-0 whitespace-pre-wrap wrap-anywhere">{asset.notes.clone()}</p> })}
             {(!asset.findings.is_empty()).then(|| view! {
-                <div class="asset-links">
+                <div class=LINE>
                     <span class="muted">"Linked findings"</span>
                     {asset
                         .findings
@@ -380,7 +384,7 @@ fn AssetRow(
                 </div>
             })}
             {(!asset.mentions.is_empty() || asset.log_entries > 0).then(|| view! {
-                <div class="asset-links">
+                <div class=LINE>
                     <span class="muted">"Also named by"</span>
                     {asset
                         .mentions
@@ -404,9 +408,10 @@ fn AssetRow(
                 let (kind, name, addresses, notes) = edit_fields;
                 let asset_id = asset.id;
                 view! {
-                    <div class="asset-actions">
-                        <details class="asset-edit">
-                            <summary class="btn small" aria-label=edit_label>"Edit"</summary>
+                    <div class=LINE>
+                        // Open, the form takes the whole row and Delete moves under it.
+                        <details class="open:w-full">
+                            <summary class="btn small inline-block cursor-pointer" aria-label=edit_label>"Edit"</summary>
                             <ActionForm action=update>
                                 <input type="hidden" name="id" value=engagement/>
                                 <input type="hidden" name="asset_id" value=asset_id/>
@@ -431,19 +436,55 @@ fn AssetRow(
     }
 }
 
-/// The assets on a finding's page: the ones linked to it, the ones its
-/// target names, and a picker to link more.
-#[component]
-pub(super) fn FindingAssetsPanel(engagement: i64, finding: i64, can: bool) -> impl IntoView {
+/// What [`FindingAssetsPanel`] loads and changes.
+#[derive(Clone, Copy)]
+pub(super) struct FindingAssetsState {
+    link: ServerAction<LinkAsset>,
+    unlink: ServerAction<UnlinkAsset>,
+    data: Resource<Result<crate::model::FindingAssets, ServerFnError>>,
+}
+
+/// The assets of the finding in the address, loaded again when `reload`
+/// changes.
+///
+/// Call it from the page component, not from inside its `Suspend`: a resource
+/// made there gets a different id on the server and in the browser, and
+/// hydration fails.
+pub(super) fn use_finding_assets<R>(
+    id: Memo<Option<i64>>,
+    fid: Memo<Option<i64>>,
+    reload: impl Fn() -> R + Send + Sync + 'static,
+) -> FindingAssetsState
+where
+    R: PartialEq + Clone + Send + Sync + 'static,
+{
     let link = ServerAction::<LinkAsset>::new();
     let unlink = ServerAction::<UnlinkAsset>::new();
     let (linked, unlinked) = (ok_trigger(link), ok_trigger(unlink));
     let data = Resource::new(
-        move || (linked.get(), unlinked.get()),
-        move |_| get_finding_assets(engagement, finding),
+        move || (id.get(), fid.get(), linked.get(), unlinked.get(), reload()),
+        |(id, fid, ..)| async move {
+            with_id(id, |id| {
+                with_id(fid, move |fid| get_finding_assets(id, fid))
+            })
+            .await
+        },
     );
+    FindingAssetsState { link, unlink, data }
+}
+
+/// The assets on a finding's page: the ones linked to it, the ones its
+/// target names, and a picker to link more.
+#[component]
+pub(super) fn FindingAssetsPanel(
+    engagement: i64,
+    finding: i64,
+    can: bool,
+    state: FindingAssetsState,
+) -> impl IntoView {
+    let FindingAssetsState { link, unlink, data } = state;
     view! {
-        <section class="section panel-static finding-assets" aria-labelledby="finding-assets-h">
+        <section class="section panel-static" aria-labelledby="finding-assets-h">
             <h2 id="finding-assets-h">"Assets"</h2>
             <Transition fallback=|| view! { <p class="muted">"Loading…"</p> }>
                 {move || Suspend::new(async move {
@@ -455,7 +496,7 @@ pub(super) fn FindingAssetsPanel(engagement: i64, finding: i64, can: bool) -> im
                     view! {
                         {nothing.then(|| view! { <p class="muted">"No assets linked."</p> })}
                         {(!a.linked.is_empty()).then(|| view! {
-                            <ul class="plain asset-chips">
+                            <ul class=format!("plain {LINE}")>
                                 {a
                                     .linked
                                     .iter()
@@ -466,7 +507,7 @@ pub(super) fn FindingAssetsPanel(engagement: i64, finding: i64, can: bool) -> im
                                             <li>
                                                 <span class="chip neutral">{x.name.clone()}</span>
                                                 {can.then(|| view! {
-                                                    <ActionForm action=unlink>
+                                                    <ActionForm action=unlink attr:class=LINE>
                                                         <input type="hidden" name="id" value=engagement/>
                                                         <input type="hidden" name="finding_id" value=finding/>
                                                         <input type="hidden" name="asset_id" value=asset_id/>
@@ -484,10 +525,10 @@ pub(super) fn FindingAssetsPanel(engagement: i64, finding: i64, can: bool) -> im
                             <AssetChips engagement=engagement assets=a.matched.clone()/>
                         })}
                         {(can && !a.available.is_empty()).then(|| view! {
-                            <ActionForm action=link>
+                            <ActionForm action=link attr:class=LINE>
                                 <input type="hidden" name="id" value=engagement/>
                                 <input type="hidden" name="finding_id" value=finding/>
-                                <label class="visually-hidden" for="link-asset">"Asset to link"</label>
+                                <label class="sr-only" for="link-asset">"Asset to link"</label>
                                 <select id="link-asset" name="asset_id">
                                     {a
                                         .available

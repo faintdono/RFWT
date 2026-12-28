@@ -9,6 +9,7 @@ use super::{
     ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::scope_api::get_scope;
 use crate::{
     api::*,
@@ -17,6 +18,52 @@ use crate::{
         FindingSummary, FindingTemplate, FixStatus, ReviewState, Severity,
     },
 };
+
+// Layout of these pages, as Tailwind utilities. Some classes stay because
+// main.css still styles them: the `detail-*` layout of the finding page, the
+// `col-*` widths of the findings table and its `cell-updated`,
+// `finding-title-cell`, `evidence-layout` and `evidence-types` in the "Add
+// evidence" dialog, and in the score calculator `cvss-score`, `calc-pill`,
+// `risk-cell`, `calc-range`, `calc-sync-line` and the `owasp-*` parts.
+
+/// The target cell of the findings table: one line cut short with an
+/// ellipsis, wider on large screens; once rows become cards it takes the
+/// card's full width and wraps.
+const TARGET_CELL: &str = "mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem]";
+/// A reviewer's or retester's note under a status chip, line breaks kept.
+const REVIEW_NOTE: &str = "mt-2 mb-0 whitespace-pre-wrap";
+/// One labelled part of HTTP evidence: a small heading over its well.
+const PART: &str = "flex flex-col gap-2 bg-panel px-4 py-3";
+/// A part that follows another: set off by a rule.
+const PART_NEXT: &str = "mt-3 flex flex-col gap-2 border-t border-t-rule bg-panel px-4 py-3";
+/// The heading of a part, in small capitals.
+const PART_LABEL: &str =
+    "mb-1 text-xs leading-[16px] font-[600] tracking-[0.06em] text-ink-muted uppercase";
+/// Where a file is dropped, pasted or picked: a dashed box, lit while the
+/// pointer or a dragged file is over it, outlined while its hidden file input
+/// has keyboard focus. `field` gives it the column layout of a form field.
+const DROPZONE: &str = "field wide min-h-[14rem] cursor-pointer items-center justify-center gap-2 rounded-base border border-dashed border-control-edge bg-ground p-4 text-center has-[input:focus-visible]:[outline:2px_solid_var(--color-focus)] has-[input:focus-visible]:outline-offset-2 [&.dragging]:border-action [&.dragging]:bg-action-soft [&:hover]:border-action [&:hover]:bg-action-soft";
+/// A column of parts in the score calculator: one scheme's controls, or a
+/// group of metrics.
+const CALC_STACK: &str = "flex min-w-0 flex-col gap-3";
+/// Groups of metrics side by side; one column on narrow screens.
+const CALC_COLUMNS: &str = "grid grid-cols-[repeat(2,minmax(0,1fr))] gap-x-6 gap-y-4 [align-items:start] max-lg:grid-cols-[minmax(0,1fr)]";
+/// The title of a group of metrics, in small capitals.
+const CALC_GROUP_TITLE: &str = "m-0 text-xs font-[600] tracking-[0.06em] text-ink-muted uppercase";
+/// One metric: its name over its choices.
+const CALC_METRIC: &str = "flex min-w-0 flex-col gap-1.5";
+/// The name of a metric.
+const CALC_METRIC_LABEL: &str = "text-sm font-[500] text-ink";
+/// The choices of a metric, as a wrapping row of buttons.
+const CALC_PILLS: &str = "flex flex-wrap gap-1.5";
+/// The vector a scheme produces, shown small under its controls.
+const CALC_VECTOR: &str = "mono muted text-xs wrap-anywhere";
+/// A boxed group of OWASP factors.
+const FACTOR_CARD: &str =
+    "flex min-w-0 flex-col gap-3 rounded-base border border-rule bg-panel px-4 py-3";
+/// The title of a group of OWASP factors with its average at the far end,
+/// over a rule.
+const FACTOR_HEAD: &str = "m-0 flex items-baseline justify-between gap-2 border-b border-b-rule pb-2 text-xs font-[600] tracking-[0.06em] text-ink-muted uppercase";
 
 /// Monotonic trigger that only advances when `action` completes with `Ok(_)`.
 /// Unlike [`ok_version`], this never drops back to `0` on `Err`, `None`, or
@@ -107,7 +154,7 @@ fn severity_rank(s: Severity) -> usize {
 pub(super) fn not_scored() -> impl IntoView {
     view! {
         <span aria-hidden="true">"\u{2014}"</span>
-        <span class="visually-hidden">"Not scored"</span>
+        <span class="sr-only">"Not scored"</span>
     }
 }
 
@@ -115,9 +162,11 @@ pub(super) fn not_scored() -> impl IntoView {
 pub(super) fn score_cell(vector: &str) -> AnyView {
     match crate::cvss::parse(vector) {
         Ok(c) if !vector.trim().is_empty() => view! {
-            <span class="score-cell">
-                <span class="mono num score-num">{format!("{:.1}", c.score)}</span>
-                <span class="score-kind">{c.short_label()}</span>
+            // The number, then the scheme in small letters; at the row's far
+            // end in a table, at its start once rows become cards.
+            <span class="inline-flex items-baseline justify-end gap-[5px] whitespace-nowrap max-sm:justify-start">
+                <span class="mono num font-[600]">{format!("{:.1}", c.score)}</span>
+                <span class="[font:500_var(--text-xs)/1_var(--font-ui)] tracking-[0.03em] text-ink-muted">{c.short_label()}</span>
             </span>
         }
         .into_any(),
@@ -385,10 +434,10 @@ pub fn FindingsPage() -> impl IntoView {
                 });
                 view! {
                     <Title text=format!("Findings | {} | RFWT", e.name)/>
-                    <header class="page-header">
-                        <div class="page-title">
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
                             <h1>"Findings"</h1>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 <span class="num">{total}</span>
                                 {if total == 1 { " finding" } else { " findings" }}
                                 " · "
@@ -409,7 +458,7 @@ pub fn FindingsPage() -> impl IntoView {
                         {can_contribute
                             .then(|| {
                                 view! {
-                                    <div class="page-actions">
+                                    <div class=PAGE_ACTIONS>
                                         <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| importing.set(true)>
                                             "Import scan"
                                         </button>
@@ -534,14 +583,14 @@ pub fn FindingsPage() -> impl IntoView {
                             {move || {
                                 if shown.with(Vec::is_empty) {
                                     view! {
-                                        <div class="empty findings-no-match">
+                                        <div class="empty">
                                             <h2>"No findings match"</h2>
                                             <p class="muted">
                                                 "Nothing matches the current search and filters."
                                             </p>
                                             <button
                                                 type="button"
-                                                class="btn"
+                                                class="btn mt-3"
                                                 on:click=move |_| {
                                                     query.set(String::new());
                                                     tax_filter.set(String::new());
@@ -571,7 +620,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                 "Score"
                                                             </button>
                                                         </th>
-                                                        <th scope="col">"Finding"</th>
+                                                        <th scope="col" class="col-title">"Finding"</th>
                                                         <th scope="col" class="col-fix">"Status"</th>
                                                         <th scope="col" class="col-target">"Target"</th>
                                                         <th scope="col" class="num col-evidence">"Evidence"</th>
@@ -609,14 +658,14 @@ pub fn FindingsPage() -> impl IntoView {
                                                                         </td>
                                                                         <td class="mono num cell-cvss" data-label="Score">{score}</td>
                                                                         <th scope="row" class="finding-title-cell">
-                                                                            <a href=href>{f.title}</a>
+                                                                            <a class="font-[500] [&:hover]:underline-offset-2" href=href>{f.title}</a>
                                                                             {scope_flags.with_value(|s| super::scope::chip_for(s, f.id))}
                                                                             {assignments.with_value(|a| a.chip(f.id))}
                                                                         </th>
                                                                         <td class="cell-fix" data-label="Status">
                                                                             <span class=fix_chip>{f.fix_status.label()}</span>
                                                                         </td>
-                                                                        <td class="mono muted cell-clip cell-target" data-label="Target" title=target>
+                                                                        <td class=TARGET_CELL data-label="Target" title=target>
                                                                             {f.target}
                                                                         </td>
                                                                         <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
@@ -670,7 +719,7 @@ pub fn FindingsPage() -> impl IntoView {
                                         {source_item.clone().map(|item| {
                                             view! {
                                                 <input type="hidden" name="from_item" value=item.id/>
-                                                <p class="from-item" role="status">
+                                                <p class="m-0 rounded-base bg-action-soft px-3 py-2 text-sm" role="status">
                                                     "From checklist item "
                                                     <span class="mono">{item.item_ref.clone()}</span>
                                                     " " {item.title.clone()}
@@ -683,9 +732,10 @@ pub fn FindingsPage() -> impl IntoView {
                                             .then(|| {
                                                 view! {
                                                     // No name: picking an entry fills the form and is not submitted.
-                                                    <div class="field library-pick">
+                                                    <div class="field mb-2 w-full border-b border-b-rule pb-4">
                                                         <label for="f-library">"Start from"</label>
                                                         <select
+                                                            class="max-w-[32rem] max-md:max-w-full"
                                                             id="f-library"
                                                             aria-describedby="f-library-help"
                                                             prop:value=move || {
@@ -1050,12 +1100,12 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
 
     view! {
         <div class="field wide">
-            <div class="calc-box">
-                <div class="calc-head">
-                    <div class="calc-head-title">
-                        <span class="calc-label">"Risk & score calculator"</span>
+            <div class="flex flex-col gap-4 rounded-base border border-rule bg-ground p-4 max-sm:p-3">
+                <div class="flex flex-wrap items-center justify-between gap-3 border-b border-b-rule pb-3">
+                    <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+                        <span class="text-base font-[600] text-ink">"Risk & score calculator"</span>
                         <fieldset class="segmented calc-tabs">
-                            <legend class="visually-hidden">"Scoring calculator"</legend>
+                            <legend class="sr-only">"Scoring calculator"</legend>
                             {CalcMode::ALL
                                 .into_iter()
                                 .map(|m| {
@@ -1075,7 +1125,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 .collect_view()}
                         </fieldset>
                     </div>
-                    <div class="calc-readout">
+                    <div class="flex items-center gap-2">
                         <output
                             class="cvss-score mono"
                             data-severity=score_severity
@@ -1106,10 +1156,10 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                 />
 
                 // 1. Interactive CVSS 3.1 calculator + two-way vector box
-                <div class="calc-body" hidden=move || mode.get() != CalcMode::Cvss31>
-                    <div class="calc-columns">
-                        <div class="calc-group">
-                            <h4 class="calc-group-title">"Exploitability"</h4>
+                <div class=CALC_STACK hidden=move || mode.get() != CalcMode::Cvss31>
+                    <div class=CALC_COLUMNS>
+                        <div class=CALC_STACK>
+                            <h4 class=CALC_GROUP_TITLE>"Exploitability"</h4>
                             <CvssMetricRow
                                 label="Attack Vector (AV)"
                                 options=&[('N', "Network"), ('A', "Adjacent"), ('L', "Local"), ('P', "Physical")]
@@ -1141,8 +1191,8 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 on_pick=Callback::new(move |c| set_cvss(|m, v| m.s = v, c))
                             />
                         </div>
-                        <div class="calc-group">
-                            <h4 class="calc-group-title">"Impact"</h4>
+                        <div class=CALC_STACK>
+                            <h4 class=CALC_GROUP_TITLE>"Impact"</h4>
                             <CvssMetricRow
                                 label="Confidentiality (C)"
                                 options=&[('N', "None"), ('L', "Low"), ('H', "High")]
@@ -1161,7 +1211,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 current=Signal::derive(move || cvss_m.get().a)
                                 on_pick=Callback::new(move |c| set_cvss(|m, v| m.a = v, c))
                             />
-                            <div class="field calc-vector-field">
+                            <div class="field mt-1">
                                 <label for="f-cvss">"CVSS 3.1 vector (click metrics or paste)"</label>
                                 <input
                                     id="f-cvss"
@@ -1190,17 +1240,17 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                 </div>
 
                 // CVSS 4.0 calculator + two-way vector box
-                <div class="calc-body" hidden=move || mode.get() != CalcMode::Cvss40>
+                <div class=CALC_STACK hidden=move || mode.get() != CalcMode::Cvss40>
                     <Cvss4Calculator metrics=cvss4_m vector=vector scored=scored/>
                 </div>
 
                 // 2. 5x5 Risk Matrix (Likelihood x Impact)
-                <div class="calc-body" hidden=move || mode.get() != CalcMode::RiskMatrix>
-                    <div class="calc-columns risk-matrix-layout">
-                        <div class="calc-group">
-                            <div class="calc-metric">
-                                <span class="calc-metric-label">"Likelihood"</span>
-                                <div class="calc-pills" role="group" aria-label="Likelihood">
+                <div class=CALC_STACK hidden=move || mode.get() != CalcMode::RiskMatrix>
+                    <div class=CALC_COLUMNS>
+                        <div class=CALC_STACK>
+                            <div class=CALC_METRIC>
+                                <span class=CALC_METRIC_LABEL>"Likelihood"</span>
+                                <div class=CALC_PILLS role="group" aria-label="Likelihood">
                                     {LIKELIHOOD_LABELS
                                         .into_iter()
                                         .map(|(lvl, text)| {
@@ -1221,9 +1271,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                         .collect_view()}
                                 </div>
                             </div>
-                            <div class="calc-metric">
-                                <span class="calc-metric-label">"Impact"</span>
-                                <div class="calc-pills" role="group" aria-label="Impact">
+                            <div class=CALC_METRIC>
+                                <span class=CALC_METRIC_LABEL>"Impact"</span>
+                                <div class=CALC_PILLS role="group" aria-label="Impact">
                                     {IMPACT_LABELS
                                         .into_iter()
                                         .map(|(lvl, text)| {
@@ -1244,11 +1294,11 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                         .collect_view()}
                                 </div>
                             </div>
-                            <p class="mono muted calc-vector-preview">{move || vector.get()}</p>
+                            <p class=CALC_VECTOR>{move || vector.get()}</p>
                         </div>
-                        <div class="risk-grid-wrap">
-                            <span class="calc-metric-label">"5×5 matrix (click a cell)"</span>
-                            <div class="risk-grid" role="group" aria-label="5 by 5 risk matrix">
+                        <div class=CALC_METRIC>
+                            <span class=CALC_METRIC_LABEL>"5×5 matrix (click a cell)"</span>
+                            <div class="grid max-w-[22rem] grid-cols-[repeat(5,minmax(0,1fr))] gap-1 max-sm:max-w-full" role="group" aria-label="5 by 5 risk matrix">
                                 {(1..=5_u8)
                                     .rev()
                                     .flat_map(|l| (1..=5_u8).map(move |i| (l, i)))
@@ -1282,7 +1332,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                     })
                                     .collect_view()}
                             </div>
-                            <div class="risk-axis-hint muted">
+                            <div class="muted flex max-w-[22rem] justify-between gap-2 text-xs max-sm:max-w-full">
                                 <span>"Impact → (1 to 5)"</span>
                                 <span>"↑ Likelihood (1 to 5)"</span>
                             </div>
@@ -1291,12 +1341,12 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                 </div>
 
                 // 3. OWASP Risk Assessment Calculator (3 Levels & 5 Levels, all 16 factors)
-                <div class="calc-body owasp-calc" hidden=move || mode.get() != CalcMode::Owasp>
+                <div class="flex min-w-0 flex-col gap-4" hidden=move || mode.get() != CalcMode::Owasp>
                     <div class="owasp-toolbar">
                         <div class="owasp-level-switch">
-                            <span class="calc-metric-label">"Select risk levels"</span>
+                            <span class=CALC_METRIC_LABEL>"Select risk levels"</span>
                             <fieldset class="segmented">
-                                <legend class="visually-hidden">"OWASP risk level scale"</legend>
+                                <legend class="sr-only">"OWASP risk level scale"</legend>
                                 {OwaspScale::ALL
                                     .into_iter()
                                     .map(|sc| {
@@ -1435,10 +1485,10 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                         <OwaspMatrixPreview summary=Signal::derive(move || owasp_m.get().summary())/>
                     </div>
 
-                    <div class="calc-columns owasp-factor-grid">
-                        <div class="calc-group owasp-factor-card">
+                    <div class="grid grid-cols-[repeat(2,minmax(0,1fr))] gap-4 [align-items:start] max-lg:grid-cols-[minmax(0,1fr)]">
+                        <div class=FACTOR_CARD>
                             <h4
-                                class="calc-group-title owasp-group-head"
+                                class=FACTOR_HEAD
                                 title="The first set of factors are related to the threat agent involved. The goal here is to estimate the likelihood of a successful attack by this group of threat agents."
                             >
                                 <span>"Threat agent factors"</span>
@@ -1449,9 +1499,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 .collect_view()}
                         </div>
 
-                        <div class="calc-group owasp-factor-card">
+                        <div class=FACTOR_CARD>
                             <h4
-                                class="calc-group-title owasp-group-head"
+                                class=FACTOR_HEAD
                                 title="Technical impact can be broken down into factors aligned with traditional security areas of concern: confidentiality, integrity, availability, and accountability."
                             >
                                 <span>"Technical impact factors"</span>
@@ -1462,9 +1512,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 .collect_view()}
                         </div>
 
-                        <div class="calc-group owasp-factor-card">
+                        <div class=FACTOR_CARD>
                             <h4
-                                class="calc-group-title owasp-group-head"
+                                class=FACTOR_HEAD
                                 title="The next set of factors are related to the vulnerability involved. The goal here is to estimate the likelihood of the particular vulnerability involved being discovered and exploited."
                             >
                                 <span>"Vulnerability factors"</span>
@@ -1475,9 +1525,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 .collect_view()}
                         </div>
 
-                        <div class="calc-group owasp-factor-card">
+                        <div class=FACTOR_CARD>
                             <h4
-                                class="calc-group-title owasp-group-head"
+                                class=FACTOR_HEAD
                                 title="The business impact stems from the technical impact, but requires a deep understanding of what is important to the company running the application."
                             >
                                 <span>"Business impact factors"</span>
@@ -1491,9 +1541,9 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                 </div>
 
                 // 4. DREAD calculator
-                <div class="calc-body" hidden=move || mode.get() != CalcMode::Dread>
-                    <div class="calc-columns">
-                        <div class="calc-group">
+                <div class=CALC_STACK hidden=move || mode.get() != CalcMode::Dread>
+                    <div class=CALC_COLUMNS>
+                        <div class=CALC_STACK>
                             <SliderRow
                                 id="dread-d"
                                 label="Damage potential"
@@ -1528,7 +1578,7 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                 })
                             />
                         </div>
-                        <div class="calc-group">
+                        <div class=CALC_STACK>
                             <SliderRow
                                 id="dread-a"
                                 label="Affected users"
@@ -1551,12 +1601,12 @@ fn ScoreCalculator(initial_vector: String, severity: RwSignal<Severity>) -> impl
                                     vector.set(dread_m.get_untracked().to_vector());
                                 })
                             />
-                            <p class="mono muted calc-vector-preview">{move || vector.get()}</p>
+                            <p class=CALC_VECTOR>{move || vector.get()}</p>
                         </div>
                     </div>
                 </div>
 
-                <div class="calc-foot" aria-live="polite">{score_status}</div>
+                <div class="border-t border-t-rule pt-2" aria-live="polite">{score_status}</div>
             </div>
         </div>
     }
@@ -1619,7 +1669,7 @@ fn OwaspRadarChart(metrics: Signal<crate::cvss::OwaspMetrics>) -> impl IntoView 
 
     view! {
         <div class="owasp-radar-wrap">
-            <span class="calc-metric-label">"16-factor profile (0–10)"</span>
+            <span class=CALC_METRIC_LABEL>"16-factor profile (0–10)"</span>
             {move || {
                 let m = metrics.get();
                 let vals = m.values();
@@ -1756,7 +1806,7 @@ fn OwaspMatrixPreview(summary: Signal<crate::cvss::OwaspSummary>) -> impl IntoVi
                 };
                 view! {
                     <div class="owasp-matrix-head">
-                        <span class="calc-metric-label">
+                        <span class=CALC_METRIC_LABEL>
                             {format!("{} criticality matrix", s.scale.label())}
                         </span>
                         <span class="muted owasp-matrix-note">{scale_note}</span>
@@ -1821,7 +1871,7 @@ fn OwaspMatrixPreview(summary: Signal<crate::cvss::OwaspSummary>) -> impl IntoVi
                             })
                             .collect_view()}
                     </div>
-                    <div class="risk-axis-hint owasp-axis-hint muted">
+                    <div class="muted flex max-w-none justify-between gap-2 text-xs max-sm:max-w-full">
                         <span>"Impact →"</span>
                         <span>"↑ Likelihood"</span>
                     </div>
@@ -1839,9 +1889,9 @@ fn CvssMetricRow(
     on_pick: Callback<char>,
 ) -> impl IntoView {
     view! {
-        <div class="calc-metric">
-            <span class="calc-metric-label">{label}</span>
-            <div class="calc-pills" role="group" aria-label=label>
+        <div class=CALC_METRIC>
+            <span class=CALC_METRIC_LABEL>{label}</span>
+            <div class=CALC_PILLS role="group" aria-label=label>
                 {options
                     .iter()
                     .copied()
@@ -1875,8 +1925,8 @@ fn Cvss4Calculator(
 
     let group = move |title: &'static str, range: std::ops::Range<usize>| {
         view! {
-            <div class="calc-group">
-                <h4 class="calc-group-title">{title}</h4>
+            <div class=CALC_STACK>
+                <h4 class=CALC_GROUP_TITLE>{title}</h4>
                 {range
                     .map(|index| view! { <Cvss4MetricRow index metrics vector/> })
                     .collect_view()}
@@ -1888,17 +1938,17 @@ fn Cvss4Calculator(
     let uses_optional = (CVSS4_BASE..CVSS4_METRICS.len()).any(|i| initial.code(i) != "X");
 
     view! {
-        <div class="calc-columns">
+        <div class=CALC_COLUMNS>
             {group("Exploitability", 0..5)}
-            <div class="calc-group">
+            <div class=CALC_STACK>
                 {group("Vulnerable system impact", 5..8)}
                 {group("Subsequent system impact", 8..CVSS4_BASE)}
             </div>
         </div>
-        <details class="cvss4-optional" open=uses_optional>
-            <summary>"Threat, environmental and supplemental metrics"</summary>
-            <div class="calc-columns">
-                <div class="calc-group">
+        <details open=uses_optional>
+            <summary class="min-h-(--control-h) cursor-pointer px-0 py-2 text-sm font-[500] text-ink [[open]>&]:mb-3">"Threat, environmental and supplemental metrics"</summary>
+            <div class=CALC_COLUMNS>
+                <div class=CALC_STACK>
                     {group("Threat", 11..12)}
                     {group("Security requirements", 12..15)}
                     {group("Supplemental (no effect on the score)", 26..32)}
@@ -1906,7 +1956,7 @@ fn Cvss4Calculator(
                 {group("Modified base metrics", 15..26)}
             </div>
         </details>
-        <div class="field calc-vector-field">
+        <div class="field mt-1">
             <label for="f-cvss4">"CVSS 4.0 vector (click metrics or paste)"</label>
             <input
                 id="f-cvss4"
@@ -1939,9 +1989,9 @@ fn Cvss4MetricRow(
     let spec = &crate::cvss::CVSS4_METRICS[index];
     let label = format!("{} ({})", spec.label, spec.key);
     view! {
-        <div class="calc-metric">
-            <span class="calc-metric-label">{label.clone()}</span>
-            <div class="calc-pills" role="group" aria-label=label>
+        <div class=CALC_METRIC>
+            <span class=CALC_METRIC_LABEL>{label.clone()}</span>
+            <div class=CALC_PILLS role="group" aria-label=label>
                 {spec
                     .values
                     .iter()
@@ -1977,10 +2027,10 @@ fn SliderRow(
     on_change: Callback<u8>,
 ) -> impl IntoView {
     view! {
-        <div class="calc-slider-row">
-            <div class="calc-slider-top">
+        <div class="flex min-w-0 flex-col gap-1">
+            <div class="flex items-baseline justify-between gap-2 text-sm font-[500]">
                 <label for=id>{label}</label>
-                <span class="mono num calc-slider-val">
+                <span class="mono num text-xs font-[600] text-action">
                     {move || format!("{}/{max}", value.get())}
                 </span>
             </div>
@@ -2176,14 +2226,14 @@ fn References(refs: String) -> impl IntoView {
         view! {
             <section class="section" aria-labelledby="refs-h">
                 <h2 id="refs-h">"References"</h2>
-                <ul class="refs">
+                <ul class="m-0 grid gap-1 pl-5">
                     {lines
                         .into_iter()
                         .map(|l| {
                             if l.starts_with("https://") || l.starts_with("http://") {
                                 let href = l.clone();
                                 view! {
-                                    <li>
+                                    <li class="text-sm wrap-anywhere">
                                         <a class="mono" href=href target="_blank" rel="noopener noreferrer">
                                             {l}
                                         </a>
@@ -2191,7 +2241,7 @@ fn References(refs: String) -> impl IntoView {
                                 }
                                     .into_any()
                             } else {
-                                view! { <li class="mono">{l}</li> }.into_any()
+                                view! { <li class="mono text-sm wrap-anywhere">{l}</li> }.into_any()
                             }
                         })
                         .collect_view()}
@@ -2238,6 +2288,13 @@ pub fn FindingPage() -> impl IntoView {
     let ok_review = ok_trigger(review);
 
     let engagement = use_engagement();
+    // The panels inside the `Suspend` below load their own data. Their
+    // resources are made here, where the server and the browser make them in
+    // the same order.
+    let saved = move || (update.version().get(), live.tick());
+    let tags = super::taxonomy::use_finding_tags(id, fid, saved);
+    let assets = super::assets::use_finding_assets(id, fid, saved);
+    let assignee = super::live::use_assignee(id, live);
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let roe = Resource::new(
         move || (id.get(), fid.get(), update.version().get(), live.tick()),
@@ -2395,33 +2452,38 @@ pub fn FindingPage() -> impl IntoView {
                 };
                 view! {
                     <Title text=format!("{} | RFWT", f.title)/>
-                    <nav class="breadcrumb" aria-label="Breadcrumb">
-                        <a href=format!("/engagements/{eid}/findings")>"Findings"</a>
+                    <nav class="mb-2 text-base" aria-label="Breadcrumb">
+                        <a
+                            class="inline-block py-1 text-ink-muted pointer-coarse:inline-flex pointer-coarse:min-h-[44px] pointer-coarse:items-center [&:hover]:text-ink"
+                            href=format!("/engagements/{eid}/findings")
+                        >
+                            "Findings"
+                        </a>
                     </nav>
                     // The header, main column and aside are each erased to AnyView:
                     // as one static type this page overflows rustc's query depth
                     // limit in the release build of rfwt-server.
                     {view! {
-                    <header class="page-header finding-header">
-                        <div class="page-title">
-                            <div class="finding-title-row">
-                                <h1>{f.title.clone()}</h1>
+                    <header class=PAGE_HEADER>
+                        <div class=PAGE_TITLE>
+                            <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+                                <h1 class="text-balance wrap-anywhere">{f.title.clone()}</h1>
                                 <SeverityTag severity=f.severity/>
                             </div>
-                            <p class="page-meta">
+                            <p class=PAGE_META>
                                 {if f.target.is_empty() {
                                     view! { <span>"No target recorded"</span> }.into_any()
                                 } else {
-                                    view! { <span class="mono finding-target">{f.target.clone()}</span> }.into_any()
+                                    view! { <span class="mono wrap-anywhere">{f.target.clone()}</span> }.into_any()
                                 }}
                                 {super::scope::chip_for(&scope_flags, f.id)}
                             </p>
-                            <super::taxonomy::FindingChips finding_id=f.id/>
+                            <super::taxonomy::FindingChips tags=tags/>
                         </div>
                         {(can_edit || is_admin)
                                             .then(|| {
                                 view! {
-                                    <div class="page-actions">
+                                    <div class=PAGE_ACTIONS>
                                         {can_edit
                                             .then(|| {
                                                 view! {
@@ -2450,7 +2512,7 @@ pub fn FindingPage() -> impl IntoView {
                                         {is_admin
                                             .then(|| {
                                                 view! {
-                                                    <ActionForm action=to_library attr:class="finding-library-save">
+                                                    <ActionForm action=to_library attr:class="flex flex-col items-end gap-1 max-md:items-start">
                                                         <input type="hidden" name="id" value=eid/>
                                                         <input type="hidden" name="finding_id" value=finding_id/>
                                                         <button
@@ -2485,12 +2547,12 @@ pub fn FindingPage() -> impl IntoView {
                         })}
                     {move || {
                         matches!(update.value().get(), Some(Ok(_)))
-                            .then(|| view! { <p class="form-ok finding-saved-banner" role="status">"Finding saved."</p> })
+                            .then(|| view! { <p class="form-ok mb-5" role="status">"Finding saved."</p> })
                     }}
                     <div class="detail-layout">
                         {view! {
                         <div class="detail-main">
-                            <section class="section finding-section" aria-labelledby="desc-h">
+                            <section class="section" aria-labelledby="desc-h">
                                 <h2 id="desc-h">"Description"</h2>
                                 {if f.description.trim().is_empty() {
                                     view! { <p class="muted">"No description yet."</p> }.into_any()
@@ -2507,9 +2569,10 @@ pub fn FindingPage() -> impl IntoView {
                             />
                             <References refs=f.refs.clone()/>
                             <section class="section finding-evidence" aria-labelledby="evidence-h">
-                                <div class="finding-evidence-head">
-                                    <h2 id="evidence-h">
-                                        "Evidence" <span class="finding-evidence-count num">{evidence_count}</span>
+                                <div>
+                                    <h2 id="evidence-h" class="flex items-baseline gap-2">
+                                        // The count, as a small pill after the heading.
+                                        "Evidence" <span class="num min-w-[1.5rem] rounded-pill bg-raised px-2 py-0 text-center text-xs leading-[1.5rem] font-[600] text-ink-muted">{evidence_count}</span>
                                     </h2>
                                 </div>
                                 {form_status(links.unlink.value(), None)}
@@ -2526,7 +2589,7 @@ pub fn FindingPage() -> impl IntoView {
                                         .into_any()
                                 } else {
                                     view! {
-                                        <div class="evidence-list">
+                                        <div class="mt-3 grid gap-4">
                                             {f
                                                 .evidence
                                                 .iter()
@@ -2596,13 +2659,13 @@ pub fn FindingPage() -> impl IntoView {
                                     <dd>
                                         {match crate::cvss::parse(&f.cvss_vector) {
                                             Ok(c) if !f.cvss_vector.trim().is_empty() => view! {
-                                                <div class="finding-score-row">
-                                                    <span class="mono num finding-cvss">{format!("{:.1}", c.score)}</span>
+                                                <div class="flex flex-wrap items-center gap-2">
+                                                    <span class="mono num font-[600]">{format!("{:.1}", c.score)}</span>
                                                     <span class="chip neutral">{c.label()}</span>
                                                 </div>
                                                 {c.owasp.map(|o| {
                                                     view! {
-                                                        <span class="mono muted owasp-aside-sub">
+                                                        <span class="mono muted mt-0.5 block text-xs">
                                                             {format!(
                                                                 "{} · L {:.3} ({}) · I {:.3} ({})",
                                                                 o.overall.label(),
@@ -2614,7 +2677,7 @@ pub fn FindingPage() -> impl IntoView {
                                                         </span>
                                                     }
                                                 })}
-                                                <span class="mono muted cvss-vector">{f.cvss_vector.clone()}</span>
+                                                <span class="mono muted mt-0.5 block text-xs wrap-anywhere">{f.cvss_vector.clone()}</span>
                                             }
                                                 .into_any(),
                                             _ => view! { <span class="muted">"Not scored"</span> }.into_any(),
@@ -2666,7 +2729,7 @@ pub fn FindingPage() -> impl IntoView {
                                                     }
                                                 })}
                                                 {(!f.retest_note.is_empty())
-                                                    .then(|| view! { <p class="review-note">{f.retest_note.clone()}</p> })}
+                                                    .then(|| view! { <p class=REVIEW_NOTE>{f.retest_note.clone()}</p> })}
                                             }
                                         }
                                     </dd>
@@ -2685,20 +2748,20 @@ pub fn FindingPage() -> impl IntoView {
                                                 <dd>
                                                     <span class=chip>{h.review.label()}</span>
                                                     {(!h.review_note.is_empty())
-                                                        .then(|| view! { <p class="review-note">{h.review_note.clone()}</p> })}
+                                                        .then(|| view! { <p class=REVIEW_NOTE>{h.review_note.clone()}</p> })}
                                                 </dd>
                                             </div>
                                         }
                                     })}
                             </dl>
-                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit/> }.into_any()}
+                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit state=assets/> }.into_any()}
 
                             {view! {
                                 <super::live::AssigneeField
                                     engagement=eid
                                     finding=finding_id
                                     can_set=role.can_manage() && !field
-                                    live=live
+                                    state=assignee
                                 />
                             }.into_any()}
                             {can_edit.then(|| {
@@ -2706,12 +2769,12 @@ pub fn FindingPage() -> impl IntoView {
                                 let current_date = f.retested_on.clone().unwrap_or_default();
                                 let current_note = f.retest_note.clone();
                                 view! {
-                                    <section class="section panel-static finding-fix" aria-labelledby="fix-h">
+                                    <section class="section panel-static my-5" aria-labelledby="fix-h">
                                         <h2 id="fix-h">"Retest"</h2>
                                         <ActionForm action=fix>
                                             <input type="hidden" name="id" value=eid/>
                                             <input type="hidden" name="finding_id" value=finding_id/>
-                                            <div class="field">
+                                            <div class="field mb-3">
                                                 <label for="fix-status">"Fix status"</label>
                                                 <select id="fix-status" name="status" prop:value=current_status.key()>
                                                     {FixStatus::ALL
@@ -2726,7 +2789,7 @@ pub fn FindingPage() -> impl IntoView {
                                                         .collect_view()}
                                                 </select>
                                             </div>
-                                            <div class="field">
+                                            <div class="field mb-3">
                                                 <label for="retested-on">"Retest date"</label>
                                                 <input
                                                     id="retested-on"
@@ -2736,7 +2799,7 @@ pub fn FindingPage() -> impl IntoView {
                                                     prop:value=current_date
                                                 />
                                             </div>
-                                            <div class="field">
+                                            <div class="field mb-3">
                                                 <label for="retest-note">"Retest note"</label>
                                                 <textarea
                                                     id="retest-note"
@@ -2765,12 +2828,12 @@ pub fn FindingPage() -> impl IntoView {
                                 .flatten()
                                 .map(|h| {
                                     view! {
-                                        <section class="section panel-static finding-review" aria-labelledby="review-h">
+                                        <section class="section panel-static my-5" aria-labelledby="review-h">
                                             <h2 id="review-h">"Review"</h2>
                                             <ActionForm action=review>
                                                 <input type="hidden" name="id" value=eid/>
                                                 <input type="hidden" name="finding_id" value=finding_id/>
-                                                <div class="field">
+                                                <div class="field mb-3">
                                                     <label for="review-state">"Decision"</label>
                                                     <select id="review-state" name="state" prop:value=h.review.key()>
                                                         {ReviewState::ALL
@@ -2785,7 +2848,7 @@ pub fn FindingPage() -> impl IntoView {
                                                             .collect_view()}
                                                     </select>
                                                 </div>
-                                                <div class="field">
+                                                <div class="field mb-3">
                                                     <label for="review-note">"Note for the pentester"</label>
                                                     <textarea
                                                         id="review-note"
@@ -2812,7 +2875,11 @@ pub fn FindingPage() -> impl IntoView {
                             {(role.can_manage() && !foreign)
                                 .then(|| {
                                     view! {
-                                        <section class="danger-zone finding-delete" aria-labelledby="danger-h">
+                                        // Small text throughout, down to the confirmation dialog's title and messages.
+                                        <section
+                                            class="danger-zone mt-6 max-xl:mt-3 [&_h2]:text-md [&_p]:mt-1 [&_p]:mb-3 [&_p]:text-sm"
+                                            aria-labelledby="danger-h"
+                                        >
                                             <h2 id="danger-h">"Delete finding"</h2>
                                             <p class="muted">"Removes the finding and the evidence only on it. A PM can restore them from the Activity page."</p>
                                             <ConfirmDelete
@@ -2946,16 +3013,16 @@ pub(super) fn EvidenceBlock(
     let delete_label = format!("Delete evidence {}", ev.title);
     let body = match ev.kind {
         EvidenceKind::Http => view! {
-            <div class="evidence-part">
-                <h4 class="evidence-part-label">"Request"</h4>
+            <div class=PART>
+                <h4 class=PART_LABEL>"Request"</h4>
                 <super::CopyButton text=ev.body.clone() label="request"/>
                 <pre class="code">{ev.body.clone()}</pre>
             </div>
-            <div class="evidence-part">
-                <h4 class="evidence-part-label">"Response"</h4>
+            <div class=PART_NEXT>
+                <h4 class=PART_LABEL>"Response"</h4>
                 <super::CopyButton text=ev.body2.clone() label="response"/>
                 {if ev.body2.is_empty() {
-                    view! { <p class="muted evidence-part-empty">"No response captured."</p> }.into_any()
+                    view! { <p class="muted text-sm">"No response captured."</p> }.into_any()
                 } else {
                     view! { <pre class="code">{ev.body2.clone()}</pre> }.into_any()
                 }}
@@ -2970,7 +3037,7 @@ pub(super) fn EvidenceBlock(
         EvidenceKind::Screenshot => view! {
             <figure class="screenshot">
                 <a href=format!("/files/{}", ev.id) target="_blank" rel="noopener">
-                    <img src=format!("/files/{}", ev.id) alt=ev.title.clone() loading="lazy"/>
+                    <img class="max-md:max-h-[24rem]" src=format!("/files/{}", ev.id) alt=ev.title.clone() loading="lazy"/>
                 </a>
                 {ev.original_name
                     .as_deref()
@@ -2981,7 +3048,7 @@ pub(super) fn EvidenceBlock(
         }
         .into_any(),
         EvidenceKind::File => view! {
-            <p class="mono evidence-part-empty">
+            <p class="mono text-sm">
                 {ev.original_name.clone().unwrap_or_default()}
                 <span class="muted">" · download to open"</span>
             </p>
@@ -2990,18 +3057,19 @@ pub(super) fn EvidenceBlock(
     };
 
     view! {
-        <section class="viewer evidence-viewer" data-kind=ev.kind.key() aria-labelledby=labelled_by>
+        <section class="viewer" data-kind=ev.kind.key() aria-labelledby=labelled_by>
             // `evidence-head` stays for the checklist page, which hides the title in its rows.
             <header class="viewer-head evidence-head">
-                <div class="viewer-title">
-                    <h3 id=heading_id>{ev.title.clone()}</h3>
+                <div class="viewer-title items-center gap-x-2 gap-y-1">
+                    <h3 id=heading_id class="text-md font-[600] wrap-anywhere">{ev.title.clone()}</h3>
                     <span class="chip neutral">{ev.kind.label()}</span>
-                    <span class="evidence-meta muted">
+                    // Who added it and when, on a line of its own.
+                    <span class="muted basis-full text-xs">
                         {ev.created_by.clone()} " · "
                         <time class="mono" datetime=ev.created_at.clone()>{ev.created_at.clone()}</time>
                     </span>
                 </div>
-                <div class="viewer-actions">
+                <div class="flex shrink-0 flex-wrap items-start gap-2">
                     {ev.kind.has_file()
                         .then(|| {
                             view! {
@@ -3064,7 +3132,7 @@ pub(super) fn EvidenceBlock(
             {(!elsewhere.is_empty())
                 .then(|| {
                     view! {
-                        <p class="also-on muted">"Also on " {super::evidence::join_labels(&elsewhere)}</p>
+                        <p class="muted m-0 border-b border-b-rule bg-raised px-4 py-2 text-sm wrap-anywhere">"Also on " {super::evidence::join_labels(&elsewhere)}</p>
                     }
                 })}
             {body}
@@ -3074,7 +3142,10 @@ pub(super) fn EvidenceBlock(
                 can_redact=redactable
                 pm=pm
             />
-            <footer class="viewer-foot hash mono" title="SHA-256 recorded when the evidence was added">
+            <footer
+                class="mono border-t border-t-rule px-4 py-2 text-sm wrap-anywhere text-ink-muted"
+                title="SHA-256 recorded when the evidence was added"
+            >
                 "sha256 " {ev.sha256.clone()}
                 {ev.redaction
                     .as_ref()
@@ -3238,7 +3309,7 @@ pub(super) fn AddEvidence(
         <div on:paste=on_paste on:drop=on_drop on:dragover=move |ev: leptos::ev::DragEvent| ev.prevent_default()>
         <div class="evidence-layout">
             <fieldset class="segmented evidence-types">
-                <legend class="visually-hidden">"Evidence type"</legend>
+                <legend class="sr-only">"Evidence type"</legend>
                 {EvidenceKind::ALL
                     .iter()
                     .map(|k| {
@@ -3258,7 +3329,7 @@ pub(super) fn AddEvidence(
                     })
                     .collect_view()}
             </fieldset>
-            <div class="evidence-pane">
+            <div class="min-w-0">
             {upload}
             <div hidden=move || kind.get().has_file()>
                 <ActionForm
@@ -3345,7 +3416,7 @@ pub(super) fn AddEvidence(
                         <input node_ref=title_input id="up-title" name="title" required maxlength="300" autocomplete="off"/>
                     </div>
                     <label
-                        class="dropzone field wide"
+                        class=DROPZONE
                         class:dragging=move || dragging.get()
                         on:dragover=move |_| dragging.set(true)
                         on:dragleave=move |_| dragging.set(false)
@@ -3353,7 +3424,7 @@ pub(super) fn AddEvidence(
                         <input
                             node_ref=file_input
                             id="up-file"
-                            class="visually-hidden"
+                            class="sr-only"
                             name="file"
                             type="file"
                             accept=move || (kind.get() != EvidenceKind::File).then_some("image/png,image/jpeg,image/gif,image/webp")
@@ -3368,10 +3439,10 @@ pub(super) fn AddEvidence(
                         />
                         <span class="dropzone-text">
                             {move || if kind.get() == EvidenceKind::File { "Drop or paste your file here. " } else { "Drop or paste your image here. " }}
-                            <span class="dropzone-link">"Select a file"</span>
+                            <span class="text-action [text-decoration:underline]">"Select a file"</span>
                             " from your computer."
                         </span>
-                        {move || chosen.get().map(|name| view! { <span class="dropzone-file mono">{name}</span> })}
+                        {move || chosen.get().map(|name| view! { <span class="mono max-w-full font-[600] wrap-anywhere">{name}</span> })}
                         <span id="up-file-help" class="help">
                             {move || if kind.get() == EvidenceKind::File { "Any file. It is hashed and only offered as a download." } else { "PNG, JPEG, GIF or WebP." }}
                         </span>
@@ -3426,7 +3497,7 @@ pub(super) fn AddEvidence(
         body.into_any()
     } else {
         view! {
-            <section class="section panel-static evidence-add" aria-labelledby="add-h">
+            <section class="section panel-static mt-6" aria-labelledby="add-h">
                 <h2 id="add-h">"Add evidence"</h2>
                 {body}
             </section>

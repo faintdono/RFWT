@@ -1,0 +1,9 @@
+# Dev builds only. Release builds must not use this flag: the Docker build
+# context leaves this file out, and CI release steps set an empty RUSTFLAGS.
+# For a local release build, run it with RUSTFLAGS="" as well.
+#
+# cargo-leptos passes this flag in dev mode; setting it here makes plain
+# `cargo build` and `cargo test` match. Without it the debug info spells out
+# every nested Leptos view type and the rfwt-server rlib grows past 10 GB.
+[build]
+rustflags = ["--cfg", "erase_components"]

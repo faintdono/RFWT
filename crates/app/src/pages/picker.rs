@@ -226,9 +226,11 @@ pub fn PeoplePicker(
                     }}
                 </ul>
             </div>
+            // The live status line. As an error it keeps the plain line's
+            // shape and only turns red, without the error box.
             <p
                 id=status_id
-                class="picker-status muted"
+                class="muted m-0 min-h-[1.25em] text-xs text-ink-muted [&.form-error]:[border:0] [&.form-error]:[background:none] [&.form-error]:p-0 [&.form-error]:text-danger"
                 class:form-error=move || error().is_some()
                 aria-live="polite"
             >

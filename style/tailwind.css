@@ -1,0 +1,420 @@
+/* Tailwind CSS v4, built by cargo-leptos and appended to main.css in
+   pkg/rfwt.css. Nothing is fetched at runtime: the output is plain CSS.
+
+   This file owns the role tokens (what a value is for). Their raw values, and
+   the light theme, are the world tokens in main.css. Markup uses the utilities
+   generated from these names: bg-panel, text-ink-muted, border-rule, text-sm,
+   rounded-base, max-md:hidden and so on.
+
+   Layer order is declared at the top of main.css: theme sits below the
+   hand-written layers, utilities above them, so a utility on an element wins
+   over the older component rule while pages are moved across. */
+
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+
+/* Class names are read from the Rust view code. */
+@source "../crates/app/src";
+@source "../crates/frontend/src";
+
+/* `with-actions:` applies when the element has a PAGE_ACTIONS block as a
+   direct child (pages/mod.rs). */
+@custom-variant with-actions (&:has(> .page-actions));
+
+/* `static`: every token is written out, because main.css reads them too. */
+@theme static {
+  /* Only this project's tokens; none of Tailwind's default palette or scale. */
+  --color-*: initial;
+  --font-*: initial;
+  --text-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+  --breakpoint-*: initial;
+
+  --color-ground: var(--w-ground);
+  --color-panel: var(--w-panel);
+  --color-raised: var(--w-raised);
+  --color-rule: var(--w-hairline);
+  --color-control-edge: var(--w-control-edge);
+  --color-ink: var(--w-ink);
+  --color-ink-muted: var(--w-muted);
+  --color-action: var(--w-blue);
+  --color-on-action: var(--w-on-blue);
+  --color-action-soft: var(--w-blue-soft);
+  --color-focus: var(--w-blue);
+  --color-danger: var(--w-coral);
+  --color-danger-soft: var(--w-coral-soft);
+  --color-ok: var(--w-green);
+  --color-ok-soft: var(--w-green-soft);
+  --color-warn: var(--w-amber);
+  --color-warn-soft: var(--w-amber-soft);
+  --color-sev-critical: var(--w-red);
+  --color-on-critical: var(--w-on-red);
+  --color-sev-high: var(--w-sev-high);
+  --color-sev-rather-high: var(--w-sev-rather-high);
+  --color-sev-medium: var(--w-sev-medium);
+  --color-sev-rather-low: var(--w-sev-rather-low);
+  --color-sev-low: var(--w-sev-low);
+  /* Info gets no hue: its text is muted ink, its marks the control edge. */
+  --color-sev-info: var(--w-control-edge);
+
+  --font-ui: var(--w-font-sans);
+  --font-data: var(--w-font-mono);
+
+  /* Sizes grow on very wide screens; see the roles layer in main.css. */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 22px;
+
+  /* p-1 is 4px, p-2 8px, p-3 12px, p-4 16px, p-6 24px, p-8 32px, p-12 48px. */
+  --spacing: 4px;
+
+  --radius-mark: 2px;
+  --radius-base: 4px;
+  --radius-pill: 999px;
+
+  --shadow-float: var(--w-shadow);
+
+  /* The widths main.css already breaks at. max-md: is "narrower than 768px". */
+  --breakpoint-xs: 481px;
+  --breakpoint-sm: 641px;
+  --breakpoint-md: 768px;
+  --breakpoint-lg: 961px;
+  --breakpoint-xl: 1025px;
+  --breakpoint-2xl: 1101px;
+  --breakpoint-3xl: 1920px;
+  --breakpoint-4xl: 2560px;
+}
+
+/* Small shared parts: tags, chips, code blocks and empty states. They stay
+   classes in the components layer, like `btn` below, while main.css still
+   restyles them in particular places. Their order here is their old order in
+   main.css; where two of them could apply to one element, the later one wins. */
+@layer components {
+  /* Tags: status and role. */
+  .tag {
+    @apply inline-block rounded-base border border-rule px-[7px] py-px whitespace-nowrap text-ink-muted;
+    font: 500 var(--text-sm) / 1.5 var(--font-ui);
+  }
+
+  .tag[data-status="active"] {
+    @apply border-control-edge text-ink;
+  }
+
+  /* State chips. Each state has a cue beyond its colour: warn is dashed,
+     danger is bold, neutral has no fill. */
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-base border border-rule px-2 py-px whitespace-nowrap text-ink-muted;
+    font: 500 var(--text-sm) / 18px var(--font-ui);
+  }
+
+  .chip .num {
+    @apply font-data;
+    font-weight: 600;
+  }
+
+  .chip.neutral {
+    @apply border-control-edge;
+  }
+
+  .chip.warn {
+    @apply bg-warn-soft text-warn;
+    border: 1px dashed color-mix(in srgb, var(--color-warn) 60%, transparent);
+  }
+
+  .chip.ok {
+    @apply bg-ok-soft text-ok;
+    border-color: color-mix(in srgb, var(--color-ok) 45%, transparent);
+  }
+
+  .chip.danger {
+    @apply bg-danger-soft text-danger;
+    font-weight: 600;
+    border-color: color-mix(in srgb, var(--color-danger) 45%, transparent);
+  }
+
+  .chip.action {
+    @apply bg-action-soft text-action;
+    border-color: color-mix(in srgb, var(--color-action) 45%, transparent);
+  }
+
+  /* Filter chips are buttons (aria-pressed): pill shape, full-size target. */
+  button.chip {
+    @apply min-h-(--control-h) cursor-pointer rounded-pill border-control-edge px-3 py-1 text-base;
+    background: none;
+  }
+
+  button.chip:hover {
+    color: var(--color-ink);
+    border-color: var(--color-ink-muted);
+  }
+
+  button.chip:active {
+    transform: scale(0.98);
+  }
+
+  button.chip[aria-pressed="true"] {
+    @apply border-action bg-action-soft text-ink;
+  }
+
+  /* Captured text: a well that scrolls sideways and keeps its line breaks. */
+  .code {
+    @apply m-0 max-w-full overflow-x-auto rounded-base border border-rule px-4 py-[14px] whitespace-pre-wrap;
+    background: var(--color-ground);
+    font: var(--text-base) / 1.6 var(--font-data);
+    overflow-wrap: anywhere;
+    tab-size: 4;
+  }
+
+  /* Nothing here yet, not found, no access. */
+  .empty {
+    @apply flex flex-col items-start gap-2 rounded-base p-8;
+    border: 1px dashed var(--color-rule);
+  }
+
+  .empty p {
+    max-width: 60ch;
+  }
+
+  /* The way out of an empty, not-found or no-access page: a full-size target. */
+  .empty > a {
+    @apply inline-block py-1;
+  }
+
+  @media (pointer: coarse) {
+    button.chip {
+      @apply min-h-11;
+    }
+
+    .empty > a {
+      @apply inline-flex min-h-11 items-center;
+    }
+  }
+
+  @media (max-width: 767px) {
+    .empty {
+      @apply p-4;
+    }
+  }
+}
+
+/* Buttons. One shape for every action; colour carries intent.
+
+   `btn` stays a class, in the components layer, because main.css still has
+   rules for buttons in particular places (`.row-actions .btn` and so on) and
+   those must keep winning over it. Give a button `btn`, plus `primary`,
+   `danger`, `danger-quiet` or `small`. */
+@layer components {
+  .btn {
+    @apply inline-flex max-w-full min-h-(--control-h) cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-base border border-control-edge bg-raised px-3 py-0 font-ui text-base leading-tight font-medium whitespace-nowrap text-ink no-underline select-none;
+  }
+
+  /* Not Tailwind's `hover:`: that one is skipped on touch screens. */
+  .btn:hover {
+    border-color: var(--color-ink-muted);
+    background: color-mix(in srgb, var(--color-raised) 88%, var(--color-ink));
+  }
+
+  .btn:active {
+    transform: scale(0.98);
+  }
+
+  .btn:disabled,
+  .btn[aria-disabled="true"] {
+    @apply cursor-not-allowed opacity-55;
+    transform: none;
+  }
+
+  /* Submitting: the label already says "Saving…"; the cursor agrees. */
+  .btn[aria-busy="true"] {
+    @apply cursor-progress;
+  }
+
+  .btn.primary {
+    @apply border-action bg-action font-semibold text-on-action;
+  }
+
+  .btn.primary:hover {
+    background: color-mix(in srgb, var(--color-action) 86%, var(--color-ink));
+  }
+
+  .btn.danger {
+    @apply border-danger bg-danger font-semibold text-ground;
+  }
+
+  .btn.danger:hover {
+    background: color-mix(in srgb, var(--color-danger) 86%, var(--color-ink));
+  }
+
+  .btn.danger-quiet {
+    @apply border-current bg-transparent text-danger;
+  }
+
+  .btn.danger-quiet:hover {
+    @apply bg-danger-soft;
+  }
+
+  .btn.small {
+    @apply min-h-(--control-h-small) px-2.5 py-0 text-sm;
+  }
+
+  /* Toggle filters: a button with aria-pressed reads as selected when on. */
+  .btn[aria-pressed="true"] {
+    @apply border-action bg-action-soft text-ink;
+  }
+
+  summary.btn {
+    @apply w-fit list-none;
+  }
+
+  summary.btn::-webkit-details-marker {
+    display: none;
+  }
+
+  /* Touch screens: every button is at least 44px each way. */
+  @media (pointer: coarse) {
+    .btn,
+    .btn.small {
+      @apply min-h-11;
+    }
+
+    .btn {
+      @apply min-w-11;
+    }
+  }
+
+  /* Narrow screens: a long label wraps instead of overflowing. */
+  @media (max-width: 767px) {
+    .btn {
+      @apply py-[5px] text-center whitespace-normal;
+    }
+  }
+}
+
+/* Form fields: a label over one control. `field` stays a class for the same
+   reason as `btn`: main.css still has rules for fields in particular places.
+   Add `wide` to span a form grid, `checkbox` for a box beside its label. */
+@layer components {
+  .field {
+    @apply flex min-w-0 flex-col gap-1.5;
+  }
+
+  .field.wide {
+    grid-column: 1 / -1;
+  }
+
+  .field > label {
+    @apply text-base font-medium;
+  }
+
+  .field input:not([type="checkbox"], [type="radio"]),
+  .field select,
+  .field textarea {
+    @apply w-full max-w-full min-h-(--control-h) rounded-base border border-control-edge px-2.5 py-[5px] text-ink text-ellipsis;
+    /* The shorthands, so nothing of the browser's own look is left over. */
+    background: var(--color-ground);
+    font: inherit;
+  }
+
+  .field input:not([type="checkbox"], [type="radio"]):hover,
+  .field select:hover,
+  .field textarea:hover {
+    border-color: var(--color-ink-muted);
+  }
+
+  .field [aria-invalid="true"] {
+    @apply border-danger;
+  }
+
+  .field :disabled {
+    @apply cursor-not-allowed opacity-55;
+  }
+
+  .field textarea {
+    @apply resize-y leading-normal;
+  }
+
+  .field textarea.mono {
+    font: var(--text-base) / 1.6 var(--font-data);
+  }
+
+  .field input.mono {
+    @apply font-data text-base;
+  }
+
+  .field input[type="file"] {
+    @apply p-[5px] text-ink-muted;
+  }
+
+  .field input[type="file"]::file-selector-button {
+    @apply mr-3 cursor-pointer rounded-base border border-control-edge px-3 py-1 text-ink;
+    background: var(--color-raised);
+    font: 500 var(--text-base) / 1.25 var(--font-ui);
+  }
+
+  .field input[type="file"]::file-selector-button:hover {
+    border-color: var(--color-ink-muted);
+  }
+
+  .field.checkbox {
+    @apply flex-row items-center gap-2 pb-[7px];
+    /* `end`, not Tailwind's `self-end` (flex-end): it also sits in grids. */
+    align-self: end;
+  }
+
+  .field.checkbox input {
+    @apply m-0 size-4;
+  }
+
+  /* One column of fields: the checkbox no longer lines up with a neighbour. */
+  @media (max-width: 960px) {
+    .field.checkbox {
+      @apply pb-0;
+      align-self: start;
+    }
+  }
+
+  /* Touch screens: controls are at least 44px tall. */
+  @media (pointer: coarse) {
+    .field input:not([type="checkbox"], [type="radio"]),
+    .field select,
+    .field.checkbox {
+      @apply min-h-11;
+    }
+
+    .field input[type="file"]::file-selector-button {
+      @apply min-h-9 py-1.5;
+    }
+
+    .field.checkbox input {
+      @apply size-5;
+    }
+  }
+}
+
+/* Help text under a control, and the result of a form. */
+@layer components {
+  .help {
+    @apply text-sm text-ink-muted;
+  }
+
+  .help.is-error {
+    @apply text-danger;
+  }
+
+  .form-error,
+  .form-ok {
+    @apply rounded-base border border-current px-3 py-2 text-base;
+  }
+
+  .form-error {
+    @apply bg-danger-soft text-danger;
+  }
+
+  .form-ok {
+    @apply text-ok;
+  }
+}

@@ -8,6 +8,7 @@ use super::{
     modal::Modal,
     ok_version,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{api::*, model::FindingTemplate};
 
 /// Administrators keep the approved write-ups that findings start from.
@@ -63,10 +64,10 @@ pub fn LibraryPage() -> impl IntoView {
 
     view! {
         <Title text="Finding library | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Finding library"</h1>
-                <p class="page-meta">
+                <p class=PAGE_META>
                     <Transition fallback=|| ()>
                         {move || Suspend::new(async move {
                             entries
@@ -84,7 +85,7 @@ pub fn LibraryPage() -> impl IntoView {
                     </Transition>
                 </p>
             </div>
-            <div class="page-actions">
+            <div class=PAGE_ACTIONS>
                 <button
                     type="button"
                     class="btn primary"
@@ -95,7 +96,7 @@ pub fn LibraryPage() -> impl IntoView {
                 </button>
             </div>
         </header>
-        <p class="muted measure library-intro">
+        <p class="muted measure -mt-2 mx-0 mb-5 text-sm">
             "Approved write-ups that testers start findings from. A finding keeps its own copy, so editing an entry never changes a report already written."
         </p>
         <Transition fallback=Loading>
@@ -121,14 +122,14 @@ pub fn LibraryPage() -> impl IntoView {
                         .into_any(),
                     Ok(list) => view! {
                         <div class="table-wrap" tabindex="0" role="region" aria-label="Finding library">
-                            <table class="data-table library-table">
+                            <table class="data-table">
                                 <thead>
                                     <tr>
-                                        <th scope="col" class="col-severity">"Severity"</th>
-                                        <th scope="col" class="num col-cvss">"Score"</th>
+                                        <th scope="col" class="w-[8rem]">"Severity"</th>
+                                        <th scope="col" class="num w-[7.5rem]">"Score"</th>
                                         <th scope="col">"Entry"</th>
                                         <th scope="col">
-                                            <span class="visually-hidden">"Actions"</span>
+                                            <span class="sr-only">"Actions"</span>
                                         </th>
                                     </tr>
                                 </thead>
@@ -147,7 +148,7 @@ pub fn LibraryPage() -> impl IntoView {
                                                     <td class="mono num cell-cvss" data-label="Score">
                                                         {score_cell(&t.cvss_vector)}
                                                     </td>
-                                                    <th scope="row" class="library-title-cell">{t.title.clone()}</th>
+                                                    <th scope="row">{t.title.clone()}</th>
                                                     <td class="row-actions">
                                                         <button
                                                             type="button"

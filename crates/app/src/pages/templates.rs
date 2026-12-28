@@ -6,6 +6,7 @@ use leptos::{html, prelude::*};
 use leptos_meta::Title;
 
 use super::{ConfirmDelete, Loading, action_error, err_text, error_view, ok_version};
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
@@ -28,6 +29,14 @@ fn mk_row(item: TemplateItem) -> BuilderRow {
         item,
     }
 }
+
+/// The line under the page header saying what templates are for.
+const INTRO: &str = "muted -mt-2 mx-0 mb-5 max-w-[72ch] text-sm";
+/// A cell of the builder's table: just room for its input; no padding once
+/// the rows stack on phones.
+const CELL: &str = "h-(--row-h) px-2 py-1 max-sm:h-auto max-sm:p-0";
+/// The CSV file input of the builder, with its "Choose file" button.
+const FILE_INPUT: &str = "max-w-full text-sm text-ink-muted file:mr-3 file:cursor-pointer file:rounded-base file:border file:border-solid file:border-control-edge file:bg-raised file:px-3 file:py-1 file:[font:inherit] file:text-ink max-md:text-[16px]";
 
 /// Example file offered for download, so the expected columns are obvious.
 const CSV_EXAMPLE: &str = "ref,category,title\r\nWEB-01,Authentication,Login form rejects default credentials\r\nWEB-02,Session management,Session cookie has Secure and HttpOnly flags\r\n";
@@ -151,12 +160,12 @@ pub fn ChecklistsPage() -> impl IntoView {
                                 Err(e) => error_view(e),
                                 Ok(list) if list.is_empty() => {
                                     view! {
-                                        <header class="page-header">
-                                            <div class="page-title">
+                                        <header class=PAGE_HEADER>
+                                            <div class=PAGE_TITLE>
                                                 <h1>"Checklists"</h1>
-                                                <p class="page-meta">"No checklists yet"</p>
+                                                <p class=PAGE_META>"No checklists yet"</p>
                                             </div>
-                                            <div class="page-actions">
+                                            <div class=PAGE_ACTIONS>
                                                 <button
                                                     type="button"
                                                     class="btn primary"
@@ -166,7 +175,7 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                 </button>
                                             </div>
                                         </header>
-                                        <p class="muted templates-intro">
+                                        <p class=INTRO>
                                             "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
                                         </p>
                                         {move || show_save_ok.get().then(|| view! { <p class="form-ok" role="status">"Checklist saved."</p> })}
@@ -190,17 +199,17 @@ pub fn ChecklistsPage() -> impl IntoView {
                                     let list_total = list.len();
                                     let items_total: i64 = list.iter().map(|t| t.item_count).sum();
                                     view! {
-                                        <header class="page-header">
-                                            <div class="page-title">
+                                        <header class=PAGE_HEADER>
+                                            <div class=PAGE_TITLE>
                                                 <h1>"Checklists"</h1>
-                                                <p class="page-meta">
+                                                <p class=PAGE_META>
                                                     <span class="num">{list_total}</span>
                                                     {if list_total == 1 { " checklist · " } else { " checklists · " }}
                                                     <span class="num">{items_total}</span>
                                                     {if items_total == 1 { " item" } else { " items" }}
                                                 </p>
                                             </div>
-                                            <div class="page-actions">
+                                            <div class=PAGE_ACTIONS>
                                                 <button
                                                     type="button"
                                                     class="btn primary"
@@ -210,18 +219,18 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                 </button>
                                             </div>
                                         </header>
-                                        <p class="muted templates-intro">
+                                        <p class=INTRO>
                                             "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
                                         </p>
                                         {move || show_save_ok.get().then(|| view! { <p class="form-ok" role="status">"Checklist saved."</p> })}
-                                        <div class="table-wrap templates-table" tabindex="0" role="region" aria-label="Checklists">
+                                        <div class="table-wrap" tabindex="0" role="region" aria-label="Checklists">
                                             <table class="data-table">
                                                 <thead>
                                                     <tr>
                                                         <th scope="col">"Checklist"</th>
                                                         <th scope="col">"Engagement type"</th>
                                                         <th scope="col" class="num">"Items"</th>
-                                                        <th scope="col"><span class="visually-hidden">"Actions"</span></th>
+                                                        <th scope="col"><span class="sr-only">"Actions"</span></th>
                                                     </tr>
                                                 </thead>
                                                 <tbody>
@@ -233,7 +242,7 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                             let delete_label = format!("Delete {}", t.name);
                                                             view! {
                                                                 <tr>
-                                                                    <th scope="row" class="template-title-cell">{t.name.clone()}</th>
+                                                                    <th scope="row" class="font-medium">{t.name.clone()}</th>
                                                                     <td data-label="Type">{t.engagement_type.clone()}</td>
                                                                     <td class="mono num" data-label="Items">{t.item_count}</td>
                                                                     <td class="row-actions">
@@ -283,10 +292,10 @@ pub fn ChecklistsPage() -> impl IntoView {
                 }
             }
         >
-            <header class="page-header">
-                <div class="page-title">
+            <header class=PAGE_HEADER>
+                <div class=PAGE_TITLE>
                     <h1>"Checklists"</h1>
-                    <p class="page-meta">
+                    <p class=PAGE_META>
                         {move || match editing.get() {
                             Some(t) => format!("Editing {}", t.name),
                             None => "New checklist".to_owned(),
@@ -400,9 +409,9 @@ fn Builder(
 
     view! {
         <section class="panel-static" aria-labelledby="builder-h">
-            <form class="builder" on:submit=on_submit>
-                <div class="builder-head">
-                    <h2 id="builder-h">
+            <form class="flex flex-col items-stretch gap-4" on:submit=on_submit>
+                <div class="flex items-center justify-between gap-4 max-md:flex-col max-md:items-start">
+                    <h2 id="builder-h" class="m-0">
                         {move || match editing.get() {
                             Some(t) => format!("Edit {}", t.name),
                             None => "New checklist".to_owned(),
@@ -440,10 +449,11 @@ fn Builder(
                     </div>
                 </div>
 
-                <div class="import-row">
-                    <div class="field">
+                // A dashed box: the file field takes the width, Import sits at its end.
+                <div class="flex flex-wrap items-end gap-3 rounded-base border border-dashed border-control-edge bg-ground px-4 py-3">
+                    <div class="field m-0 flex-[1_1_20rem]">
                         <label for="cl-file">"Import from CSV"</label>
-                        <input id="cl-file" type="file" accept=".csv,text/csv" node_ref=file_input aria-describedby="cl-file-help"/>
+                        <input id="cl-file" class=FILE_INPUT type="file" accept=".csv,text/csv" node_ref=file_input aria-describedby="cl-file-help"/>
                         <p id="cl-file-help" class="help">
                             "Columns: ref, category, title. Importing replaces the rows below. "
                             <a
@@ -454,9 +464,10 @@ fn Builder(
                             </a>
                         </p>
                     </div>
+                    // Lines up with the file input, above the help line.
                     <button
                         type="button"
-                        class="btn"
+                        class="btn mb-[1.6rem] max-md:mb-0"
                         on:click=import
                         disabled=move || importing.get() || loading.get()
                         aria-busy=move || importing.get().to_string()
@@ -477,14 +488,14 @@ fn Builder(
                     when=move || !loading.get()
                     fallback=Loading
                 >
-                    <div class="table-wrap builder-table" tabindex="0" role="region" aria-label="Checklist items">
+                    <div class="table-wrap" tabindex="0" role="region" aria-label="Checklist items">
                         <table class="data-table">
                             <thead>
                                 <tr>
                                     <th scope="col">"Ref"</th>
                                     <th scope="col">"Category"</th>
                                     <th scope="col">"Title"</th>
-                                    <th scope="col"><span class="visually-hidden">"Remove"</span></th>
+                                    <th scope="col"><span class="sr-only">"Remove"</span></th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -504,7 +515,7 @@ fn Builder(
                                         };
                                         view! {
                                             <tr>
-                                                <td class="builder-cell-ref" data-label="Ref">
+                                                <td class=CELL data-label="Ref">
                                                     <input
                                                         class="cell-input mono"
                                                         aria-label=move || format!("Ref, row {}", row_num())
@@ -513,7 +524,7 @@ fn Builder(
                                                         on:input=move |ev| set(|it, v| it.item_ref = v, event_target_value(&ev))
                                                     />
                                                 </td>
-                                                <td class="builder-cell-cat" data-label="Category">
+                                                <td class=CELL data-label="Category">
                                                     <input
                                                         class="cell-input"
                                                         aria-label=move || format!("Category, row {}", row_num())
@@ -522,7 +533,7 @@ fn Builder(
                                                         on:input=move |ev| set(|it, v| it.category = v, event_target_value(&ev))
                                                     />
                                                 </td>
-                                                <td class="wide-cell builder-cell-title" data-label="Title">
+                                                <td class=format!("{CELL} w-[55%] max-sm:col-span-full max-sm:w-full") data-label="Title">
                                                     <input
                                                         class="cell-input"
                                                         aria-label=move || format!("Title, row {}", row_num())
@@ -531,7 +542,7 @@ fn Builder(
                                                         on:input=move |ev| set(|it, v| it.title = v, event_target_value(&ev))
                                                     />
                                                 </td>
-                                                <td class="num builder-cell-remove">
+                                                <td class=format!("{CELL} num max-sm:col-span-full")>
                                                     <button
                                                         type="button"
                                                         class="btn small danger-quiet"
@@ -568,7 +579,7 @@ fn Builder(
                     >
                         "Add item"
                     </button>
-                    <span class="muted builder-count" aria-live="polite">{move || item_count(rows.with(Vec::len) as i64)}</span>
+                    <span class="muted text-sm [font-variant-numeric:tabular-nums]" aria-live="polite">{move || item_count(rows.with(Vec::len) as i64)}</span>
                 </div>
                 {move || {
                     attempted

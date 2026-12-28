@@ -10,12 +10,47 @@ use super::{
     modal::Modal,
     ok_version, use_engagement, use_id, with_id,
 };
+use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
-        ChecklistEntry, CurrentUser, EvidenceOwner, FindingSummary, ItemStatus, Role, item_count,
+        ChecklistComment, ChecklistEntry, ChecklistTemplate, CurrentUser, EvidenceOwner,
+        FindingSummary, ItemEvidence, ItemStatus, Role, item_count,
     },
 };
+
+// Layout of this page, as Tailwind utilities. A few classes stay because
+// main.css still styles them: `check-title`, `note-form`, `tab-count` and
+// `status-select` whole, and `check-detail` and `evidence-row` for what they
+// change inside the shared evidence viewer.
+
+type ItemEvidenceResource = Resource<Result<Vec<ItemEvidence>, ServerFnError>>;
+type ItemCommentsResource = Resource<Result<Vec<ChecklistComment>, ServerFnError>>;
+
+/// A rule above every row of a list but the first.
+const RULE_ABOVE: &str = "not-first:border-t not-first:border-t-rule";
+/// One item's row. Columns: ref, title (the expand toggle), count chips,
+/// status. Narrower, the ref, title and chips stack beside the status; on a
+/// phone the title and chips take the full width under the ref and status.
+/// The row is lit while hovered and while its item is open.
+const ROW: &str = "grid min-h-(--row-h) grid-cols-[8.5rem_minmax(0,1fr)_auto_9rem] items-center gap-4 px-4 py-1 max-xl:grid-cols-[minmax(0,1fr)_9rem] max-xl:gap-x-3 max-xl:gap-y-1 max-xl:px-3 max-xl:py-2 max-xs:grid-cols-[minmax(0,1fr)_minmax(8.5rem,9.5rem)] xl:pointer-coarse:gap-y-2 motion-safe:[transition:background-color_120ms_ease] [&:hover]:bg-raised group-[.open]/item:bg-raised";
+/// The toggle's arrowhead: two edges of a small square, turned to point right,
+/// and down while the item is open.
+const CARET: &str = "mx-1 my-0 h-[0.4rem] w-[0.4rem] shrink-0 border-r-[1.5px] border-b-[1.5px] border-r-current border-b-current text-ink-muted [transform:rotate(-45deg)] motion-safe:[transition:transform_140ms_cubic-bezier(0.16,1,0.3,1)] group-[.open]/item:[transform:rotate(45deg)]";
+/// Where the status sits once the row stacks: beside all three lines, and on
+/// a phone beside the ref only.
+const STATUS_CELL: &str = "max-xl:[grid-area:1/2/4/3] max-xl:self-center max-xs:[grid-area:1/2]";
+/// The status as text, for people who cannot change it, in its status colour.
+const STATUS_TEXT: &str = "text-right text-sm data-[status=finding]:text-danger data-[status=n-a]:text-ink-muted data-[status=no-issue]:text-ok data-[status=not-started]:text-ink-muted";
+/// A titled part of an open item: a heading over its content.
+const SECTION: &str = "flex min-w-0 flex-col gap-2";
+/// A bordered list of rows on the panel colour.
+const BOXED_LIST: &str = "plain flex flex-col rounded-base border border-rule bg-panel";
+/// The line that opens a piece of evidence: kind, title, then where it comes
+/// from at the far end. Open, it spans the box with a rule under it.
+const EVIDENCE_SUMMARY: &str = "group/summary flex min-h-(--row-h) cursor-pointer items-center gap-3 px-3 py-1 text-sm [list-style:none] max-md:flex-wrap pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease] focus-visible:[outline:2px_solid_var(--color-focus)] focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden [&:hover]:bg-raised [[open]>&]:-mx-3 [[open]>&]:mt-0 [[open]>&]:mb-3 [[open]>&]:border-b [[open]>&]:border-b-rule";
+/// Free text as it was typed, kept to a readable width.
+const TYPED_TEXT: &str = "description max-w-[72ch] whitespace-pre-wrap";
 
 /// A category heading and its items.
 type Category = (String, Vec<ChecklistEntry>);
@@ -57,6 +92,8 @@ pub fn ChecklistPage() -> impl IntoView {
     let add_comment = ServerAction::<AddChecklistComment>::new();
     let delete_comment = ServerAction::<DeleteChecklistComment>::new();
     let add_checklist = ServerAction::<AddChecklistToEngagement>::new();
+    // For the "Add a checklist" dialog. Made here, outside the `Suspend` below.
+    let templates = Resource::new(|| (), |_| list_checklist_templates());
     let remove_checklist = ServerAction::<RemoveChecklistFromEngagement>::new();
     let add_evidence = ServerAction::<AddTextEvidence>::new();
     let remove_evidence = ServerAction::<DeleteEvidence>::new();
@@ -178,6 +215,43 @@ pub fn ChecklistPage() -> impl IntoView {
         |(id, _)| with_id(id, list_findings),
     );
 
+    // Evidence and comments of the open item. Made here, outside the `Suspend`
+    // below: a resource made inside it gets a different id on the server and
+    // in the browser, and the page then fails to hydrate with a row open.
+    let evidence: ItemEvidenceResource = Resource::new(
+        move || {
+            (
+                id.get(),
+                open.get(),
+                ok_add_evidence.get(),
+                ok_remove_evidence.get(),
+                links.version(),
+            )
+        },
+        |(id, open, ..)| async move {
+            match (id, open) {
+                (Some(id), Some(item_id)) => list_checklist_evidence(id, item_id).await,
+                _ => Ok(Vec::new()),
+            }
+        },
+    );
+    let comments: ItemCommentsResource = Resource::new(
+        move || {
+            (
+                id.get(),
+                open.get(),
+                ok_add_comment.get(),
+                ok_delete_comment.get(),
+            )
+        },
+        |(id, open, ..)| async move {
+            match (id, open) {
+                (Some(id), Some(item_id)) => list_checklist_comments(id, item_id).await,
+                _ => Ok(Vec::new()),
+            }
+        },
+    );
+
     view! {
         <super::live::LiveNote live=live/>
         // Outer Transition awaits engagement; AddChecklist Modal sits outside the inner
@@ -225,13 +299,13 @@ pub fn ChecklistPage() -> impl IntoView {
 
                                 view! {
                                     <Title text=format!("Checklist | {ename} | RFWT")/>
-                                    <header class="page-header">
-                                        <div class="page-title">
+                                    <header class=PAGE_HEADER>
+                                        <div class=PAGE_TITLE>
                                             <h1>"Checklist"</h1>
                                             {(!items.is_empty())
                                                 .then(|| {
                                                     view! {
-                                                        <p class="page-meta">
+                                                        <p class=PAGE_META>
                                                             {(list_total > 1)
                                                                 .then(|| {
                                                                     view! {
@@ -250,7 +324,7 @@ pub fn ChecklistPage() -> impl IntoView {
                                         {(!items.is_empty() || role.can_manage())
                                             .then(|| {
                                                 view! {
-                                                    <div class="page-actions">
+                                                    <div class=PAGE_ACTIONS>
                                                         {(!items.is_empty())
                                                             .then(|| {
                                                                 view! {
@@ -324,7 +398,7 @@ pub fn ChecklistPage() -> impl IntoView {
                                                 let item_total = statuses.len();
                                                 Some(view! {
                                                     <section
-                                                        class="tab-panel"
+                                                        class="flex flex-col gap-6"
                                                         role="tabpanel"
                                                         id="checklist-panel"
                                                         aria-labelledby=format!("checklist-tab-{index}")
@@ -339,15 +413,16 @@ pub fn ChecklistPage() -> impl IntoView {
                                                                     .filter(|i| i.status != ItemStatus::NotStarted)
                                                                     .count();
                                                                 view! {
-                                                                    <div class="check-group">
-                                                                        <h2 class="check-group-head">
-                                                                            <span class="check-group-name">{category}</span>
-                                                                            <span class="check-group-count num">
+                                                                    <div class="flex flex-col gap-2">
+                                                                        // A small heading in capitals with the tested count.
+                                                                        <h2 class="m-0 flex items-baseline gap-2 text-xs leading-[1.4] font-[600] tracking-[0.06em] text-ink-muted uppercase">
+                                                                            <span class="min-w-0 wrap-anywhere">{category}</span>
+                                                                            <span class="num font-data font-[400] tracking-[0] [font-variant-numeric:tabular-nums]">
                                                                                 {format!("{group_tested}/{group_total}")}
-                                                                                <span class="visually-hidden">" tested"</span>
+                                                                                <span class="sr-only">" tested"</span>
                                                                             </span>
                                                                         </h2>
-                                                                        <ul class="plain check-list">
+                                                                        <ul class="plain overflow-hidden rounded-base border border-rule bg-panel">
                                                                             {rows
                                                                                 .into_iter()
                                                                                 .map(|item| {
@@ -374,6 +449,8 @@ pub fn ChecklistPage() -> impl IntoView {
                                                                                             delete_comment=delete_comment
                                                                                             add_evidence=add_evidence
                                                                                             remove_evidence=remove_evidence
+                                                                                            evidence=evidence
+                                                                                            comments=comments
                                                                                         />
                                                                                     }
                                                                                 })
@@ -411,7 +488,7 @@ pub fn ChecklistPage() -> impl IntoView {
                         .then(|| {
                             view! {
                                 <Modal open=adding title="Add a checklist">
-                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen open=adding/>
+                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen open=adding templates=templates/>
                                 </Modal>
                             }
                         })}
@@ -499,7 +576,7 @@ fn ChecklistTabs(
 
     view! {
         <div class="tabbar">
-            <div class="tabs" role="tablist" aria-label="Checklists" on:keydown=on_keydown>
+            <div class="flex min-w-0 flex-wrap gap-2" role="tablist" aria-label="Checklists" on:keydown=on_keydown>
                 {tabs
                     .into_iter()
                     .enumerate()
@@ -525,10 +602,13 @@ fn ChecklistTabs(
                                 tabindex=move || if is_current() { "0" } else { "-1" }
                                 on:click=move |_| select(pick.clone())
                             >
-                                <span class="tab-name">{name}</span>
+                                // One line, cut with an ellipsis; on a phone the name wraps.
+                                <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap wrap-anywhere max-md:overflow-visible max-md:text-clip max-md:whitespace-normal">
+                                    {name}
+                                </span>
                                 <span class="tab-count mono">
                                     {format!("{tested}/{total}")}
-                                    <span class="visually-hidden">" tested"</span>
+                                    <span class="sr-only">" tested"</span>
                                 </span>
                             </button>
                         }
@@ -548,7 +628,7 @@ fn RemoveChecklist(
     action: ServerAction<RemoveChecklistFromEngagement>,
 ) -> impl IntoView {
     view! {
-        <section class="section danger-zone" aria-labelledby="remove-checklist-h">
+        <section class="section danger-zone mt-2" aria-labelledby="remove-checklist-h">
             <h2 id="remove-checklist-h">"Remove this checklist"</h2>
             <p class="muted">
                 {format!(
@@ -601,6 +681,8 @@ fn CheckRow(
     delete_comment: ServerAction<DeleteChecklistComment>,
     add_evidence: ServerAction<AddTextEvidence>,
     remove_evidence: ServerAction<DeleteEvidence>,
+    evidence: ItemEvidenceResource,
+    comments: ItemCommentsResource,
 ) -> impl IntoView {
     let eid = engagement;
     let item_id = item.id;
@@ -664,9 +746,13 @@ fn CheckRow(
     };
 
     view! {
-        <li class="check-item" class:open=is_open>
-            <div class="check-row">
-                <span class="mono check-id">{item.item_ref.clone()}</span>
+        // `open` is set while the item is expanded; the row and the arrowhead
+        // read it through the `item` group.
+        <li class=format!("group/item {RULE_ABOVE}") class:open=is_open>
+            <div class=ROW>
+                <span class="mono truncate font-data text-sm text-ink-muted [font-variant-numeric:tabular-nums] max-xl:[grid-area:1/1]">
+                    {item.item_ref.clone()}
+                </span>
                 <button
                     type="button"
                     class="check-title"
@@ -677,10 +763,10 @@ fn CheckRow(
                     }
                     on:click=toggle
                 >
-                    <span class="check-caret" aria-hidden="true"></span>
+                    <span class=CARET aria-hidden="true"></span>
                     {item.title.clone()}
                 </button>
-                <span class="check-markers">
+                <span class="flex flex-wrap justify-end gap-1 whitespace-nowrap max-xl:[grid-area:3/1] max-xl:justify-start max-xl:whitespace-normal max-xs:[grid-area:3/1/4/-1]">
                     {markers
                         .into_iter()
                         .map(|(class, text)| view! { <span class=class>{text}</span> })
@@ -688,13 +774,13 @@ fn CheckRow(
                 </span>
                 {if role.can_contribute() {
                     view! {
-                        <label class="visually-hidden" for=select_id.clone()>
+                        <label class="sr-only" for=select_id.clone()>
                             "Status for " {item.item_ref.clone()}
                         </label>
                         <select
                             id=select_id
                             node_ref=status_select
-                            class="status-select"
+                            class=format!("status-select {STATUS_CELL}")
                             data-status=status.key()
                             on:change=move |ev| {
                                 dispatched_here.set(true);
@@ -713,7 +799,7 @@ fn CheckRow(
                     }
                         .into_any()
                 } else {
-                    view! { <span class="status-text" data-status=status.key()>{status.label()}</span> }.into_any()
+                    view! { <span class=format!("{STATUS_TEXT} {STATUS_CELL}") data-status=status.key()>{status.label()}</span> }.into_any()
                 }}
             </div>
             <Show when=is_open>
@@ -732,6 +818,8 @@ fn CheckRow(
                     delete_comment=delete_comment
                     add_evidence=add_evidence
                     remove_evidence=remove_evidence
+                    evidence=evidence
+                    comments=comments
                 />
             </Show>
         </li>
@@ -754,25 +842,13 @@ fn CheckDetail(
     delete_comment: ServerAction<DeleteChecklistComment>,
     add_evidence: ServerAction<AddTextEvidence>,
     remove_evidence: ServerAction<DeleteEvidence>,
+    evidence: ItemEvidenceResource,
+    comments: ItemCommentsResource,
 ) -> impl IntoView {
     let eid = engagement;
     let item_id = item.id;
     let me = expect_context::<CurrentUser>();
     let links = expect_context::<super::evidence::LinkActions>();
-    let ok_add_evidence = ok_trigger(add_evidence);
-    let ok_remove_evidence = ok_trigger(remove_evidence);
-    let ok_add_comment = ok_trigger(add_comment);
-    let ok_delete_comment = ok_trigger(delete_comment);
-    let evidence = Resource::new(
-        move || {
-            (
-                ok_add_evidence.get(),
-                ok_remove_evidence.get(),
-                links.version(),
-            )
-        },
-        move |_| list_checklist_evidence(eid, item_id),
-    );
     let evidence_heading = format!("evidence-{item_id}-h");
     // The add form stays tucked away in a modal until asked for, except right
     // after an upload for this item, when it opens once and clears `?upload=`.
@@ -811,10 +887,6 @@ fn CheckDetail(
         }
         v
     });
-    let comments = Resource::new(
-        move || (ok_add_comment.get(), ok_delete_comment.get()),
-        move |_| list_checklist_comments(eid, item_id),
-    );
     let comment_form = NodeRef::<leptos::html::Form>::new();
     Effect::new(move |prev: Option<usize>| {
         let v = add_comment.version().get();
@@ -856,9 +928,14 @@ fn CheckDetail(
     let comment_heading = format!("comment-{item_id}-h");
 
     view! {
-        <div class="check-detail" id=id>
-            <div class="check-detail-main">
-                <section class="check-section" aria-labelledby=note_heading.clone()>
+        // Note, evidence and comments beside the linked findings, indented to
+        // line up with the title column; one column on narrower screens.
+        <div
+            class="check-detail grid grid-cols-[minmax(0,2fr)_minmax(14rem,1fr)] gap-x-8 gap-y-6 border-t border-t-rule bg-ground pt-5 pr-4 pb-6 pl-[calc(8.5rem+var(--space-4)*2)] max-xl:grid-cols-[minmax(0,1fr)] max-xl:pl-4 max-md:px-3 max-md:pt-4 max-md:pb-5"
+            id=id
+        >
+            <div class="flex min-w-0 flex-col gap-6">
+                <section class=SECTION aria-labelledby=note_heading.clone()>
                     <h3 id=note_heading.clone()>"Testing note"</h3>
                     {if role.can_contribute() {
                         view! {
@@ -869,7 +946,7 @@ fn CheckDetail(
                             >
                                 <input type="hidden" name="id" value=eid/>
                                 <input type="hidden" name="item_id" value=item_id/>
-                                <label class="visually-hidden" for=note_id.clone()>"Testing note"</label>
+                                <label class="sr-only" for=note_id.clone()>"Testing note"</label>
                                 <textarea
                                     id=note_id.clone()
                                     name="note"
@@ -900,7 +977,7 @@ fn CheckDetail(
                     } else if item.note.is_empty() {
                         view! { <p class="muted">"No note yet."</p> }.into_any()
                     } else {
-                        view! { <p class="description">{item.note.clone()}</p> }.into_any()
+                        view! { <p class=TYPED_TEXT>{item.note.clone()}</p> }.into_any()
                     }}
                     {item
                         .updated_at
@@ -915,7 +992,7 @@ fn CheckDetail(
                         })}
                 </section>
 
-                <section class="check-section" aria-labelledby=evidence_heading.clone()>
+                <section class=SECTION aria-labelledby=evidence_heading.clone()>
                     <h3 id=evidence_heading.clone()>"Evidence"</h3>
                     <Suspense fallback=Loading>
                         {move || Suspend::new(async move {
@@ -935,7 +1012,7 @@ fn CheckDetail(
                                 }
                                 Ok(list) => {
                                     view! {
-                                        <ul class="plain item-evidence">
+                                        <ul class=BOXED_LIST>
                                             {list
                                                 .into_iter()
                                                 .map(|e| {
@@ -950,12 +1027,15 @@ fn CheckDetail(
                                                         .map(|l| l.label.clone())
                                                         .collect();
                                                     view! {
-                                                        <li>
-                                                            <details class="evidence-row">
-                                                                <summary>
+                                                        <li class=RULE_ABOVE>
+                                                            <details class="evidence-row open:px-3 open:pt-0 open:pb-3">
+                                                                <summary class=EVIDENCE_SUMMARY>
                                                                     <span class="chip neutral">{e.evidence.kind.label()}</span>
-                                                                    <span class="evidence-row-title">{e.evidence.title.clone()}</span>
-                                                                    <span class="muted evidence-row-origin">
+                                                                    // Takes the action colour while the line is hovered.
+                                                                    <span class="min-w-0 overflow-hidden font-[500] text-ellipsis whitespace-nowrap max-md:flex-[1_1_10rem] max-md:wrap-anywhere max-md:whitespace-normal group-[:hover]/summary:text-action">
+                                                                        {e.evidence.title.clone()}
+                                                                    </span>
+                                                                    <span class="muted ml-auto max-w-[45%] min-w-0 overflow-hidden text-xs text-ellipsis whitespace-nowrap max-md:ml-0 max-md:basis-full max-md:whitespace-normal">
                                                                         {match (&from, others.as_slice()) {
                                                                             (Some((_, title)), _) => format!("From finding: {title}"),
                                                                             (None, []) => "On this item".to_owned(),
@@ -967,7 +1047,9 @@ fn CheckDetail(
                                                                 {from
                                                                     .map(|(fid, _)| {
                                                                         view! {
-                                                                            <a class="evidence-row-link" href=format!("/engagements/{eid}/findings/{fid}")>
+                                                                            <a
+                                                                                class="mb-2 inline-flex min-h-[24px] items-center py-[3px] text-sm pointer-coarse:min-h-[44px]"
+                                                                                href=format!("/engagements/{eid}/findings/{fid}")>
                                                                                 "Open the finding"
                                                                             </a>
                                                                         }
@@ -1026,7 +1108,7 @@ fn CheckDetail(
                         })}
                 </section>
 
-                <section class="check-section" aria-labelledby=comment_heading.clone()>
+                <section class=SECTION aria-labelledby=comment_heading.clone()>
                     <h3 id=comment_heading.clone()>"Comments"</h3>
                     <Suspense fallback=Loading>
                         {move || {
@@ -1036,17 +1118,17 @@ fn CheckDetail(
                                     Err(e) => view! { <p class="form-error" role="alert">{err_text(&e)}</p> }.into_any(),
                                     Ok(list) if list.is_empty() => view! { <p class="muted">"No comments yet."</p> }.into_any(),
                                     Ok(list) => view! {
-                                        <ul class="plain comments">
+                                        <ul class="plain flex flex-col">
                                             {list
                                                 .into_iter()
                                                 .map(|c| {
                                                     let removable = role.can_manage() || (role.can_contribute() && c.author_id == me.id);
                                                     let delete_label = format!("Delete comment by {}", c.author);
                                                     view! {
-                                                        <li class="comment">
-                                                            <div class="comment-head">
+                                                        <li class=format!("flex flex-col gap-1 px-0 py-3 first:pt-0 {RULE_ABOVE}")>
+                                                            <div class="flex flex-wrap items-center gap-2 text-sm">
                                                                 <strong>{c.author}</strong>
-                                                                <span class="muted mono">{c.created_at}</span>
+                                                                <span class="muted mono text-xs [font-variant-numeric:tabular-nums]">{c.created_at}</span>
                                                                 {removable
                                                                     .then(|| {
                                                                         view! {
@@ -1074,7 +1156,7 @@ fn CheckDetail(
                                                                         }
                                                                     })}
                                                             </div>
-                                                            <p class="description">{c.body}</p>
+                                                            <p class=TYPED_TEXT>{c.body}</p>
                                                         </li>
                                                     }
                                                 })
@@ -1098,7 +1180,7 @@ fn CheckDetail(
                                 >
                                     <input type="hidden" name="id" value=eid/>
                                     <input type="hidden" name="item_id" value=item_id/>
-                                    <label class="visually-hidden" for=comment_id.clone()>"New comment"</label>
+                                    <label class="sr-only" for=comment_id.clone()>"New comment"</label>
                                     <textarea
                                         id=comment_id.clone()
                                         name="body"
@@ -1123,7 +1205,10 @@ fn CheckDetail(
                 </section>
             </div>
 
-            <aside class="check-detail-side" aria-label="Linked findings">
+            <aside
+                class=format!("{SECTION} rounded-base border border-rule bg-panel px-4 py-3 [align-self:start]")
+                aria-label="Linked findings"
+            >
                 <h3>"Linked findings"</h3>
                 {if linked.is_empty() {
                     view! {
@@ -1138,22 +1223,24 @@ fn CheckDetail(
                         .into_any()
                 } else {
                     view! {
-                        <ul class="plain linked-findings">
+                        <ul class="plain flex flex-col gap-2">
                             {linked
                                 .into_iter()
                                 .map(|f| {
                                     let evidence = f.evidence_count;
                                     view! {
-                                        <li>
+                                        <li class="flex min-w-0 flex-wrap items-baseline gap-2 text-sm">
                                             <SeverityTag severity=f.severity/>
-                                            <a href=format!("/engagements/{eid}/findings/{}", f.id)>{f.title}</a>
+                                            <a class="min-w-0 wrap-anywhere" href=format!("/engagements/{eid}/findings/{}", f.id)>
+                                                {f.title}
+                                            </a>
                                             {if evidence > 0 {
                                                 view! {
-                                                    <span class="chip neutral">{plural(evidence, "evidence", "evidence")}</span>
+                                                    <span class="chip neutral ml-auto">{plural(evidence, "evidence", "evidence")}</span>
                                                 }
                                                     .into_any()
                                             } else {
-                                                view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                                view! { <span class="chip warn ml-auto">"No evidence yet"</span> }.into_any()
                                             }}
                                         </li>
                                     }
@@ -1167,10 +1254,14 @@ fn CheckDetail(
                     .can_contribute()
                     .then(|| {
                         view! {
-                            <a class="btn small" href=format!("/engagements/{eid}/findings?from_item={item_id}")>
+                            // A long label wraps and centres in the narrow column.
+                            <a
+                                class="btn small mt-2 self-start text-center wrap-anywhere whitespace-normal"
+                                href=format!("/engagements/{eid}/findings?from_item={item_id}")
+                            >
                                 "New finding from this item"
                             </a>
-                            <p class="help">"Links the item and its evidence to the new finding."</p>
+                            <p class="help m-0">"Links the item and its evidence to the new finding."</p>
                         }
                     })}
             </aside>
@@ -1186,8 +1277,11 @@ fn AddChecklist(
     action: ServerAction<AddChecklistToEngagement>,
     chosen: RwSignal<Option<String>>,
     open: RwSignal<bool>,
+    /// Created by the page, not here: a resource made inside the page's
+    /// `Suspend` gets a different id on the server and in the browser, and
+    /// hydration fails.
+    templates: Resource<Result<Vec<ChecklistTemplate>, ServerFnError>>,
 ) -> impl IntoView {
-    let templates = Resource::new(|| (), |_| list_checklist_templates());
     let picker = NodeRef::<leptos::html::Select>::new();
     let submitted_here = RwSignal::new(false);
     let has_templates =

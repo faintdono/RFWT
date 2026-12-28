@@ -8,6 +8,7 @@ use leptos_router::hooks::use_query_map;
 use super::{
     ConfirmDelete, Loading, action_error, error_view, form_status, modal::Modal, ok_version,
 };
+use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{BrandContext, api::*, model::EngagementFieldType};
 
 const STANDARD_FIELDS: &[(&str, &str, &str, &str)] = &[
@@ -106,10 +107,10 @@ pub fn CustomizationPage() -> impl IntoView {
 
     view! {
         <Title text="Customization | RFWT"/>
-        <header class="page-header">
-            <div class="page-title">
+        <header class=PAGE_HEADER>
+            <div class=PAGE_TITLE>
                 <h1>"Customization"</h1>
-                <p class="page-meta">
+                <p class=PAGE_META>
                     "Company CI branding and custom fields for engagements."
                 </p>
             </div>
@@ -146,10 +147,11 @@ pub fn CustomizationPage() -> impl IntoView {
                     let has_logo = brand.has_logo;
                     let logo_src = format!("/brand/logo?v={}", brand.logo_version);
                     view! {
-                        <div class="ci-grid">
-                            <div class="ci-preview-box">
-                                <span class="ci-preview-label">"Wordmark preview"</span>
-                                <div class="ci-wordmark-preview">
+                        // The preview beside the controls; stacked on narrow screens.
+                        <div class="mt-4 grid grid-cols-[minmax(220px,16rem)_minmax(0,1fr)] gap-6 [align-items:start] max-md:grid-cols-[minmax(0,1fr)]">
+                            <div class="flex flex-col gap-2 rounded-base border border-rule bg-ground p-4">
+                                <span class="text-xs tracking-[0.05em] text-ink-muted uppercase">"Wordmark preview"</span>
+                                <div class="inline-flex items-center gap-2.5 text-md font-[700] tracking-[0.12em]">
                                     {if has_logo {
                                         view! {
                                             <img class="brand-logo" src=logo_src alt="Company logo"/>
@@ -161,22 +163,24 @@ pub fn CustomizationPage() -> impl IntoView {
                                         }
                                             .into_any()
                                     }}
-                                    <span class="wordmark-text">"RFWT"</span>
+                                    <span class="shrink-0">"RFWT"</span>
                                     {(!company_name.is_empty()).then(|| {
                                         view! { <span class="brand-company">{company_name.clone()}</span> }
                                     })}
                                 </div>
                             </div>
 
-                            <div class="ci-controls">
+                            <div class="flex min-w-0 flex-col gap-4">
+                                // A form in a panel is a column; this one is a row
+                                // that wraps: the file field, then its button.
                                 <form
-                                    class="ci-upload-form"
+                                    class="flex-row flex-wrap items-end"
                                     method="post"
                                     action="/admin/brand/logo"
                                     enctype="multipart/form-data"
                                     on:submit=move |_| uploading_logo.set(true)
                                 >
-                                    <div class="field">
+                                    <div class="field flex-[1_1_16rem]">
                                         <label for="ci-logo-file">"Company logo (PNG, JPEG, GIF, WebP · max 2 MB)"</label>
                                         <input
                                             id="ci-logo-file"
@@ -186,7 +190,7 @@ pub fn CustomizationPage() -> impl IntoView {
                                             required
                                         />
                                     </div>
-                                    <div class="ci-upload-actions">
+                                    <div>
                                         <button
                                             type="submit"
                                             class="btn primary"
@@ -226,8 +230,9 @@ pub fn CustomizationPage() -> impl IntoView {
                                 })}
 
                                 <ActionForm action=update_name>
-                                    <div class="field-row ci-name-row">
-                                        <div class="field">
+                                    // The name field takes the width, its button stays beside it.
+                                    <div class="field-row flex flex-wrap items-end gap-3">
+                                        <div class="field min-w-0 flex-[1_1_16rem]">
                                             <label for="ci-company-name">"Organization name (optional)"</label>
                                             <input
                                                 id="ci-company-name"
@@ -239,7 +244,7 @@ pub fn CustomizationPage() -> impl IntoView {
                                         </div>
                                         <button
                                             type="submit"
-                                            class="btn"
+                                            class="btn flex-none"
                                             disabled=move || update_name.pending().get()
                                             aria-busy=move || update_name.pending().get().to_string()
                                         >
@@ -353,7 +358,7 @@ pub fn CustomizationPage() -> impl IntoView {
                                             <th scope="col">"Key"</th>
                                             <th scope="col">"Type"</th>
                                             <th scope="col">"Required"</th>
-                                            <th scope="col"><span class="visually-hidden">"Actions"</span></th>
+                                            <th scope="col"><span class="sr-only">"Actions"</span></th>
                                         </tr>
                                     </thead>
                                     <tbody>
@@ -367,7 +372,7 @@ pub fn CustomizationPage() -> impl IntoView {
                                                         <th scope="row">
                                                             {f.label.clone()}
                                                             {(!f.help_text.is_empty()).then(|| {
-                                                                view! { <div class="muted field-sub-help">{f.help_text.clone()}</div> }
+                                                                view! { <div class="muted mt-0.5 text-xs font-[400]">{f.help_text.clone()}</div> }
                                                             })}
                                                         </th>
                                                         <td class="mono muted" data-label="Key">{f.key.clone()}</td>

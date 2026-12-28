@@ -61,7 +61,12 @@ pub(super) fn use_live(id: Memo<Option<i64>>) -> Live {
 #[component]
 pub(super) fn LiveNote(live: Live) -> impl IntoView {
     view! {
-        <p class="live-note" role="status" aria-live="polite">
+        // A small box fixed to the bottom corner; nothing shows while it is empty.
+        <p
+            class="pointer-events-none fixed end-4 bottom-4 z-20 m-0 rounded-base border border-rule bg-panel px-3 py-2 text-sm text-ink-muted empty:hidden"
+            role="status"
+            aria-live="polite"
+        >
             {move || live.updated.get().then_some("Updated")}
         </p>
     }
@@ -200,9 +205,9 @@ impl Assignments {
         let me = use_context::<CurrentUser>().map_or(0, |u| u.id);
         self.0.get(&finding_id).map(|a| {
             let class = if a.user_id == me {
-                "chip ok assignee-chip"
+                "chip ok ms-2"
             } else {
-                "chip neutral assignee-chip"
+                "chip neutral ms-2"
             };
             view! {
                 <span class=class title=format!("Assigned to {}", a.display_name)>
@@ -268,6 +273,38 @@ impl Assignments {
     }
 }
 
+/// What [`AssigneeField`] loads and changes.
+#[derive(Clone, Copy)]
+pub(super) struct AssigneeState {
+    set: ServerAction<SetAssignee>,
+    assignment: Resource<Result<Vec<FindingAssignment>, ServerFnError>>,
+    members: Resource<Result<Vec<Assignee>, ServerFnError>>,
+}
+
+/// The assignments of the engagement in the address and the people a finding
+/// can be assigned to (anyone who can read the engagement may list them).
+///
+/// Call it from the page component, not from inside its `Suspend`: a resource
+/// made there gets a different id on the server and in the browser, and
+/// hydration fails.
+pub(super) fn use_assignee(id: Memo<Option<i64>>, live: Live) -> AssigneeState {
+    let set = ServerAction::<SetAssignee>::new();
+    // Any outcome loads it again: a refused stale save shows the newer value.
+    let assignment = Resource::new(
+        move || (id.get(), live.tick.get(), set.version().get()),
+        |(id, ..)| with_id(id, list_assignments),
+    );
+    let members = Resource::new(
+        move || (id.get(), live.tick.get(), set.version().get()),
+        |(id, ..)| with_id(id, list_assignable),
+    );
+    AssigneeState {
+        set,
+        assignment,
+        members,
+    }
+}
+
 /// The assignee of a finding, with a form to change it for the PM.
 #[component]
 pub(super) fn AssigneeField(
@@ -275,26 +312,15 @@ pub(super) fn AssigneeField(
     finding: i64,
     /// Show the form (PM on the PM's RFWT).
     can_set: bool,
-    live: Live,
+    state: AssigneeState,
 ) -> impl IntoView {
-    let set = ServerAction::<SetAssignee>::new();
-    // Any outcome loads it again: a refused stale save shows the newer value.
-    let assignment = Resource::new(
-        move || (live.tick.get(), set.version().get()),
-        move |_| list_assignments(engagement),
-    );
-    let members = Resource::new(
-        move || (live.tick.get(), set.version().get()),
-        move |_| async move {
-            if can_set {
-                list_assignable(engagement).await
-            } else {
-                Ok(Vec::new())
-            }
-        },
-    );
+    let AssigneeState {
+        set,
+        assignment,
+        members,
+    } = state;
     view! {
-        <section class="section panel-static finding-assignee" aria-labelledby="assignee-h">
+        <section class="section panel-static" aria-labelledby="assignee-h">
             <h2 id="assignee-h">"Assignee"</h2>
             <Suspense fallback=|| view! { <p class="muted">"Loading…"</p> }>
                 {move || Suspend::new(async move {
@@ -319,7 +345,7 @@ pub(super) fn AssigneeField(
                             .then(|| {
                                 let selected = expected.clone();
                                 view! {
-                                    <ActionForm action=set>
+                                    <ActionForm action=set attr:class="flex flex-col gap-3">
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="finding_id" value=finding/>
                                         <input type="hidden" name="expected" value=expected.clone()/>

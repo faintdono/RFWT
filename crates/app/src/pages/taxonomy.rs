@@ -15,6 +15,16 @@ use crate::{
 /// Suggestions shown at once.
 const SUGGESTIONS: usize = 8;
 
+// Layout of the chips, as Tailwind utilities.
+
+/// A wrapping row of id chips.
+const CHIPS: &str = "plain mt-2 flex flex-wrap gap-2";
+/// One id as a chip; it never grows wider than its row.
+const CHIP: &str = "chip neutral max-w-full";
+/// The name after an id, cut short with an ellipsis.
+const NAME: &str =
+    "max-w-[16rem] overflow-hidden font-[400] text-ellipsis whitespace-nowrap text-ink-muted";
+
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Cwe => "CWE",
@@ -85,7 +95,7 @@ pub fn TaxonomyPicker(
     };
 
     view! {
-        <div class="picker tax-picker">
+        <div class="picker max-w-none">
             <label for=input_id.clone()>{label}</label>
             <input
                 type="hidden"
@@ -97,7 +107,7 @@ pub fn TaxonomyPicker(
                 (!ids.is_empty())
                     .then(|| {
                         view! {
-                            <ul class="plain tax-selected" aria-label=format!("Chosen {}", kind_label(kind))>
+                            <ul class=CHIPS aria-label=format!("Chosen {}", kind_label(kind))>
                                 {ids
                                     .into_iter()
                                     .map(|id| {
@@ -105,12 +115,12 @@ pub fn TaxonomyPicker(
                                         let remove_label = format!("Remove {id}");
                                         let removed = id.clone();
                                         view! {
-                                            <li class="chip neutral tax-chip">
+                                            <li class=CHIP>
                                                 <span class="mono">{id}</span>
-                                                <span class="tax-name">{title}</span>
+                                                <span class=NAME>{title}</span>
                                                 <button
                                                     type="button"
-                                                    class="tax-remove"
+                                                    class="inline-grid min-h-[1.25rem] min-w-[1.25rem] cursor-pointer place-items-center rounded-base [border:0] [background:none] p-0 [font:inherit] text-ink-muted focus-visible:[outline:2px_solid_var(--color-focus)] focus-visible:outline-offset-1 [&:hover]:text-ink"
                                                     aria-label=remove_label
                                                     on:click=move |_| {
                                                         let gone = removed.clone();
@@ -183,7 +193,7 @@ pub fn TaxonomyPicker(
                                             }
                                         }
                                     >
-                                        <span class="mono tax-option-id">{id}</span>
+                                        <span class="mono min-w-[6.5rem] shrink-0 text-sm">{id}</span>
                                         <span class="picker-text">
                                             <span class="picker-title">{title}</span>
                                             {(!tactics.is_empty())
@@ -208,13 +218,17 @@ pub fn TaxonomyPicker(
 /// the ids it has. Remount it (as the form is) to start over.
 #[component]
 pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl IntoView {
+    // A new finding has no ids to load. Its form is part of the page the
+    // server sends, inside a `Suspend`, where a resource must not be made
+    // (the server and the browser would give it different ids).
+    let Some(fid) = finding_id else {
+        return view! { <FindingTaxonomyInner initial=Taxonomy::default() editing=false/> }
+            .into_any();
+    };
     let id = use_id("id");
     let current = Resource::new(
         move || id.get(),
         move |eid| async move {
-            let Some(fid) = finding_id else {
-                return Ok(Taxonomy::default());
-            };
             with_id(eid, get_taxonomy).await.map(|all| {
                 all.findings
                     .into_iter()
@@ -231,7 +245,7 @@ pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl 
                     .get()
                     .map(|loaded| match loaded {
                         Ok(initial) => {
-                            view! { <FindingTaxonomyInner initial=initial editing=finding_id.is_some()/> }
+                            view! { <FindingTaxonomyInner initial=initial editing=true/> }
                                 .into_any()
                         }
                         // No pickers and no ids sent: saving leaves the ids as they are.
@@ -248,6 +262,7 @@ pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl 
             }}
         </Suspense>
     }
+    .into_any()
 }
 
 #[component]
@@ -298,14 +313,20 @@ pub fn TaxonomyChips(
         };
         let body = view! {
             <span class="mono">{id.clone()}</span>
-            <span class="tax-name">{name}</span>
+            <span class=NAME>{name}</span>
         };
         if href.is_empty() {
-            view! { <li class="chip neutral tax-chip" title=title>{body}</li> }.into_any()
+            view! { <li class=CHIP title=title>{body}</li> }.into_any()
         } else {
             view! {
-                <li class="chip neutral tax-chip">
-                    <a href=format!("{href}?tax={id}") title=title>{body}</a>
+                <li class=CHIP>
+                    <a
+                        class="inline-flex items-center gap-1.5 text-inherit [text-decoration:none] [&:hover]:text-ink [&:hover]:[text-decoration:underline]"
+                        href=format!("{href}?tax={id}")
+                        title=title
+                    >
+                        {body}
+                    </a>
                 </li>
             }
             .into_any()
@@ -317,26 +338,42 @@ pub fn TaxonomyChips(
         .chain(attack.into_iter().map(|id| chip(Kind::Attack, id)))
         .collect();
     (!chips.is_empty()).then(|| {
-        view! { <ul class="plain tax-chips" aria-label="CWE and ATT&CK ids">{chips}</ul> }
+        view! { <ul class=CHIPS aria-label="CWE and ATT&CK ids">{chips}</ul> }
     })
+}
+
+/// The ids of the finding in the address, loaded again when `reload` changes.
+/// A missing or failed lookup is no ids.
+///
+/// Call it from the page component, not from inside its `Suspend`: a resource
+/// made there gets a different id on the server and in the browser, and
+/// hydration fails.
+pub fn use_finding_tags<R>(
+    id: Memo<Option<i64>>,
+    fid: Memo<Option<i64>>,
+    reload: impl Fn() -> R + Send + Sync + 'static,
+) -> Resource<Taxonomy>
+where
+    R: PartialEq + Clone + Send + Sync + 'static,
+{
+    Resource::new(
+        move || (id.get(), fid.get(), reload()),
+        |(eid, fid, _)| async move {
+            with_id(eid, get_taxonomy)
+                .await
+                .ok()
+                .and_then(|all| all.findings.into_iter().find(|(f, _)| Some(*f) == fid))
+                .map(|(_, t)| t)
+                .unwrap_or_default()
+        },
+    )
 }
 
 /// The ids of one finding as chips, loaded on its own so the finding page
 /// shows a missing or failed lookup as nothing.
 #[component]
-pub fn FindingChips(finding_id: i64) -> impl IntoView {
+pub fn FindingChips(tags: Resource<Taxonomy>) -> impl IntoView {
     let id = use_id("id");
-    let tags = Resource::new(
-        move || id.get(),
-        move |eid| async move {
-            with_id(eid, get_taxonomy)
-                .await
-                .ok()
-                .and_then(|all| all.findings.into_iter().find(|(f, _)| *f == finding_id))
-                .map(|(_, t)| t)
-                .unwrap_or_default()
-        },
-    );
     view! {
         <Suspense fallback=|| ()>
             {move || {
@@ -385,7 +422,7 @@ pub fn tags_match(tags: Option<&Taxonomy>, filter: &str) -> bool {
 pub fn TaxonomyFilter(value: RwSignal<String>, label: &'static str) -> impl IntoView {
     view! {
         <input
-            class="toolbar-search tax-filter"
+            class="toolbar-search max-w-[14rem]"
             type="search"
             aria-label=label
             placeholder=label
@@ -403,8 +440,8 @@ pub fn TechniqueEditor(engagement: i64, entry_id: i64, current: Vec<String>) -> 
     let save = ServerAction::<SetOplogTechniques>::new();
     let selected = RwSignal::new(current);
     view! {
-        <details class="oplog-techniques">
-            <summary>"Edit techniques"</summary>
+        <details>
+            <summary class="cursor-pointer text-sm text-ink-muted">"Edit techniques"</summary>
             <ActionForm action=save>
                 <input type="hidden" name="id" value=engagement/>
                 <input type="hidden" name="entry_id" value=entry_id/>

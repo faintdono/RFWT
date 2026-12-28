@@ -116,6 +116,14 @@ How the UI is built today:
 ### Option D: Utility CSS framework (Tailwind or similar)
 **Cons:** a new build dependency and a Node toolchain in a Rust-only, audit-gated workspace. It conflicts with the dependency-hygiene principle in the README. Rejected.
 
+**Update, 2026-12-27:** the maintainer reversed this, to make the UI easier to
+edit. Tailwind CSS v4 is built by `cargo-leptos` from `style/tailwind.css` with
+its standalone binary, so no Node toolchain is added; the build downloads one
+more tool, the same way it already fetches `wasm-bindgen` and `wasm-opt`. The
+output is plain CSS in `pkg/rfwt.css`, so nothing is fetched at runtime. The
+role tokens of decision 1 moved into Tailwind's `@theme`, and markup moves from
+the `components` and `pages` layers to utilities one page at a time.
+
 ## Trade-off Analysis
 
 B costs more up front than A, but it is the only option where the new world is

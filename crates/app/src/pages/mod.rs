@@ -112,16 +112,53 @@ where
     }
 }
 
+// Shared layout, as Tailwind utilities. Use them as `class=PAGE_HEADER` on
+// plain elements; Tailwind reads the class names from these strings.
+
+macro_rules! page_header {
+    ($space:literal) => {
+        concat!(
+            "flex flex-col gap-1 with-actions:flex-row with-actions:flex-wrap ",
+            "with-actions:items-end with-actions:justify-between with-actions:gap-x-4 ",
+            "with-actions:gap-y-3 max-md:with-actions:flex-col max-md:with-actions:items-start ",
+            $space
+        )
+    };
+}
+
+/// `<header>` at the top of a page: a `PAGE_TITLE` block at the left and, when
+/// there is one, a `PAGE_ACTIONS` block at the right. With actions it is a row
+/// that wraps, and a column on narrow screens (`with-actions:` is defined in
+/// tailwind.css).
+pub const PAGE_HEADER: &str = page_header!("mb-5");
+/// `PAGE_HEADER` without the space under it, for a header inside a panel.
+pub const PAGE_HEADER_FLUSH: &str = page_header!("mb-0");
+/// `<div>` around the `h1` of a page and its `PAGE_META` line.
+pub const PAGE_TITLE: &str = "flex min-w-0 flex-col gap-1";
+/// `<p>` under a page title. Counts and timestamps in it (`num`, `mono`) never
+/// break inside themselves.
+pub const PAGE_META: &str = "text-base leading-[20px] text-ink-muted [&_.mono]:whitespace-nowrap [&_.num]:whitespace-nowrap";
+/// `<div>` of the buttons in a `PAGE_HEADER`; a full-width row on narrow
+/// screens. `page-actions` has no rule of its own: `with-actions:` looks for it.
+pub const PAGE_ACTIONS: &str = "page-actions flex flex-wrap items-center gap-2 max-md:w-full";
+/// The RFWT wordmark beside its mark or the company logo: the home link in
+/// the sidebar and the heading of the sign-in page. Each place adds its own
+/// side padding.
+pub const WORDMARK: &str = "inline-flex max-w-full min-h-(--control-h) min-w-0 items-center gap-2.5 overflow-hidden py-1 [font:700_15px/1_var(--font-ui)] tracking-[0.12em] text-ink [text-decoration:none] pointer-coarse:min-h-[44px]";
+
+/// One bar of the loading placeholder. It pulses unless motion is reduced;
+/// `skeleton-pulse` is a keyframes rule in main.css.
+const SKELETON_BAR: &str = "block h-[14px] rounded-base bg-raised motion-safe:[animation:skeleton-pulse_1.4s_ease-in-out_infinite]";
+
+/// Loading placeholder shaped like a short list.
 #[component]
 pub fn Loading() -> impl IntoView {
     view! {
-        <div class="skeleton" role="status" aria-busy="true">
-            <span aria-hidden="true"></span>
-            <span aria-hidden="true"></span>
-            <span aria-hidden="true"></span>
-            // A <p>, last, so the `.skeleton span` bar rules and their
-            // nth-child widths never reach it.
-            <p class="visually-hidden">"Loading…"</p>
+        <div class="flex flex-col gap-3 px-0 py-2" role="status" aria-busy="true">
+            <span class=format!("{SKELETON_BAR} w-[40%]") aria-hidden="true"></span>
+            <span class=format!("{SKELETON_BAR} w-[85%]") aria-hidden="true"></span>
+            <span class=format!("{SKELETON_BAR} w-[65%]") aria-hidden="true"></span>
+            <p class="sr-only">"Loading…"</p>
         </div>
     }
 }
@@ -297,8 +334,11 @@ pub fn ConfirmDelete(
             {label}
         </button>
         <modal::Modal open=open title=title danger=true>
+            // The caller's note and danger button share one wrapping row with
+            // Cancel, at the end; main.css places what the caller puts inside
+            // (`confirm-dialog`).
             <div
-                class="confirm-dialog"
+                class="confirm-dialog flex flex-wrap items-center justify-end gap-x-2 gap-y-3 max-sm:mt-auto"
                 on:submit=move |_| submitted_here.set(true)
             >
                 {children()}
@@ -344,7 +384,7 @@ pub fn NotFound() -> impl IntoView {
             body().into_any()
         } else {
             view! {
-                <main id="main" class="not-found-page" tabindex="-1">
+                <main id="main" class="mx-auto w-full max-w-(--content-max) p-8 max-md:p-4" tabindex="-1">
                     {body()}
                 </main>
             }
@@ -366,10 +406,16 @@ pub fn LoginPage() -> impl IntoView {
                 matches!(session.user.await, Ok(Some(_))).then(|| view! { <Redirect path="/"/> })
             })}
         </Suspense>
-        <main id="main" class="login" tabindex="-1">
-            <header class="login-header">
-                <div class="wordmark">
-                    <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> <span class="wordmark-name">"RFWT"</span> }>
+        // Outside the workspace layout: the brand header over one panel,
+        // centred, clear of the notch and home bar on phones.
+        <main
+            id="main"
+            class="mx-auto flex min-h-dvh w-full max-w-[26rem] flex-col justify-center gap-5 pt-[max(--spacing(6),env(safe-area-inset-top))] pr-[max(--spacing(4),env(safe-area-inset-right))] pb-[clamp(--spacing(8),10dvh,6rem)] pl-[max(--spacing(4),env(safe-area-inset-left))]"
+            tabindex="-1"
+        >
+            <header class="flex flex-col items-start gap-2">
+                <div class=format!("{WORDMARK} self-start px-0")>
+                    <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> <span class="shrink-0">"RFWT"</span> }>
                         {move || Suspend::new(async move {
                             let brand = brand_ctx.brand.await.unwrap_or_default();
                             view! {
@@ -385,7 +431,7 @@ pub fn LoginPage() -> impl IntoView {
                                 } else {
                                     view! { <span class="wordmark-mark" aria-hidden="true"></span> }.into_any()
                                 }}
-                                <span class="wordmark-name">"RFWT"</span>
+                                <span class="shrink-0">"RFWT"</span>
                                 {(!brand.company_name.is_empty()).then(|| {
                                     view! { <span class="brand-company">{brand.company_name}</span> }
                                 })}
@@ -393,24 +439,30 @@ pub fn LoginPage() -> impl IntoView {
                         })}
                     </Suspense>
                 </div>
-                <p class="login-about">
+                <p class="max-w-[60ch] text-md leading-[1.45] text-ink-muted">
                     "Self-hosted evidence workspace for pentest and red team engagements."
                 </p>
             </header>
 
-            <section class="login-panel" aria-labelledby="login-title">
-                <header class="page-header">
-                    <div class="page-title">
+            <section
+                class="flex flex-col gap-5 rounded-base border border-rule bg-panel p-6 max-md:p-4"
+                aria-labelledby="login-title"
+            >
+                <header class=PAGE_HEADER_FLUSH>
+                    <div class=PAGE_TITLE>
                         <h1 id="login-title">"Sign in"</h1>
-                        <p class="page-meta">"Enter your team credentials to continue."</p>
+                        <p class=PAGE_META>"Enter your team credentials to continue."</p>
                     </div>
                 </header>
-                <ActionForm action=login>
+                // Every row is as wide as the panel. Inputs are 16px on
+                // phones so iOS does not zoom in on focus.
+                <ActionForm action=login attr:class="flex flex-col items-stretch gap-4">
                     <div class="field">
                         <label for="username">"Username"</label>
                         <input
                             id="username"
                             name="username"
+                            class="max-md:text-[16px]"
                             autocomplete="username"
                             spellcheck="false"
                             autocapitalize="none"
@@ -422,6 +474,7 @@ pub fn LoginPage() -> impl IntoView {
                         <input
                             id="password"
                             name="password"
+                            class="max-md:text-[16px]"
                             type="password"
                             autocomplete="current-password"
                             required
@@ -432,7 +485,7 @@ pub fn LoginPage() -> impl IntoView {
                         <input
                             id="code"
                             name="code"
-                            class="mono"
+                            class="mono max-md:text-[16px]"
                             autocomplete="one-time-code"
                             spellcheck="false"
                             aria-describedby="code-help"
@@ -551,12 +604,19 @@ pub fn ProgressMeter(statuses: Vec<ItemStatus>) -> impl IntoView {
 }
 
 /// Keeps one filter in the address bar, so Back and shared links keep it.
-/// Runs in the browser only, so server rendering never differs.
+///
+/// The value in the address is applied here, before the first render, on the
+/// server and in the browser alike: a page opened from a filtered link arrives
+/// filtered, with no flash of the full list. Writing the address back happens
+/// in the browser only.
 pub(crate) fn url_filter(
     name: &'static str,
     get: impl Fn() -> String + 'static,
     set: impl Fn(String) + 'static,
 ) {
+    if let Some(v) = leptos_router::hooks::use_query_map().with_untracked(|q| q.get(name)) {
+        set(v);
+    }
     Effect::new(move |ran: Option<()>| {
         let value = get();
         #[cfg(feature = "hydrate")]
