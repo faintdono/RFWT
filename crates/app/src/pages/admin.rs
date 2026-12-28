@@ -17,8 +17,8 @@ use crate::{
 const TAG_MARKED: &str = "tag border-action text-action";
 /// A tag for something switched off: dashed and muted.
 const TAG_OFF: &str = "tag border-dashed border-control-edge text-ink-muted";
-/// The row of a disabled account: muted text except in its actions, faded avatar.
-const ROW_OFF: &str = "*:not-[.row-actions]:text-ink-muted [&_.avatar]:opacity-60";
+/// The row of a disabled account: muted text except in its actions.
+const ROW_OFF: &str = "*:not-[.row-actions]:text-ink-muted";
 
 /// User accounts. Administrators only; the server rejects everyone else.
 #[component]

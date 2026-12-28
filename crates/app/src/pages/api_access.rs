@@ -160,7 +160,7 @@ fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
 
     view! {
         // The parts are stacked 8px apart.
-        <div class="mb-5 border-ok bg-[color-mix(in_srgb,var(--color-ok-soft)_45%,var(--color-panel))]">
+        <div class="mb-5 rounded-base border border-ok p-4 bg-[color-mix(in_srgb,var(--color-ok-soft)_45%,var(--color-panel))]">
             <p>
                 <strong>{created.name}</strong>
             </p>

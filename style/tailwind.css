@@ -11,7 +11,7 @@
    over the older component rule while pages are moved across. */
 
 @import "tailwindcss/theme.css" layer(theme);
-@import "tailwindcss/utilities.css" layer(utilities);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
 
 /* Class names are read from the Rust view code. */
 @source "../crates/app/src";

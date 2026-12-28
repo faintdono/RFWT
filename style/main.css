@@ -22,7 +22,7 @@
    - utilities:  Tailwind utilities written in the markup. They win over the
                  layers above, so markup can move to them one page at a time. */
 
-@layer theme, world, roles, base, components, pages, utilities;
+@layer properties, theme, world, roles, base, components, pages, utilities;
 
 /* World ------------------------------------------------------------------ */
 
@@ -902,8 +902,9 @@
     background: var(--color-ground);
   }
 
-  .meter-legend li.is-zero {
-    opacity: 0.65;
+  /* A zero row is dimmed by its swatch only: dimmed text fails contrast. */
+  .meter-legend li.is-zero .meter-key {
+    opacity: 0.5;
   }
 
   .meter-legend-label {
@@ -1287,8 +1288,11 @@
 
   /* Dynamic names and narrow side/sync buttons wrap rather than overflowing. */
   .confirm-body .btn,
+  .confirm-body .btn.small,
   .danger-zone .btn,
-  .calc-sync-line .btn {
+  .danger-zone .btn.small,
+  .calc-sync-line .btn,
+  .calc-sync-line .btn.small {
     white-space: normal;
     text-align: center;
     padding-block: 5px;

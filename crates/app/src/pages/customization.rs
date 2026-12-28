@@ -171,9 +171,10 @@ pub fn CustomizationPage() -> impl IntoView {
                             </div>
 
                             <div class="flex min-w-0 flex-col gap-4">
-                                // A form in a panel is already a column; this one may wrap.
+                                // A form in a panel is a column; this one is a row
+                                // that wraps: the file field, then its button.
                                 <form
-                                    class="flex-wrap"
+                                    class="flex-row flex-wrap items-end"
                                     method="post"
                                     action="/admin/brand/logo"
                                     enctype="multipart/form-data"
