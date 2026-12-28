@@ -24,20 +24,27 @@ server is needed for static files.
 ## Container
 
 ```sh
-RFWT_ADMIN_USERNAME=admin RFWT_ADMIN_PASSWORD='choose-a-long-one' docker compose up -d --build
+RFWT_ADMIN_USERNAME=admin RFWT_ADMIN_PASSWORD='choose-a-long-one' docker compose up -d
 ```
+
+This pulls the image published for the latest release
+(`ghcr.io/faintdono/rfwt`) and starts it in seconds. Set `RFWT_VERSION` to a
+release tag such as `v0.1.0` to pin a version. To build the image from this
+checkout instead, add `--build`; the first build compiles everything and takes
+a long time, later builds on the same machine reuse the compiled dependencies.
 
 The database and screenshots live in the `rfwt-data` volume; back it up as
 described under Backups. The port is published on loopback only, so the TLS
 proxy below is still required. The server runs as uid 10001, so a bind mount
-used instead of the volume must be owned by that user. Building needs network access; running does
-not. For an isolated network, move the image with `docker save` and
-`docker load`.
+used instead of the volume must be owned by that user. Pulling or building
+needs network access; running does not. For an isolated network, move the
+image with `docker save` and `docker load`.
 
 ## Releases
 
 Pushing a `v*` tag builds the Linux and Windows binaries with checksums and
-attaches them to a draft release.
+attaches them to a draft release. It also publishes the server image to
+`ghcr.io/faintdono/rfwt` under that tag and `latest`, for x86-64.
 
 ## Settings
 

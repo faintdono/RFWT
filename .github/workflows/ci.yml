@@ -45,7 +45,7 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           # Same version as local development, so CI builds the site the same way.
-          tool: cargo-leptos@0.3.12
+          tool: cargo-leptos@0.3.14
       - run: cargo fmt --all --check
       # Server (ssr) and browser (hydrate) are linted separately so their features don't unify.
       - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
@@ -54,11 +54,11 @@ jobs:
       - run: cargo test -p rfwt-server --locked
       - run: cargo leptos build --release
 
-  # Windows: the same lint and tests on a Windows runner, then a standalone
-  # rfwt-server.exe (site embedded, C runtime linked in) smoke-tested like the
-  # Linux binaries. Published as an artifact on main and on demand.
+  # Windows: tests on a Windows runner, then a standalone rfwt-server.exe (site
+  # embedded, C runtime linked in) smoke-tested like the Linux binaries. Runs
+  # for version tags and on demand only; pull requests rely on the Linux build.
   windows:
-    if: github.event_name != 'schedule'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     # The two release builds take about an hour here with a cold cache.
     timeout-minutes: 120
@@ -69,24 +69,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
-          tool: cargo-leptos@0.3.12
+          tool: cargo-leptos@0.3.14
       # .gitattributes keeps LF; a CRLF checkout would change migration checksums.
       - name: Checkout has LF line endings
         run: "! git ls-files --eol | grep -E '^i/lf +w/crlf'"
-      - run: cargo clippy -p rfwt-server --all-targets --locked -- -D warnings
       - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
-      # Pull requests stop here: the Linux build job already builds the site, and
-      # the release binary is only published from main and tags.
-      - if: github.event_name != 'pull_request'
-        run: cargo leptos build --release
+      - run: cargo leptos build --release
       - name: Build standalone rfwt-server.exe with the site embedded
-        if: github.event_name != 'pull_request'
         env:
           LEPTOS_OUTPUT_NAME: rfwt
           RFWT_EMBED_SITE: target/site
@@ -94,7 +88,6 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p rfwt-server --release --locked --target x86_64-pc-windows-msvc
       - name: Smoke test and checksum
-        if: github.event_name != 'pull_request'
         run: |
           bin=target/x86_64-pc-windows-msvc/release/rfwt-server.exe
           "$bin" --help
@@ -103,18 +96,17 @@ jobs:
           mkdir -p dist
           cp "$bin" dist/rfwt-server-x86_64-pc-windows-msvc.exe
           cd dist && sha256sum rfwt-server-x86_64-pc-windows-msvc.exe > rfwt-server-x86_64-pc-windows-msvc.exe.sha256
-      - if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rfwt-server-x86_64-pc-windows-msvc
           path: dist/
           if-no-files-found: error
 
   # Single-file Linux binaries (site embedded) for local workspaces on
-  # Kali/Debian, built on main and on demand. Server deployments keep using
-  # the `build` job's output unchanged.
+  # Kali/Debian, built for version tags and on demand. Server deployments keep
+  # using the `build` job's output unchanged.
   local-binaries:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: build
     strategy:
       matrix:
@@ -135,7 +127,7 @@ jobs:
           key: ${{ matrix.target }}
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
-          tool: cargo-leptos@0.3.12
+          tool: cargo-leptos@0.3.14
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo leptos build --release
       # LEPTOS_OUTPUT_NAME is normally set by cargo-leptos; the page needs it to
@@ -148,7 +140,8 @@ jobs:
       - name: Smoke test and checksum
         run: |
           bin=target/${{ matrix.target }}/release/rfwt-server
-          file "$bin" | grep -q "statically linked"
+          # x86_64 musl builds are static PIE, which `file` words differently.
+          file "$bin" | grep -Eq "statically linked|static-pie linked"
           "$bin" --help
           "$bin" init "$RUNNER_TEMP/ws"
           mkdir -p dist
@@ -178,20 +171,37 @@ jobs:
       - run: gh run download "$GITHUB_RUN_ID" --dir dist --pattern 'rfwt-server-*'
       - run: gh release create "$GITHUB_REF_NAME" dist/*/* LICENSE --draft --verify-tag --generate-notes
 
-  # Builds the server image the way docs/deployment.md says to, then checks that
-  # the container starts, serves the site and does not run as root.
+  # Builds the server image, checks that the container starts, serves the site
+  # and does not run as root, then publishes it to GHCR for version tags.
+  # Tags and on demand only: the image build takes a long time.
   image:
-    if: github.event_name != 'schedule'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker compose config --quiet
-      - run: docker build --tag rfwt:ci .
+      - name: Log in to GHCR
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Layers are kept in the registry between runs, which needs the
+      # docker-container builder.
+      - name: Build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker buildx create --use
+          docker buildx build --load --tag rfwt:ci \
+            --cache-from "type=registry,ref=$image:buildcache" \
+            --cache-to "type=registry,ref=$image:buildcache,mode=max" .
       - name: Smoke test
         run: |
           docker run --detach --name rfwt --publish 127.0.0.1:3000:3000 \
-            --env RFWT_ADMIN_USERNAME=ci \
+            --env RFWT_ADMIN_USERNAME=ci-admin \
             --env RFWT_ADMIN_PASSWORD="$(openssl rand -hex 16)" rfwt:ci
           trap 'docker logs rfwt' EXIT
           curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors \
@@ -201,6 +211,13 @@ jobs:
           done
           test "$(docker exec rfwt id -u)" = 10001
           docker exec rfwt test -s /data/rfwt.db
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for tag in "$GITHUB_REF_NAME" latest; do
+            docker tag rfwt:ci "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
 
   audit:
     runs-on: ubuntu-latest
@@ -210,8 +227,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
-          tool: cargo-audit,cargo-deny
-      - name: cargo audit (RustSec)
-        run: cargo audit --deny warnings
+          tool: cargo-deny
       - name: cargo deny (advisories, licenses, bans, sources)
         run: cargo deny --locked check

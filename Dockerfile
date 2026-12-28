@@ -1,17 +1,38 @@
+# syntax=docker/dockerfile:1
 # Server image: one binary with the site embedded. The running container needs
 # no network access. Keep it behind a TLS reverse proxy (docs/deployment.md).
-FROM rust:1.99-bookworm AS build
+FROM rust:1.99-trixie AS build
 WORKDIR /src
+# cargo-leptos as a release binary, checked against its published SHA-256;
+# compiling it takes several minutes. Same version as CI and the README.
+ARG TARGETARCH
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --locked cargo-leptos --version 0.3.12
+    && case "$TARGETARCH" in \
+         amd64) arch=x86_64 sum=6e8491db0b740068368cffe06c7e0eac58aa2c7fafff28f2736087b60336affa ;; \
+         arm64) arch=aarch64 sum=fb84ba5bc2cfa918beb46bf6bc39d328b7fe183d3a74fccf93028534c01ca4ce ;; \
+         *) echo "no cargo-leptos binary for $TARGETARCH" >&2; exit 1 ;; \
+       esac \
+    && curl --fail --silent --show-error --location --output /tmp/cargo-leptos.tar.gz \
+       "https://github.com/leptos-rs/cargo-leptos/releases/download/v0.3.14/cargo-leptos-$arch-unknown-linux-musl.tar.gz" \
+    && echo "$sum  /tmp/cargo-leptos.tar.gz" | sha256sum --check - \
+    && mkdir /tmp/cargo-leptos \
+    && tar -xzf /tmp/cargo-leptos.tar.gz -C /tmp/cargo-leptos \
+    && install -m 755 "$(find /tmp/cargo-leptos -type f -name cargo-leptos)" /usr/local/cargo/bin/cargo-leptos \
+    && rm -rf /tmp/cargo-leptos /tmp/cargo-leptos.tar.gz \
+    && cargo leptos --version
 COPY . .
-RUN cargo leptos build --release \
+# The crate downloads and compiled dependencies are kept between builds on the
+# same machine, so a rebuild only compiles what changed.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo leptos build --release \
     && LEPTOS_OUTPUT_NAME=rfwt RFWT_EMBED_SITE=target/site \
-       cargo build -p rfwt-server --release --locked
+       cargo build -p rfwt-server --release --locked \
+    && cp target/release/rfwt-server /usr/local/bin/rfwt-server
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN useradd --system --uid 10001 rfwt && install -d -o rfwt -g rfwt -m 700 /data
-COPY --from=build /src/target/release/rfwt-server /usr/local/bin/rfwt-server
+COPY --from=build /usr/local/bin/rfwt-server /usr/local/bin/rfwt-server
 COPY --from=build /src/LICENSE /usr/share/doc/rfwt/LICENSE
 USER rfwt
 WORKDIR /data

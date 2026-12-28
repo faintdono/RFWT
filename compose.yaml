@@ -1,6 +1,9 @@
 # Published on loopback only: put a TLS reverse proxy in front.
 services:
   rfwt:
+    # Published for each release. `docker compose up -d` pulls it;
+    # `docker compose up -d --build` builds from this checkout instead.
+    image: ghcr.io/faintdono/rfwt:${RFWT_VERSION:-latest}
     build: .
     ports:
       - "127.0.0.1:3000:3000"
