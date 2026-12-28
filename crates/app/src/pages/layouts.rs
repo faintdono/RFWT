@@ -16,6 +16,36 @@ use crate::{
     model::{CurrentUser, Engagement, Role},
 };
 
+// Layout of the engagement bar and the account block, as Tailwind utilities.
+
+/// The bar across the top of every engagement page: which engagement, and
+/// what your role lets you do on it. Its background runs edge to edge (it
+/// undoes the page padding) while its content lines up with the page under
+/// it. `context-bar` has no rule of its own: main.css leaves an element with
+/// it out of the page's width limit.
+const BAR: &str = "context-bar -mx-(--content-pad) -mt-7 mb-7 flex min-h-[56px] flex-wrap items-center gap-x-4 gap-y-2 border-b border-b-rule bg-panel px-[calc(var(--content-pad)+max(0px,(100%-var(--content-max))/2))] py-3 max-2xl:-mx-5 max-2xl:-mt-6 max-2xl:mb-6 max-2xl:px-5 max-md:-mt-5 max-md:-mr-[max(--spacing(4),env(safe-area-inset-right))] max-md:mb-5 max-md:-ml-[max(--spacing(4),env(safe-area-inset-left))] max-md:min-h-0 max-md:gap-x-3 max-md:gap-y-1 max-md:pr-[max(--spacing(4),env(safe-area-inset-right))] max-md:pl-[max(--spacing(4),env(safe-area-inset-left))]";
+/// The engagement's name, a link to its overview.
+const BAR_NAME: &str = "inline-block py-0.5 font-[600] wrap-anywhere text-ink [text-decoration:none] [&:hover]:text-action [&:hover]:[text-decoration:underline]";
+/// A short upright rule between parts of the bar. Gone once the bar may wrap,
+/// where it would dangle at the end of a line.
+const BAR_SEP: &str = "h-4 w-px bg-control-edge opacity-60 max-2xl:hidden";
+/// The role sentence and the role pill, at the far end of the bar. The pill
+/// is the shared `tag`, here uppercase with a neutral edge, dashed for the
+/// read-only role.
+const BAR_ROLE: &str = "ml-auto flex items-center gap-3 text-sm text-ink-muted [&_.tag]:border-control-edge [&_.tag]:px-2 [&_.tag]:py-0.5 [&_.tag]:text-xs [&_.tag]:leading-[16px] [&_.tag]:font-[600] [&_.tag]:tracking-[0.06em] [&_.tag]:text-ink [&_.tag]:uppercase data-[role=viewer]:[&_.tag]:border-dashed";
+/// The role sentence. Where the bar is narrow only screen readers get it;
+/// the pill carries it visually.
+const BAR_ROLE_SUMMARY: &str = "max-w-[44ch] text-right max-2xl:absolute max-2xl:h-px max-2xl:w-px max-2xl:overflow-hidden max-2xl:whitespace-nowrap max-2xl:[clip-path:inset(50%)]";
+/// The account block at the foot of the sidebar; a row at the end of the
+/// open menu on phones, and hidden there while the menu is closed
+/// (`group/sidebar` is the `<aside>` in lib.rs).
+const USER: &str = "mt-auto flex flex-col gap-0.5 border-t border-t-rule px-2.5 pt-3.5 pb-0 text-base max-md:mt-0 max-md:flex-row max-md:flex-wrap max-md:items-center max-md:justify-between max-md:gap-3 max-md:px-2 max-md:pt-3 max-md:group-[:not(.menu-open)]/sidebar:hidden";
+/// How Account and Sign out share the block: equal halves in the sidebar,
+/// their own width in the phone menu, equal halves again on a small phone.
+const USER_ACTION: &str = "flex-[1_1_0] max-md:flex-none max-xs:flex-[1_1_0]";
+/// The Account and Sign out buttons: as wide as their half.
+const USER_BUTTON: &str = "btn small w-full max-md:w-auto max-xs:w-full";
+
 /// The engagement for every page under `/engagements/:id`, loaded once.
 #[derive(Clone, Copy)]
 pub struct EngagementContext {
@@ -77,24 +107,23 @@ pub fn EngagementLayout() -> impl IntoView {
                         let window = (!e.starts_on.is_empty() || !e.ends_on.is_empty())
                             .then(|| format!("{} to {}", e.starts_on, e.ends_on));
                         view! {
-                            <div class="context-bar engagement-bar">
-                                <a
-                                    class="context-name engagement-name"
-                                    href=format!("/engagements/{}", e.id)
-                                >
+                            <div class=BAR>
+                                <a class=BAR_NAME href=format!("/engagements/{}", e.id)>
                                     {e.name.clone()}
                                 </a>
-                                <span class="context-sep" aria-hidden="true"></span>
-                                <span class="context-meta">{e.client.clone()} " · " {e.kind.clone()}</span>
+                                <span class=BAR_SEP aria-hidden="true"></span>
+                                <span class="min-w-0 text-base wrap-anywhere text-ink-muted">{e.client.clone()} " · " {e.kind.clone()}</span>
                                 {window
                                     .map(|w| {
                                         view! {
-                                            <span class="context-sep" aria-hidden="true"></span>
-                                            <span class="context-window mono">{w}</span>
+                                            <span class=BAR_SEP aria-hidden="true"></span>
+                                            <span class="mono max-w-full text-sm wrap-anywhere whitespace-nowrap text-ink-muted max-md:whitespace-normal">
+                                                {w}
+                                            </span>
                                         }
                                     })}
-                                <div class="context-role engagement-role" data-role=e.role.key()>
-                                    <span class="context-role-summary">{role_summary(e.role)}</span>
+                                <div class=BAR_ROLE data-role=e.role.key()>
+                                    <span class=BAR_ROLE_SUMMARY>{role_summary(e.role)}</span>
                                     <RoleTag role=e.role/>
                                 </div>
                                 {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementMenu dialogs=dialogs/> })}
@@ -142,22 +171,22 @@ pub fn SidebarUser(user: CurrentUser) -> impl IntoView {
     };
 
     view! {
-        <div class="sidebar-user">
-            <div class="sidebar-user-who">
+        <div class=USER>
+            <div class="flex min-w-0 items-center gap-2.5">
                 <Avatar name=user.display_name.clone()/>
-                <div class="sidebar-user-text">
-                    <p class="sidebar-user-name">{user.display_name.clone()}</p>
-                    <p class="sidebar-user-role" class:mono=!is_admin>
+                <div class="flex min-w-0 flex-col">
+                    <p class="truncate">{user.display_name.clone()}</p>
+                    <p class="truncate text-sm leading-[16px] text-ink-muted" class:mono=!is_admin>
                         {role_line}
                     </p>
                 </div>
             </div>
-            <div class="sidebar-user-actions">
-                <A href="/account" attr:class="btn small">
+            <div class="mt-3 flex gap-2 max-md:m-0 max-md:flex-none max-xs:basis-full">
+                <A href="/account" attr:class=format!("{USER_BUTTON} {USER_ACTION}")>
                     "Account"
                 </A>
-                <ActionForm action=session.logout>
-                    <button type="submit" class="btn small">
+                <ActionForm action=session.logout attr:class=format!("m-0 flex {USER_ACTION}")>
+                    <button type="submit" class=USER_BUTTON>
                         "Sign out"
                     </button>
                 </ActionForm>

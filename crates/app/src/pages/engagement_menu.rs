@@ -9,6 +9,16 @@ use crate::{
     model::Engagement,
 };
 
+// Layout of the menu, as Tailwind utilities. The two items keep `kebab-item`:
+// main.css styles them, because their font rule depends on its order.
+
+/// The "⋮" button: a square that lights up on hover and while the menu is
+/// open. `kebab-toggle` stays for main.css, which hides the browser's own
+/// disclosure marker.
+const TOGGLE: &str = "kebab-toggle grid size-(--control-h) cursor-pointer place-items-center rounded-base border border-transparent text-lg leading-[1] text-ink-muted [list-style:none] pointer-coarse:size-[44px] motion-safe:[transition:background-color_120ms_ease,border-color_120ms_ease,color_120ms_ease,transform_120ms_ease] focus-visible:[outline:2px_solid_var(--color-focus)] focus-visible:outline-offset-2 [&:active]:[transform:scale(0.96)] [&:hover]:border-control-edge [&:hover]:bg-raised [&:hover]:text-ink [[open]>&]:border-control-edge [[open]>&]:bg-raised [[open]>&]:text-ink";
+/// The list that drops from the button, in line with its right edge.
+const MENU: &str = "plain absolute top-[calc(100%+6px)] right-0 z-20 flex max-w-[calc(100vw-32px)] min-w-[200px] flex-col gap-0.5 rounded-base border border-rule bg-panel p-1 [box-shadow:var(--shadow-float)] pointer-coarse:gap-2";
+
 /// Which dialogs the menu has open.
 #[derive(Clone, Copy)]
 pub struct EngagementDialogs {
@@ -86,11 +96,13 @@ pub fn EngagementMenu(dialogs: EngagementDialogs) -> impl IntoView {
     };
 
     view! {
-        <details class="kebab" node_ref=menu>
-            <summary class="kebab-toggle" aria-label="Engagement actions" title="Engagement actions">
+        // Right after the role block, which sits at the far end of the bar. On
+        // small phones the bar wraps and the menu goes to the end of its line.
+        <details class="relative ml-0 max-sm:ml-auto" node_ref=menu>
+            <summary class=TOGGLE aria-label="Engagement actions" title="Engagement actions">
                 <span aria-hidden="true">"\u{22EE}"</span>
             </summary>
-            <ul class="plain kebab-menu">
+            <ul class=MENU>
                 <li>
                     <button type="button" class="kebab-item" aria-haspopup="dialog" on:click=move |_| open(dialogs.edit)>
                         "Edit details"

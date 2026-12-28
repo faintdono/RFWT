@@ -141,16 +141,23 @@ pub const PAGE_META: &str = "text-base leading-[20px] text-ink-muted [&_.mono]:w
 /// `<div>` of the buttons in a `PAGE_HEADER`; a full-width row on narrow
 /// screens. `page-actions` has no rule of its own: `with-actions:` looks for it.
 pub const PAGE_ACTIONS: &str = "page-actions flex flex-wrap items-center gap-2 max-md:w-full";
+/// The RFWT wordmark beside its mark or the company logo: the home link in
+/// the sidebar and the heading of the sign-in page. Each place adds its own
+/// side padding.
+pub const WORDMARK: &str = "inline-flex max-w-full min-h-(--control-h) min-w-0 items-center gap-2.5 overflow-hidden py-1 [font:700_15px/1_var(--font-ui)] tracking-[0.12em] text-ink [text-decoration:none] pointer-coarse:min-h-[44px]";
 
+/// One bar of the loading placeholder. It pulses unless motion is reduced;
+/// `skeleton-pulse` is a keyframes rule in main.css.
+const SKELETON_BAR: &str = "block h-[14px] rounded-base bg-raised motion-safe:[animation:skeleton-pulse_1.4s_ease-in-out_infinite]";
+
+/// Loading placeholder shaped like a short list.
 #[component]
 pub fn Loading() -> impl IntoView {
     view! {
-        <div class="skeleton" role="status" aria-busy="true">
-            <span aria-hidden="true"></span>
-            <span aria-hidden="true"></span>
-            <span aria-hidden="true"></span>
-            // A <p>, last, so the `.skeleton span` bar rules and their
-            // nth-child widths never reach it.
+        <div class="flex flex-col gap-3 px-0 py-2" role="status" aria-busy="true">
+            <span class=format!("{SKELETON_BAR} w-[40%]") aria-hidden="true"></span>
+            <span class=format!("{SKELETON_BAR} w-[85%]") aria-hidden="true"></span>
+            <span class=format!("{SKELETON_BAR} w-[65%]") aria-hidden="true"></span>
             <p class="sr-only">"Loading…"</p>
         </div>
     }
@@ -327,8 +334,11 @@ pub fn ConfirmDelete(
             {label}
         </button>
         <modal::Modal open=open title=title danger=true>
+            // The caller's note and danger button share one wrapping row with
+            // Cancel, at the end; main.css places what the caller puts inside
+            // (`confirm-dialog`).
             <div
-                class="confirm-dialog"
+                class="confirm-dialog flex flex-wrap items-center justify-end gap-x-2 gap-y-3 max-sm:mt-auto"
                 on:submit=move |_| submitted_here.set(true)
             >
                 {children()}
@@ -374,7 +384,7 @@ pub fn NotFound() -> impl IntoView {
             body().into_any()
         } else {
             view! {
-                <main id="main" class="not-found-page" tabindex="-1">
+                <main id="main" class="mx-auto w-full max-w-(--content-max) p-8 max-md:p-4" tabindex="-1">
                     {body()}
                 </main>
             }
@@ -404,8 +414,8 @@ pub fn LoginPage() -> impl IntoView {
             tabindex="-1"
         >
             <header class="flex flex-col items-start gap-2">
-                <div class="wordmark max-w-full min-w-0 self-start px-0">
-                    <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> <span class="wordmark-name">"RFWT"</span> }>
+                <div class=format!("{WORDMARK} self-start px-0")>
+                    <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> <span class="shrink-0">"RFWT"</span> }>
                         {move || Suspend::new(async move {
                             let brand = brand_ctx.brand.await.unwrap_or_default();
                             view! {
@@ -421,7 +431,7 @@ pub fn LoginPage() -> impl IntoView {
                                 } else {
                                     view! { <span class="wordmark-mark" aria-hidden="true"></span> }.into_any()
                                 }}
-                                <span class="wordmark-name">"RFWT"</span>
+                                <span class="shrink-0">"RFWT"</span>
                                 {(!brand.company_name.is_empty()).then(|| {
                                     view! { <span class="brand-company">{brand.company_name}</span> }
                                 })}

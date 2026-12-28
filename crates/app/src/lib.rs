@@ -31,8 +31,23 @@ use pages::{
     AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage, CleanupPage,
     CustomizationPage, EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage,
     LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SearchPage,
-    SidebarUser, UsersPage,
+    SidebarUser, UsersPage, WORDMARK,
 };
+
+// Layout of the workspace, as Tailwind utilities.
+
+/// The sidebar: a full-height column beside the page, and on phones a bar
+/// across the top that opens into the menu. `sidebar` and `menu-open` stay
+/// for main.css, which draws the Menu button's icon from them;
+/// `group/sidebar` lets the parts inside hide while the phone menu is closed.
+const SIDEBAR: &str = "sidebar group/sidebar sticky top-0 flex h-dvh flex-col gap-5 overflow-y-auto bg-panel px-3 pt-5 pb-4 md:border-r md:border-r-rule max-md:z-30 max-md:h-auto max-md:max-h-dvh max-md:gap-3 max-md:overscroll-contain max-md:border-b max-md:border-b-rule max-md:pt-[max(--spacing(3),env(safe-area-inset-top))] max-md:pr-[max(--spacing(4),env(safe-area-inset-right))] max-md:pb-3 max-md:pl-[max(--spacing(4),env(safe-area-inset-left))] max-md:[&.menu-open]:[box-shadow:var(--shadow-float)]";
+/// A link in the sidebar. The page you are on has the action wash and a thin
+/// edge, and does not change on hover.
+const NAV_LINK: &str = "block rounded-base px-2.5 py-1.5 text-md leading-[20px] text-ink-muted [text-decoration:none] max-md:px-3 max-md:py-2.5 pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease,border-color_120ms_ease,color_120ms_ease,transform_120ms_ease] aria-[current=page]:bg-action-soft aria-[current=page]:text-ink aria-[current=page]:[box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-action)_45%,transparent)] [&:hover]:text-ink [&:hover:not([aria-current=page])]:bg-raised";
+/// A labelled set of links in the sidebar.
+const NAV_GROUP: &str = "mx-0 my-3 flex flex-col gap-0.5 max-md:my-2 pointer-coarse:gap-2";
+/// The label over a set of links: small, in capitals, cut short with "…".
+const NAV_LABEL: &str = "truncate px-2.5 pt-2 pb-1 text-xs leading-[16px] font-[600] tracking-[0.08em] text-ink-muted uppercase";
 
 /// The HTML document the server renders around [`App`].
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -151,9 +166,16 @@ fn Workspace() -> impl IntoView {
                     Ok(Some(user)) => {
                         provide_context(user.clone());
                         view! {
-                            <div class="app">
+                            // Sidebar and page side by side; the sidebar on top on phones.
+                            <div class="grid min-h-dvh grid-cols-[var(--sidebar-w)_minmax(0,1fr)] max-2xl:grid-cols-[204px_minmax(0,1fr)] max-md:grid-cols-[minmax(0,1fr)]">
                                 <Sidebar user=user/>
-                                <main id="main" class="content" tabindex="-1">
+                                // `content` has no padding rule of its own: main.css
+                                // uses it to centre the page's children up to a width.
+                                <main
+                                    id="main"
+                                    class="content w-full min-w-0 px-(--content-pad) pt-7 pb-12 max-2xl:px-5 max-2xl:pt-6 max-2xl:pb-8 max-md:pt-5 max-md:pr-[max(--spacing(4),env(safe-area-inset-right))] max-md:pb-[max(40px,env(safe-area-inset-bottom))] max-md:pl-[max(--spacing(4),env(safe-area-inset-left))]"
+                                    tabindex="-1"
+                                >
                                     <Outlet/>
                                 </main>
                             </div>
@@ -190,7 +212,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
 
     view! {
         <aside
-            class="sidebar"
+            class=SIDEBAR
             class:menu-open=move || menu_open.get()
             on:keydown=move |ev: leptos::ev::KeyboardEvent| {
                 if ev.key() == "Escape" && menu_open.get() {
@@ -201,8 +223,8 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                 }
             }
         >
-            <div class="sidebar-top">
-                <a class="wordmark" href="/" on:click=move |_| menu_open.set(false)>
+            <div class="flex items-center justify-between gap-3">
+                <a class=format!("{WORDMARK} px-2.5") href="/" on:click=move |_| menu_open.set(false)>
                     <Suspense fallback=|| view! { <span class="wordmark-mark" aria-hidden="true"></span> "RFWT" }>
                         {move || Suspend::new(async move {
                             let brand = brand_ctx.brand.await.unwrap_or_default();
@@ -219,7 +241,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                 } else {
                                     view! { <span class="wordmark-mark" aria-hidden="true"></span> }.into_any()
                                 }}
-                                <span class="wordmark-name">"RFWT"</span>
+                                <span class="shrink-0">"RFWT"</span>
                                 {(!brand.company_name.is_empty()).then(|| {
                                     view! { <span class="brand-company">{brand.company_name}</span> }
                                 })}
@@ -229,7 +251,8 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                 </a>
                 <button
                     type="button"
-                    class="btn nav-toggle"
+                    // Phones only.
+                    class="btn hidden shrink-0 max-md:inline-flex"
                     node_ref=toggle_btn
                     aria-controls="workspace-nav"
                     aria-expanded=move || menu_open.get().to_string()
@@ -239,25 +262,30 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                     "Menu"
                 </button>
             </div>
-            <nav id="workspace-nav" aria-label="Workspace" on:click=move |_| menu_open.set(false)>
-                <A href="/" exact=true>"Engagements"</A>
-                <A href="/search">"Search"</A>
+            <nav
+                id="workspace-nav"
+                class="flex flex-col gap-0.5 pointer-coarse:gap-2 max-md:group-[:not(.menu-open)]/sidebar:hidden"
+                aria-label="Workspace"
+                on:click=move |_| menu_open.set(false)
+            >
+                <A href="/" exact=true attr:class=NAV_LINK>"Engagements"</A>
+                <A href="/search" attr:class=NAV_LINK>"Search"</A>
                 {move || {
                     engagement
                         .get()
                         .map(|id| {
                             view! {
-                                <div class="nav-group">
-                                    <p class="nav-group-label">"This engagement"</p>
-                                    <A href=format!("/engagements/{id}") exact=true>"Overview"</A>
-                                    <A href=format!("/engagements/{id}/scope")>"Scope"</A>
-                                    <A href=format!("/engagements/{id}/assets")>"Assets"</A>
-                                    <A href=format!("/engagements/{id}/findings")>"Findings"</A>
-                                    <A href=format!("/engagements/{id}/checklist")>"Checklist"</A>
-                                    <A href=format!("/engagements/{id}/oplog")>"Operation log"</A>
-                                    <A href=format!("/engagements/{id}/cleanup")>"Cleanup"</A>
-                                    <A href=format!("/engagements/{id}/members")>"Team"</A>
-                                    <A href=format!("/engagements/{id}/activity")>"Activity"</A>
+                                <div class=NAV_GROUP>
+                                    <p class=NAV_LABEL>"This engagement"</p>
+                                    <A href=format!("/engagements/{id}") exact=true attr:class=NAV_LINK>"Overview"</A>
+                                    <A href=format!("/engagements/{id}/scope") attr:class=NAV_LINK>"Scope"</A>
+                                    <A href=format!("/engagements/{id}/assets") attr:class=NAV_LINK>"Assets"</A>
+                                    <A href=format!("/engagements/{id}/findings") attr:class=NAV_LINK>"Findings"</A>
+                                    <A href=format!("/engagements/{id}/checklist") attr:class=NAV_LINK>"Checklist"</A>
+                                    <A href=format!("/engagements/{id}/oplog") attr:class=NAV_LINK>"Operation log"</A>
+                                    <A href=format!("/engagements/{id}/cleanup") attr:class=NAV_LINK>"Cleanup"</A>
+                                    <A href=format!("/engagements/{id}/members") attr:class=NAV_LINK>"Team"</A>
+                                    <A href=format!("/engagements/{id}/activity") attr:class=NAV_LINK>"Activity"</A>
                                 </div>
                             }
                         })
@@ -266,14 +294,14 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                     .is_admin
                     .then(|| {
                         view! {
-                            <div class="nav-group">
-                                <p class="nav-group-label">"Administration"</p>
-                                <A href="/admin/users">"Users"</A>
-                                <A href="/admin/groups">"Groups"</A>
-                                <A href="/admin/checklists">"Checklists"</A>
-                                <A href="/admin/library">"Finding library"</A>
-                                <A href="/admin/api">"API"</A>
-                                <A href="/admin/customization">"Customization"</A>
+                            <div class=NAV_GROUP>
+                                <p class=NAV_LABEL>"Administration"</p>
+                                <A href="/admin/users" attr:class=NAV_LINK>"Users"</A>
+                                <A href="/admin/groups" attr:class=NAV_LINK>"Groups"</A>
+                                <A href="/admin/checklists" attr:class=NAV_LINK>"Checklists"</A>
+                                <A href="/admin/library" attr:class=NAV_LINK>"Finding library"</A>
+                                <A href="/admin/api" attr:class=NAV_LINK>"API"</A>
+                                <A href="/admin/customization" attr:class=NAV_LINK>"Customization"</A>
                             </div>
                         }
                     })}
