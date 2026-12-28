@@ -9,6 +9,28 @@ use crate::{
     model::{Evidence, EvidenceOwner, OplogEntry},
 };
 
+// Layout of the link-existing dialog, as Tailwind utilities.
+
+/// The heading of one list in the dialog, in small capitals.
+const GROUP_HEADING: &str =
+    "mx-0 mt-2 mb-0 text-xs font-[600] tracking-[0.06em] text-ink-muted uppercase";
+/// A bordered list that scrolls when it is long.
+const LIST: &str =
+    "plain flex max-h-[18rem] flex-col overflow-y-auto rounded-base border border-rule";
+/// One thing to link: what it is, its text, then the button. A rule separates
+/// the rows, and a row wraps on a phone.
+const ROW: &str = "flex min-h-[2.5rem] min-w-0 shrink-0 items-center gap-3 px-3 py-1 text-sm not-first:border-t not-first:border-t-rule max-sm:flex-wrap";
+/// A row's title above its detail, taking the free width.
+const ROW_TEXT: &str = "flex min-w-0 flex-1 flex-col";
+/// A row's title: one line, cut with an ellipsis.
+const ROW_TITLE: &str = "truncate font-[500]";
+/// A row's detail: one small line, cut with an ellipsis.
+const ROW_META: &str = "muted truncate text-xs";
+/// The form around a row's button keeps its own size.
+const ROW_FORM: &str = "m-0 flex-none";
+/// A row's button, a full-size target on touch screens.
+const ROW_BUTTON: &str = "btn small pointer-coarse:min-h-[44px]";
+
 /// Link, unlink and add-from-log actions for a page. Provided as context so
 /// evidence components deep in a page share them, and the page's data
 /// reloads after any of them.
@@ -184,15 +206,18 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
     };
 
     view! {
-        <div class="link-panel" id=panel_id>
-            <p class="help">
+        <div
+            class="mt-4 flex max-w-full min-w-0 flex-col gap-2 rounded-base border border-rule bg-panel px-4 py-3"
+            id=panel_id
+        >
+            <p class="help m-0 max-w-[68ch]">
                 "Evidence is stored once per engagement. Linking it here keeps one copy, so the checklist and the finding always show the same proof."
             </p>
             <label class="sr-only" for=search.clone()>"Filter evidence and log entries"</label>
             <input
                 id=search
                 node_ref=filter_box
-                class="link-filter"
+                class="w-full max-w-[28rem] rounded-base border border-control-edge bg-ground px-2 py-1 [font:inherit] text-ink focus-visible:[outline:2px_solid_var(--color-focus)] focus-visible:outline-offset-1"
                 type="search"
                 autocomplete="off"
                 placeholder="Filter by title, command or host"
@@ -200,7 +225,7 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
             />
             {form_status(actions.link.value(), Some("Linked."))}
             {form_status(actions.from_oplog.value(), Some("Added from the operation log."))}
-            <h4 class="link-group">"On this engagement"</h4>
+            <h4 class=GROUP_HEADING>"On this engagement"</h4>
             <Transition fallback=Loading>
                 {move || Suspend::new(async move {
                     let list = evidence.await.unwrap_or_default();
@@ -222,27 +247,27 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                             .into_any();
                     }
                     view! {
-                        <ul class="plain link-list">
+                        <ul class=LIST>
                             {rows
                                 .into_iter()
                                 .map(|e| {
                                     let places: Vec<String> = e.links.iter().map(|l| l.label.clone()).collect();
                                     let label = format!("Link {}", e.title);
                                     view! {
-                                        <li class="link-row">
+                                        <li class=ROW>
                                             <span class="chip neutral">{e.kind.label()}</span>
-                                            <span class="link-row-text">
-                                                <span class="link-row-title">{e.title.clone()}</span>
+                                            <span class=ROW_TEXT>
+                                                <span class=ROW_TITLE>{e.title.clone()}</span>
                                                 {(!places.is_empty()).then(|| {
-                                                    view! { <span class="muted link-row-meta">"On " {join_labels(&places)}</span> }
+                                                    view! { <span class=ROW_META>"On " {join_labels(&places)}</span> }
                                                 })}
                                             </span>
-                                            <ActionForm action=actions.link>
+                                            <ActionForm action=actions.link attr:class=ROW_FORM>
                                                 <input type="hidden" name="id" value=engagement/>
                                                 <input type="hidden" name="evidence_id" value=e.id/>
                                                 <input type="hidden" name=owner.field() value=owner.id()/>
                                                 <button
-                                                    class="btn small"
+                                                    class=ROW_BUTTON
                                                     type="submit"
                                                     aria-label=label
                                                     disabled=move || actions.link.pending().get()
@@ -260,7 +285,7 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                         .into_any()
                 })}
             </Transition>
-            <h4 class="link-group">"From the operation log"</h4>
+            <h4 class=GROUP_HEADING>"From the operation log"</h4>
             <Transition fallback=Loading>
                 {move || Suspend::new(async move {
                     let list = oplog.await.unwrap_or_default();
@@ -285,7 +310,7 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                             .into_any();
                     }
                     view! {
-                        <ul class="plain link-list">
+                        <ul class=LIST>
                             {rows
                                 .into_iter()
                                 .map(|e| {
@@ -296,20 +321,20 @@ fn LinkPanel(engagement: i64, owner: EvidenceOwner) -> impl IntoView {
                                         .collect::<Vec<_>>()
                                         .join(", ");
                                     view! {
-                                        <li class="link-row">
-                                            <time class="mono muted link-row-time" datetime=e.at.clone()>
+                                        <li class=ROW>
+                                            <time class="mono muted flex-none text-xs max-sm:w-full" datetime=e.at.clone()>
                                                 {e.at.replace('T', " ").trim_end_matches('Z').to_owned()}
                                             </time>
-                                            <span class="link-row-text">
-                                                <code class="link-row-title mono">{e.command.clone()}</code>
-                                                {(!place.is_empty()).then(|| view! { <span class="muted link-row-meta">{place}</span> })}
+                                            <span class=ROW_TEXT>
+                                                <code class=format!("{ROW_TITLE} mono")>{e.command.clone()}</code>
+                                                {(!place.is_empty()).then(|| view! { <span class=ROW_META>{place}</span> })}
                                             </span>
-                                            <ActionForm action=actions.from_oplog>
+                                            <ActionForm action=actions.from_oplog attr:class=ROW_FORM>
                                                 <input type="hidden" name="id" value=engagement/>
                                                 <input type="hidden" name="entry_id" value=e.id/>
                                                 <input type="hidden" name=owner.field() value=owner.id()/>
                                                 <button
-                                                    class="btn small"
+                                                    class=ROW_BUTTON
                                                     type="submit"
                                                     aria-label=label
                                                     disabled=move || actions.from_oplog.pending().get()

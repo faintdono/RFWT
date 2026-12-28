@@ -96,7 +96,7 @@ pub fn LibraryPage() -> impl IntoView {
                 </button>
             </div>
         </header>
-        <p class="muted measure library-intro">
+        <p class="muted measure -mt-2 mx-0 mb-5 text-sm">
             "Approved write-ups that testers start findings from. A finding keeps its own copy, so editing an entry never changes a report already written."
         </p>
         <Transition fallback=Loading>
@@ -122,11 +122,11 @@ pub fn LibraryPage() -> impl IntoView {
                         .into_any(),
                     Ok(list) => view! {
                         <div class="table-wrap" tabindex="0" role="region" aria-label="Finding library">
-                            <table class="data-table library-table">
+                            <table class="data-table">
                                 <thead>
                                     <tr>
-                                        <th scope="col" class="col-severity">"Severity"</th>
-                                        <th scope="col" class="num col-cvss">"Score"</th>
+                                        <th scope="col" class="w-[8rem]">"Severity"</th>
+                                        <th scope="col" class="num w-[7.5rem]">"Score"</th>
                                         <th scope="col">"Entry"</th>
                                         <th scope="col">
                                             <span class="sr-only">"Actions"</span>
@@ -148,7 +148,7 @@ pub fn LibraryPage() -> impl IntoView {
                                                     <td class="mono num cell-cvss" data-label="Score">
                                                         {score_cell(&t.cvss_vector)}
                                                     </td>
-                                                    <th scope="row" class="library-title-cell">{t.title.clone()}</th>
+                                                    <th scope="row">{t.title.clone()}</th>
                                                     <td class="row-actions">
                                                         <button
                                                             type="button"

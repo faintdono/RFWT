@@ -15,6 +15,18 @@ use crate::{
     model::{CurrentUser, PackageRecord, Role, SearchHit, people_count},
 };
 
+/// One role in the legend above the table, with a rule between it and the
+/// one before: at its left, or above it when the legend is one column.
+const LEGEND_ROLE: &str = "px-4 py-3 not-first:border-l not-first:border-l-rule max-lg:not-first:border-t max-lg:not-first:border-t-rule max-lg:not-first:[border-left:0]";
+/// The name of a role in the legend.
+const LEGEND_NAME: &str = "text-sm font-semibold text-ink";
+/// What a role can do, under its name.
+const LEGEND_TEXT: &str = "m-0 mt-1 text-sm leading-[1.45] text-ink-muted";
+/// A key fingerprint, in groups of four, to be read aloud and compared.
+const FINGERPRINT: &str = "mono font-semibold tracking-[0.04em]";
+/// The heading of one part of the offline handoff box.
+const HANDOFF_TITLE: &str = "mt-5 mb-2 text-lg";
+
 #[component]
 pub fn MembersPage() -> impl IntoView {
     let me = expect_context::<CurrentUser>();
@@ -103,23 +115,25 @@ pub fn MembersPage() -> impl IntoView {
                                     }
                                 })}
                         </header>
-                        <dl class="role-legend">
-                            <div>
-                                <dt>"PM"</dt>
-                                <dd>"Edits engagement details, manages members and roles, deletes findings and evidence."</dd>
+                        // Three columns with rules between them; one column with rules
+                        // between rows when the page is narrow.
+                        <dl class="m-0 mb-6 grid grid-cols-3 rounded-base border border-rule bg-panel max-lg:grid-cols-1">
+                            <div class=LEGEND_ROLE>
+                                <dt class=LEGEND_NAME>"PM"</dt>
+                                <dd class=LEGEND_TEXT>"Edits engagement details, manages members and roles, deletes findings and evidence."</dd>
                             </div>
-                            <div>
-                                <dt>"Pentester"</dt>
-                                <dd>"Adds and edits findings, attaches evidence, updates the checklist."</dd>
+                            <div class=LEGEND_ROLE>
+                                <dt class=LEGEND_NAME>"Pentester"</dt>
+                                <dd class=LEGEND_TEXT>"Adds and edits findings, attaches evidence, updates the checklist."</dd>
                             </div>
-                            <div>
-                                <dt>"Viewer"</dt>
-                                <dd>"Reads everything, changes nothing."</dd>
+                            <div class=LEGEND_ROLE>
+                                <dt class=LEGEND_NAME>"Viewer"</dt>
+                                <dd class=LEGEND_TEXT>"Reads everything, changes nothing."</dd>
                             </div>
                         </dl>
                         {form_status(set_role.value(), None)}
                         <div class="table-wrap" tabindex="0" role="region" aria-label="Team members">
-                            <table class="data-table team-table">
+                            <table class="data-table">
                                 <thead>
                                     <tr>
                                         <th scope="col">"Name"</th>
@@ -138,7 +152,7 @@ pub fn MembersPage() -> impl IntoView {
                                             view! {
                                                 <tr>
                                                     <th scope="row" class="cell-member">
-                                                        <span class="member-name">
+                                                        <span class="inline-flex min-w-0 items-center gap-3">
                                                             <Avatar name=m.display_name.clone()/>
                                                             <span>
                                                                 {m.display_name.clone()}
@@ -156,7 +170,7 @@ pub fn MembersPage() -> impl IntoView {
                                                                 </label>
                                                                 <select
                                                                     id=select_id
-                                                                    class="status-select"
+                                                                    class="status-select w-auto min-w-[8.5rem] max-sm:w-full max-sm:max-w-[12rem]"
                                                                     prop:value=m.role.key()
                                                                     disabled=move || set_role.pending().get()
                                                                     on:change=move |ev| {
@@ -359,24 +373,24 @@ fn OfflineHandoff(
     let import_hint = (!field && state.is_none())
         .then_some("Issue the engagement first; the pentester's returns are imported here.");
     view! {
-        <section class="section panel-static handoff" aria-labelledby="handoff-heading">
+        <section class="section panel-static mt-6" aria-labelledby="handoff-heading">
             <div class="section-head">
                 <div>
                     <h2 id="handoff-heading">"Offline handoff"</h2>
                     <p class="muted">{intro}</p>
                 </div>
             </div>
-            <p class="handoff-fingerprint">
+            <p>
                 "Fingerprint of this RFWT, for the other side to confirm: "
                 {match fingerprint {
-                    Ok(f) => view! { <span class="mono">{group4(&f)}</span> }.into_any(),
+                    Ok(f) => view! { <span class=FINGERPRINT>{group4(&f)}</span> }.into_any(),
                     Err(e) => view! { <span class="muted">{e}</span> }.into_any(),
                 }}
             </p>
             {(field && returned)
                 .then(|| {
                     view! {
-                        <p class="handoff-note handoff-state" role="status">
+                        <p class="handoff-note handoff-state my-3" role="status">
                             "The final return was sent, so this copy is read-only. If the PM \
                              reopens the engagement, import their update to carry on. When the \
                              PM confirms they imported it, stop RFWT and remove this copy with \
@@ -387,7 +401,7 @@ fn OfflineHandoff(
             {(!field && returned)
                 .then(|| {
                     view! {
-                        <p class="handoff-note handoff-state" role="status">
+                        <p class="handoff-note handoff-state my-3" role="status">
                             "The pentester sent their final return, and the findings are now \
                              owned here. Tell them it arrived, so they can wipe their copy. Set \
                              the engagement to closed when reporting is done to make it \
@@ -398,12 +412,11 @@ fn OfflineHandoff(
             {can_send
                 .then(|| {
                     view! {
-                        <h3 class="handoff-title">{send_title}</h3>
+                        <h3 class=HANDOFF_TITLE>{send_title}</h3>
                         {move || message().map(|m| view! { <p class="form-error" role="alert">{m}</p> })}
                         <form
                             method="post"
                             action=format!("/engagements/{engagement}/package")
-                            class="handoff-form"
                             on:submit=move |_| package_dismissed.set(true)
                         >
                             <div class="form-grid">
@@ -441,7 +454,7 @@ fn OfflineHandoff(
                                         </div>
                                     }
                                 })}
-                            <p class="muted">
+                            <p class="muted my-2">
                                 "Send the passphrase by a different channel than the file, and read \
                                  the fingerprint to the other side when they open it."
                             </p>
@@ -455,16 +468,16 @@ fn OfflineHandoff(
                 })}
             {
                 view! {
-                    <h3 class="handoff-title">{import_title}</h3>
+                    <h3 class=HANDOFF_TITLE>{import_title}</h3>
                     {import_hint.map(|h| view! { <p class="muted">{h}</p> })}
                     {import_status}
                     {move || {
                         confirm()
                             .map(|fp| {
                                 view! {
-                                    <p class="handoff-fingerprint">
+                                    <p>
                                         "Sender's fingerprint: "
-                                        <span class="mono">{group4(&fp)}</span>
+                                        <span class=FINGERPRINT>{group4(&fp)}</span>
                                     </p>
                                 }
                             })
@@ -473,7 +486,6 @@ fn OfflineHandoff(
                         method="post"
                         action=format!("/engagements/{engagement}/package/import")
                         enctype="multipart/form-data"
-                        class="handoff-form"
                     >
                         {move || confirm().map(|fp| view! { <input type="hidden" name="fingerprint" value=fp/> })}
                         <div class="form-grid">
@@ -505,7 +517,7 @@ fn OfflineHandoff(
                 (!rows.is_empty())
                     .then(|| {
                         view! {
-                            <h3 class="handoff-title">"Packages"</h3>
+                            <h3 class=HANDOFF_TITLE>"Packages"</h3>
                             <div class="table-wrap" tabindex="0" role="region" aria-label="Packages">
                                 <table class="data-table">
                                     <thead>
@@ -628,7 +640,7 @@ fn AddMembers(
     };
 
     view! {
-        <div class="add-members">
+        <div class="mt-0 flex flex-col items-start gap-4">
             <PeoplePicker
                 scope=SearchScope::Engagement(eid)
                 on_pick=move |hit| picked.set(Some(hit))
@@ -647,16 +659,19 @@ fn AddMembers(
                         };
                         let is_group = matches!(hit, SearchHit::Group { .. });
                         view! {
-                            <div class="picked">
+                            // The chosen person or group, with the role and the buttons;
+                            // stacked on narrow screens.
+                            <div class="flex w-full max-w-[48rem] flex-wrap items-end gap-x-5 gap-y-4 rounded-base border border-action bg-action-soft p-4 max-md:flex-col max-md:items-stretch [&>.avatar]:self-center max-md:[&>.avatar]:self-start">
                                 <Avatar name=hit.name().to_owned() group=is_group/>
-                                <div class="picked-who">
-                                    <strong>{hit.name().to_owned()}</strong>
+                                <div class="flex min-w-0 flex-[1_1_14rem] flex-col gap-[0.125rem] self-center text-sm">
+                                    <strong class="text-md font-semibold text-ink">{hit.name().to_owned()}</strong>
                                     <span class="muted">{detail}</span>
                                 </div>
-                                <div class="field">
+                                <div class="field w-[10rem] max-md:w-full">
                                     <label for="add-role">"Role"</label>
                                     <select
                                         id="add-role"
+                                        class="w-full"
                                         on:change=move |ev| {
                                             if let Some(r) = Role::from_key(&event_target_value(&ev)) {
                                                 role.set(r);
@@ -669,9 +684,9 @@ fn AddMembers(
                                             .collect_view()}
                                     </select>
                                 </div>
-                                <div class="picked-actions">
+                                <div class="flex gap-2 max-md:flex-wrap">
                                     <button
-                                        class="btn primary"
+                                        class="btn primary max-md:flex-auto"
                                         type="button"
                                         on:click=submit
                                         disabled=move || add.pending().get() || add_group.pending().get()
@@ -679,7 +694,7 @@ fn AddMembers(
                                     >
                                         {move || if add.pending().get() || add_group.pending().get() { "Adding…" } else { "Add to engagement" }}
                                     </button>
-                                    <button class="btn" type="button" on:click=move |_| picked.set(None)>
+                                    <button class="btn max-md:flex-auto" type="button" on:click=move |_| picked.set(None)>
                                         "Cancel"
                                     </button>
                                 </div>

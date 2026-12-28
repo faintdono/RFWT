@@ -8,6 +8,11 @@ use crate::{
     model::CurrentUser,
 };
 
+/// A box of account settings, kept narrow so its fields are not stretched.
+const BOX: &str = "section panel-static max-w-[32rem]";
+/// The fields of a box, one under another at every width.
+const FIELDS: &str = "form-grid grid-cols-[minmax(0,1fr)]";
+
 /// The signed-in user's own account.
 #[component]
 pub fn AccountPage() -> impl IntoView {
@@ -32,10 +37,10 @@ pub fn AccountPage() -> impl IntoView {
                 </p>
             </div>
         </header>
-        <dl class="meta-list account-facts">
+        <dl class="meta-list mb-6 max-w-[32rem]">
             <div>
                 <dt>"Name"</dt>
-                <dd class="account-name">
+                <dd class="inline-flex items-center gap-2">
                     <Avatar name=me.display_name.clone()/>
                     <span>{me.display_name}</span>
                 </dd>
@@ -50,11 +55,11 @@ pub fn AccountPage() -> impl IntoView {
             </div>
         </dl>
         <TwoStep/>
-        <section class="section panel-static account-password" aria-labelledby="pw-h">
+        <section class=BOX aria-labelledby="pw-h">
             <h2 id="pw-h">"Change password"</h2>
             <p class="muted">"Other devices signed in to this account are signed out. This one stays signed in."</p>
             <ActionForm action=change node_ref=form>
-                <div class="form-grid account-form">
+                <div class=FIELDS>
                     <div class="field">
                         <label for="pw-current">"Current password"</label>
                         <input id="pw-current" name="current" type="password" autocomplete="current-password" required/>
@@ -112,13 +117,13 @@ fn TwoStep() -> impl IntoView {
     let codes = move || confirm.value().get().and_then(Result::ok);
 
     view! {
-        <section class="section panel-static account-password" aria-labelledby="mfa-h">
+        <section class=BOX aria-labelledby="mfa-h">
             <h2 id="mfa-h">"Two-step sign-in"</h2>
             {move || codes().map(|codes| view! {
                 <p class="form-ok" role="status">
                     "Two-step sign-in is on. Save these recovery codes now: each works once, and they are not shown again."
                 </p>
-                <ul class="plain recovery-codes mono">
+                <ul class="plain mono grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-2">
                     {codes.into_iter().map(|c| view! { <li>{c}</li> }).collect_view()}
                 </ul>
             })}
@@ -128,7 +133,7 @@ fn TwoStep() -> impl IntoView {
                         Ok(Some(left)) => view! {
                             <p class="muted">"On. Recovery codes left: " <span class="num">{left}</span></p>
                             <ActionForm action=disable>
-                                <div class="form-grid account-form">
+                                <div class=FIELDS>
                                     <div class="field">
                                         <label for="mfa-off-pw">"Current password"</label>
                                         <input id="mfa-off-pw" name="current" type="password" autocomplete="current-password" required/>
@@ -148,10 +153,11 @@ fn TwoStep() -> impl IntoView {
                             {move || match start.value().get() {
                                 Some(Ok(e)) => view! {
                                     <p>"Scan this with your authenticator app, or type the key, then enter the code it shows."</p>
-                                    <svg class="qr" viewBox=format!("-4 -4 {0} {0}", e.qr_size + 8) role="img" aria-label="QR code for your authenticator app">
+                                    // Dark on light in both themes, which scanners need.
+                                    <svg class="size-[12rem] rounded-base [background:#fff] fill-[#000] [shape-rendering:crispEdges]" viewBox=format!("-4 -4 {0} {0}", e.qr_size + 8) role="img" aria-label="QR code for your authenticator app">
                                         <path d=e.qr_path/>
                                     </svg>
-                                    <p class="mono qr-key" translate="no">{e.secret}</p>
+                                    <p class="mono wrap-anywhere" translate="no">{e.secret}</p>
                                     <ActionForm action=confirm>
                                         <div class="field">
                                             <label for="mfa-code">"Code from the app"</label>

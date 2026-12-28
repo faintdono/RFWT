@@ -10,6 +10,20 @@ use crate::{
     model::{ApiTokenSummary, CreatedApiToken, EngagementOption, TokenScope},
 };
 
+/// A tag for something switched off: dashed and muted.
+const TAG_OFF: &str = "tag border-dashed border-control-edge text-ink-muted";
+/// The row of a token that no longer works: muted text except in its actions.
+const ROW_OFF: &str = "*:not-[.row-actions]:text-ink-muted";
+
+/// The tag for an access level: blue for read, amber for read and write.
+fn scope_tag(key: &str) -> &'static str {
+    match key {
+        "read" => "tag bg-action-soft text-action",
+        "read-write" => "tag bg-warn-soft text-warn",
+        _ => "tag",
+    }
+}
+
 /// Administrator-only API & MCP token management and integration reference.
 #[component]
 pub fn ApiPage() -> impl IntoView {
@@ -145,20 +159,23 @@ fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
         .unwrap_or_else(|| "Never expires".to_owned());
 
     view! {
-        <div class="api-token-reveal">
+        // The parts are stacked 8px apart.
+        <div class="mb-5 border-ok bg-[color-mix(in_srgb,var(--color-ok-soft)_45%,var(--color-panel))]">
             <p>
                 <strong>{created.name}</strong>
             </p>
-            <p class="muted">
+            <p class="muted mt-2">
                 "Copy this bearer token now. Only its SHA-256 hash is stored, so it will not be shown again."
             </p>
-            <p class=PAGE_META>
+            <p class=format!("{PAGE_META} mt-2")>
                 {created.scope.label()} " · " {scope_target} " · " {expiry_text}
             </p>
-            <pre class="code api-secret">{created.token}</pre>
-            <details class="api-snippet-toggle">
-                <summary class="btn small">"Show MCP client config"</summary>
-                <pre class="code">{mcp_config}</pre>
+            <pre class="code mt-2 break-all select-all">{created.token}</pre>
+            <details class="mt-2">
+                <summary class="btn small inline-flex cursor-pointer [list-style:none] [&::-webkit-details-marker]:hidden">
+                    "Show MCP client config"
+                </summary>
+                <pre class="code mt-2">{mcp_config}</pre>
             </details>
         </div>
     }
@@ -192,7 +209,7 @@ fn tokens_table(
 
     view! {
         <div class="table-wrap" tabindex="0" role="region" aria-label="API tokens">
-            <table class="data-table api-tokens-table">
+            <table class="data-table">
                 <thead>
                     <tr>
                         <th scope="col">"Name"</th>
@@ -226,14 +243,14 @@ fn tokens_table(
                                 .unwrap_or_else(|| "Never".to_owned());
 
                             view! {
-                                <tr class:is-disabled=inactive>
+                                <tr class=if inactive { ROW_OFF } else { "" }>
                                     <th scope="row">
                                         <div>{t.name}</div>
-                                        <div class="muted api-token-meta">"by " {t.created_by}</div>
+                                        <div class="muted text-sm">"by " {t.created_by}</div>
                                     </th>
                                     <td class="mono muted" data-label="Prefix">{t.prefix} "…"</td>
                                     <td data-label="Access">
-                                        <span class="tag" data-scope=t.scope.key()>
+                                        <span class=scope_tag(t.scope.key()) data-scope=t.scope.key()>
                                             {t.scope.label()}
                                         </span>
                                     </td>
@@ -242,9 +259,9 @@ fn tokens_table(
                                     <td class="mono muted" data-label="Last used">{last_used_label}</td>
                                     <td data-label="Status">
                                         {if is_revoked {
-                                            view! { <span class="tag" data-account="disabled">"Revoked"</span> }.into_any()
+                                            view! { <span class=TAG_OFF data-account="disabled">"Revoked"</span> }.into_any()
                                         } else if t.is_expired {
-                                            view! { <span class="tag" data-account="disabled">"Expired"</span> }.into_any()
+                                            view! { <span class=TAG_OFF data-account="disabled">"Expired"</span> }.into_any()
                                         } else {
                                             view! { <span class="tag" data-account="active">"Active"</span> }.into_any()
                                         }}
@@ -506,23 +523,24 @@ fn ApiReferenceSection() -> impl IntoView {
     ];
 
     view! {
-        <div class="api-docs-grid">
-            <section class="section panel-static" aria-labelledby="rest-api-h">
+        // One column; the REST reference gets the wider of two from 1440px.
+        <div class="mt-6 grid grid-cols-[minmax(0,1fr)] gap-5 min-[1440px]:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] min-[1440px]:[align-items:start]">
+            <section class="section panel-static mt-0 min-w-0" aria-labelledby="rest-api-h">
                 <h2 id="rest-api-h">"REST API"</h2>
-                <p class="muted">
+                <p class="muted mt-3">
                     "Authenticate every request with "
                     <code class="mono">"Authorization: Bearer <token>"</code>
                     ". Write endpoints require a Read & write token and record all changes to the engagement activity log."
                 </p>
-                <pre class="code">{curl_example}</pre>
-                <div class="table-wrap" tabindex="0" role="region" aria-label="REST API endpoints">
-                    <table class="data-table api-endpoint-table">
+                <pre class="code mt-3">{curl_example}</pre>
+                <div class="table-wrap mt-3" tabindex="0" role="region" aria-label="REST API endpoints">
+                    <table class="data-table">
                         <thead>
                             <tr>
-                                <th scope="col">"Method"</th>
-                                <th scope="col">"Path"</th>
-                                <th scope="col">"Scope"</th>
-                                <th scope="col">"Description"</th>
+                                <th scope="col" class="px-3">"Method"</th>
+                                <th scope="col" class="px-3">"Path"</th>
+                                <th scope="col" class="px-3">"Scope"</th>
+                                <th scope="col" class="px-3">"Description"</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -531,12 +549,12 @@ fn ApiReferenceSection() -> impl IntoView {
                                 .map(|(method, path, scope, desc)| {
                                     view! {
                                         <tr>
-                                            <td class="mono" data-label="Method">{method}</td>
-                                            <td class="mono" data-label="Path">{path}</td>
-                                            <td data-label="Scope">
-                                                <span class="tag" data-scope=scope>{scope}</span>
+                                            <td class="mono px-3" data-label="Method">{method}</td>
+                                            <td class="mono px-3 whitespace-normal wrap-anywhere" data-label="Path">{path}</td>
+                                            <td class="px-3" data-label="Scope">
+                                                <span class=scope_tag(scope) data-scope=scope>{scope}</span>
                                             </td>
-                                            <td class="muted" data-label="Description">{desc}</td>
+                                            <td class="muted px-3" data-label="Description">{desc}</td>
                                         </tr>
                                     }
                                 })
@@ -546,17 +564,17 @@ fn ApiReferenceSection() -> impl IntoView {
                 </div>
             </section>
 
-            <section class="section panel-static" aria-labelledby="mcp-server-h">
+            <section class="section panel-static mt-0 min-w-0" aria-labelledby="mcp-server-h">
                 <h2 id="mcp-server-h">"MCP server"</h2>
-                <p class="muted">
+                <p class="muted mt-3">
                     "RFWT exposes a stateless Model Context Protocol (MCP) Streamable HTTP endpoint at "
                     <code class="mono">"POST /mcp"</code>
                     " (JSON-RPC 2.0, protocol 2025-03-26 / 2024-11-05) authenticated with the same bearer tokens."
                 </p>
-                <pre class="code">{mcp_example}</pre>
-                <div class="api-mcp-meta">
-                    <h3>"Exposed MCP tools"</h3>
-                    <p class="muted">
+                <pre class="code mt-3">{mcp_example}</pre>
+                <div class="mt-3">
+                    <h3 class="mt-3">"Exposed MCP tools"</h3>
+                    <p class="muted mt-2">
                         <strong>"Read: "</strong>
                         <code class="mono">"list_engagements"</code> ", "
                         <code class="mono">"get_engagement"</code> ", "
@@ -568,7 +586,7 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"export_engagement"</code> ", "
                         <code class="mono">"list_finding_library"</code>
                     </p>
-                    <p class="muted">
+                    <p class="muted mt-2">
                         <strong>"Read & write: "</strong>
                         <code class="mono">"create_finding"</code> ", "
                         <code class="mono">"update_finding"</code> ", "
@@ -576,8 +594,8 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"update_checklist_item"</code> ", "
                         <code class="mono">"add_oplog_entry"</code>
                     </p>
-                    <h3>"Exposed MCP resources"</h3>
-                    <p class="muted">
+                    <h3 class="mt-3">"Exposed MCP resources"</h3>
+                    <p class="muted mt-2">
                         <code class="mono">"rfwt://engagements/{id}"</code> " (JSON export) and "
                         <code class="mono">"rfwt://engagements/{id}/report.md"</code> " (Markdown draft)"
                     </p>

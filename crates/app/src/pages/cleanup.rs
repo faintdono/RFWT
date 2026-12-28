@@ -13,6 +13,9 @@ use crate::{
     model::{CleanupItem, CleanupKind, CleanupStatus},
 };
 
+/// A line of parts that wraps: chips and text, or the fields of a small form.
+const LINE: &str = "flex flex-wrap items-center gap-2";
+
 #[component]
 pub fn CleanupPage() -> impl IntoView {
     let id = use_id("id");
@@ -88,7 +91,7 @@ pub fn CleanupPage() -> impl IntoView {
                             .into_any()
                     } else {
                         view! {
-                            <ul class="plain cleanup-list">
+                            <ul class="plain">
                                 {list
                                     .into_iter()
                                     .map(|item| view! { <CleanupRow engagement=eid item=item can=can set=set remove=remove/> })
@@ -156,15 +159,15 @@ fn CleanupRow(
     let status_label = format!("Status of {}", item.detail);
     let delete_label = format!("Delete {}", item.detail);
     view! {
-        <li class="cleanup-row">
-            <div class="cleanup-what">
+        <li class="flex flex-col gap-2 border-t border-t-rule py-3">
+            <div class=LINE>
                 <span class=chip>{item.status.label()}</span>
                 <span class="chip neutral">{item.kind.label()}</span>
-                <span class="mono cleanup-detail">{item.detail}</span>
+                <span class="mono min-w-0 wrap-anywhere">{item.detail}</span>
                 <span class="muted">"on " <span class="mono">{item.location}</span></span>
             </div>
-            {(!item.note.is_empty()).then(|| view! { <p class="cleanup-note">{item.note}</p> })}
-            <div class="cleanup-actions">
+            {(!item.note.is_empty()).then(|| view! { <p class="min-w-0 wrap-anywhere">{item.note}</p> })}
+            <div class=format!("{LINE} justify-between")>
                 <span class="muted">
                     "Added by " {item.added_by} " · "
                     <time class="mono" datetime=item.created_at.clone()>
@@ -172,7 +175,7 @@ fn CleanupRow(
                     </time>
                 </span>
                 {editable.then(|| view! {
-                    <ActionForm action=set>
+                    <ActionForm action=set attr:class=LINE>
                         <input type="hidden" name="id" value=engagement/>
                         <input type="hidden" name="item_id" value=item.id/>
                         <select name="status" aria-label=status_label>
@@ -185,7 +188,7 @@ fn CleanupRow(
                         <button class="btn small" type="submit">"Save status"</button>
                     </ActionForm>
                     <ConfirmDelete label="Delete" aria_label=delete_label close_on=ok_version(remove) error=action_error(remove)>
-                        <ActionForm action=remove>
+                        <ActionForm action=remove attr:class=LINE>
                             <input type="hidden" name="id" value=engagement/>
                             <input type="hidden" name="item_id" value=item.id/>
                             <p class="help">"For entries made by mistake. If it was removed from the target, set the status instead."</p>

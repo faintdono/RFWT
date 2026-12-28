@@ -15,6 +15,16 @@ use crate::{
 /// Suggestions shown at once.
 const SUGGESTIONS: usize = 8;
 
+// Layout of the chips, as Tailwind utilities.
+
+/// A wrapping row of id chips.
+const CHIPS: &str = "plain mt-2 flex flex-wrap gap-2";
+/// One id as a chip; it never grows wider than its row.
+const CHIP: &str = "chip neutral max-w-full";
+/// The name after an id, cut short with an ellipsis.
+const NAME: &str =
+    "max-w-[16rem] overflow-hidden font-[400] text-ellipsis whitespace-nowrap text-ink-muted";
+
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Cwe => "CWE",
@@ -85,7 +95,7 @@ pub fn TaxonomyPicker(
     };
 
     view! {
-        <div class="picker tax-picker">
+        <div class="picker max-w-none">
             <label for=input_id.clone()>{label}</label>
             <input
                 type="hidden"
@@ -97,7 +107,7 @@ pub fn TaxonomyPicker(
                 (!ids.is_empty())
                     .then(|| {
                         view! {
-                            <ul class="plain tax-selected" aria-label=format!("Chosen {}", kind_label(kind))>
+                            <ul class=CHIPS aria-label=format!("Chosen {}", kind_label(kind))>
                                 {ids
                                     .into_iter()
                                     .map(|id| {
@@ -105,12 +115,12 @@ pub fn TaxonomyPicker(
                                         let remove_label = format!("Remove {id}");
                                         let removed = id.clone();
                                         view! {
-                                            <li class="chip neutral tax-chip">
+                                            <li class=CHIP>
                                                 <span class="mono">{id}</span>
-                                                <span class="tax-name">{title}</span>
+                                                <span class=NAME>{title}</span>
                                                 <button
                                                     type="button"
-                                                    class="tax-remove"
+                                                    class="inline-grid min-h-[1.25rem] min-w-[1.25rem] cursor-pointer place-items-center rounded-base [border:0] [background:none] p-0 [font:inherit] text-ink-muted focus-visible:[outline:2px_solid_var(--color-focus)] focus-visible:outline-offset-1 [&:hover]:text-ink"
                                                     aria-label=remove_label
                                                     on:click=move |_| {
                                                         let gone = removed.clone();
@@ -183,7 +193,7 @@ pub fn TaxonomyPicker(
                                             }
                                         }
                                     >
-                                        <span class="mono tax-option-id">{id}</span>
+                                        <span class="mono min-w-[6.5rem] shrink-0 text-sm">{id}</span>
                                         <span class="picker-text">
                                             <span class="picker-title">{title}</span>
                                             {(!tactics.is_empty())
@@ -303,14 +313,20 @@ pub fn TaxonomyChips(
         };
         let body = view! {
             <span class="mono">{id.clone()}</span>
-            <span class="tax-name">{name}</span>
+            <span class=NAME>{name}</span>
         };
         if href.is_empty() {
-            view! { <li class="chip neutral tax-chip" title=title>{body}</li> }.into_any()
+            view! { <li class=CHIP title=title>{body}</li> }.into_any()
         } else {
             view! {
-                <li class="chip neutral tax-chip">
-                    <a href=format!("{href}?tax={id}") title=title>{body}</a>
+                <li class=CHIP>
+                    <a
+                        class="inline-flex items-center gap-1.5 text-inherit [text-decoration:none] [&:hover]:text-ink [&:hover]:[text-decoration:underline]"
+                        href=format!("{href}?tax={id}")
+                        title=title
+                    >
+                        {body}
+                    </a>
                 </li>
             }
             .into_any()
@@ -322,7 +338,7 @@ pub fn TaxonomyChips(
         .chain(attack.into_iter().map(|id| chip(Kind::Attack, id)))
         .collect();
     (!chips.is_empty()).then(|| {
-        view! { <ul class="plain tax-chips" aria-label="CWE and ATT&CK ids">{chips}</ul> }
+        view! { <ul class=CHIPS aria-label="CWE and ATT&CK ids">{chips}</ul> }
     })
 }
 
@@ -406,7 +422,7 @@ pub fn tags_match(tags: Option<&Taxonomy>, filter: &str) -> bool {
 pub fn TaxonomyFilter(value: RwSignal<String>, label: &'static str) -> impl IntoView {
     view! {
         <input
-            class="toolbar-search tax-filter"
+            class="toolbar-search max-w-[14rem]"
             type="search"
             aria-label=label
             placeholder=label
@@ -424,8 +440,8 @@ pub fn TechniqueEditor(engagement: i64, entry_id: i64, current: Vec<String>) -> 
     let save = ServerAction::<SetOplogTechniques>::new();
     let selected = RwSignal::new(current);
     view! {
-        <details class="oplog-techniques">
-            <summary>"Edit techniques"</summary>
+        <details>
+            <summary class="cursor-pointer text-sm text-ink-muted">"Edit techniques"</summary>
             <ActionForm action=save>
                 <input type="hidden" name="id" value=engagement/>
                 <input type="hidden" name="entry_id" value=entry_id/>

@@ -61,7 +61,12 @@ pub(super) fn use_live(id: Memo<Option<i64>>) -> Live {
 #[component]
 pub(super) fn LiveNote(live: Live) -> impl IntoView {
     view! {
-        <p class="live-note" role="status" aria-live="polite">
+        // A small box fixed to the bottom corner; nothing shows while it is empty.
+        <p
+            class="pointer-events-none fixed end-4 bottom-4 z-20 m-0 rounded-base border border-rule bg-panel px-3 py-2 text-sm text-ink-muted empty:hidden"
+            role="status"
+            aria-live="polite"
+        >
             {move || live.updated.get().then_some("Updated")}
         </p>
     }
@@ -200,9 +205,9 @@ impl Assignments {
         let me = use_context::<CurrentUser>().map_or(0, |u| u.id);
         self.0.get(&finding_id).map(|a| {
             let class = if a.user_id == me {
-                "chip ok assignee-chip"
+                "chip ok ms-2"
             } else {
-                "chip neutral assignee-chip"
+                "chip neutral ms-2"
             };
             view! {
                 <span class=class title=format!("Assigned to {}", a.display_name)>
@@ -315,7 +320,7 @@ pub(super) fn AssigneeField(
         members,
     } = state;
     view! {
-        <section class="section panel-static finding-assignee" aria-labelledby="assignee-h">
+        <section class="section panel-static" aria-labelledby="assignee-h">
             <h2 id="assignee-h">"Assignee"</h2>
             <Suspense fallback=|| view! { <p class="muted">"Loading…"</p> }>
                 {move || Suspend::new(async move {
@@ -340,7 +345,7 @@ pub(super) fn AssigneeField(
                             .then(|| {
                                 let selected = expected.clone();
                                 view! {
-                                    <ActionForm action=set>
+                                    <ActionForm action=set attr:class="flex flex-col gap-3">
                                         <input type="hidden" name="id" value=engagement/>
                                         <input type="hidden" name="finding_id" value=finding/>
                                         <input type="hidden" name="expected" value=expected.clone()/>

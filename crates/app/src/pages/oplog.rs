@@ -272,7 +272,7 @@ pub fn OplogPage() -> impl IntoView {
                                                             {format!("Show older ({older} hidden)")}
                                                         </button>
                                                     })}
-                                                    <ol class="plain oplog-list">
+                                                    <ol class="plain flex flex-col rounded-base border border-rule bg-panel">
                                                         {shown
                                                             .into_iter()
                                                             .skip(older)
@@ -356,24 +356,24 @@ fn OplogRow(
     };
 
     view! {
-        <li class="oplog-entry">
-            <div class="oplog-meta">
-                <time class="mono oplog-time" datetime=e.at.clone()>
+        <li class="flex min-w-0 flex-col gap-2 px-4 py-3 not-first:border-t not-first:border-t-rule max-md:p-3">
+            <div class="flex min-h-7 flex-wrap items-center gap-x-4 gap-y-1 text-md text-ink max-md:gap-x-3">
+                <time class="mono text-sm whitespace-nowrap tabular-nums" datetime=e.at.clone()>
                     <span class="muted">{date}</span>
                     " "
                     {time}
                 </time>
-                <span class="oplog-operator">
+                <span class="inline-flex items-center gap-2 font-[600]">
                     <Avatar name=e.operator.clone()/>
                     <span>{e.operator.clone()}</span>
                 </span>
-                {route.map(|r| view! { <span class="mono oplog-route">{r}</span> })}
+                {route.map(|r| view! { <span class="mono min-w-0 text-sm wrap-anywhere">{r}</span> })}
                 {flag.map(super::scope::chip)}
                 {(!assets.is_empty()).then(|| view! { <super::assets::AssetChips engagement=engagement assets=assets/> })}
                 {(!e.user_context.is_empty())
                     .then(|| {
                         view! {
-                            <span class="muted oplog-context">
+                            <span class="muted min-w-0 wrap-anywhere">
                                 "as " <span class="mono">{e.user_context.clone()}</span>
                             </span>
                         }
@@ -382,7 +382,9 @@ fn OplogRow(
                 {removable
                     .then(|| {
                         view! {
-                            <div class="oplog-delete">
+                            // At the end of the line; on a phone it wraps with the rest.
+                            // `oplog-delete` keeps the button quiet until hovered.
+                            <div class="oplog-delete ml-auto max-md:ml-0">
                                 <ConfirmDelete
                                     label="Delete"
                                     aria_label=delete_label.clone()
@@ -410,8 +412,8 @@ fn OplogRow(
             // Inert text: the command and its output are never interpreted.
             <span class="sr-only">"Command"</span>
             // The copy button sits beside the command, not on a row of its own.
-            <div class="oplog-command-row">
-                <pre class="code oplog-command">{e.command.clone()}</pre>
+            <div class="flex min-w-0 items-start gap-2 [&>.copy-button]:m-0 [&>.copy-button]:flex-none">
+                <pre class="code m-0 max-h-[12rem] min-w-0 flex-auto overflow-auto whitespace-pre-wrap wrap-anywhere">{e.command.clone()}</pre>
                 <super::CopyButton text=e.command.clone() label="command"/>
             </div>
             {(!e.output.is_empty())
@@ -429,7 +431,7 @@ fn OplogRow(
                         </details>
                     }
                 })}
-            {(!e.note.is_empty()).then(|| view! { <p class="oplog-note">{e.note.clone()}</p> })}
+            {(!e.note.is_empty()).then(|| view! { <p class="max-w-[75ch] text-ink wrap-anywhere">{e.note.clone()}</p> })}
             <super::taxonomy::TaxonomyChips
                 attack=tags.clone().unwrap_or_default().attack
                 href=format!("/engagements/{engagement}/oplog")
@@ -442,14 +444,14 @@ fn OplogRow(
                 .clone()
                 .map(|(fid, title)| {
                     view! {
-                        <p class="oplog-finding">
+                        <p class="flex flex-wrap items-center gap-2 text-md">
                             <span class="muted">"Finding "</span>
                             <a href=format!("/engagements/{engagement}/findings/{fid}")>{title}</a>
                             {match evidence {
                                 Some(0) => Some(view! { <span class="chip warn">"No evidence yet"</span> }.into_any()),
                                 Some(n) => Some(
                                     view! {
-                                        <span class="muted oplog-evidence">
+                                        <span class="muted text-sm text-ink-muted tabular-nums">
                                             <span class="num">{n}</span>
                                             {if n == 1 { " evidence item" } else { " evidence items" }}
                                         </span>

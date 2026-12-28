@@ -13,6 +13,13 @@ use crate::{
     model::{CurrentUser, Group, SearchHit, people_count},
 };
 
+/// A tag in the action colour: administrator, two-step sign-in.
+const TAG_MARKED: &str = "tag border-action text-action";
+/// A tag for something switched off: dashed and muted.
+const TAG_OFF: &str = "tag border-dashed border-control-edge text-ink-muted";
+/// The row of a disabled account: muted text except in its actions, faded avatar.
+const ROW_OFF: &str = "*:not-[.row-actions]:text-ink-muted [&_.avatar]:opacity-60";
+
 /// User accounts. Administrators only; the server rejects everyone else.
 #[component]
 pub fn UsersPage() -> impl IntoView {
@@ -105,7 +112,7 @@ pub fn UsersPage() -> impl IntoView {
                             }}
                             {form_status(enable.value(), None)}
                             <div class="table-wrap" tabindex="0" role="region" aria-label="Users">
-                                <table class="data-table users-table">
+                                <table class="data-table">
                                     <thead>
                                         <tr>
                                             <th scope="col">"Name"</th>
@@ -129,9 +136,9 @@ pub fn UsersPage() -> impl IntoView {
                                                 let enable_label = format!("Enable {name}");
                                                 let disable_label = format!("Disable {name}");
                                                 view! {
-                                                    <tr class:is-disabled=u.disabled>
-                                                        <th scope="row" class="cell-user">
-                                                            <span class="user-cell">
+                                                    <tr class=if u.disabled { ROW_OFF } else { "" }>
+                                                        <th scope="row">
+                                                            <span class="inline-flex min-w-0 items-center gap-2 whitespace-nowrap max-sm:whitespace-normal max-sm:wrap-anywhere">
                                                                 <Avatar name=u.display_name.clone()/>
                                                                 <span>
                                                                     {u.display_name}
@@ -142,21 +149,21 @@ pub fn UsersPage() -> impl IntoView {
                                                         <td class="mono muted cell-username" data-label="Username">{u.username}</td>
                                                         <td data-label="Access">
                                                             {if u.is_admin {
-                                                                view! { <span class="tag" data-account="admin">"Administrator"</span> }.into_any()
+                                                                view! { <span class=TAG_MARKED data-account="admin">"Administrator"</span> }.into_any()
                                                             } else {
                                                                 view! { <span class="tag" data-account="user">"User"</span> }.into_any()
                                                             }}
                                                         </td>
                                                         <td data-label="Status">
-                                                            {u.mfa.then(|| view! { <span class="tag" data-account="admin">"Two-step"</span> })}
+                                                            {u.mfa.then(|| view! { <span class=TAG_MARKED data-account="admin">"Two-step"</span> })}
                                                             {if u.disabled {
-                                                                view! { <span class="tag" data-account="disabled">"Disabled"</span> }.into_any()
+                                                                view! { <span class=TAG_OFF data-account="disabled">"Disabled"</span> }.into_any()
                                                             } else {
                                                                 view! { <span class="tag" data-account="active">"Active"</span> }.into_any()
                                                             }}
                                                         </td>
                                                         <td class="mono muted" data-label="Created">{u.created_at}</td>
-                                                        <td class="row-actions user-actions">
+                                                        <td class="row-actions">
                                                             {(uid != me)
                                                                 .then(|| {
                                                                     view! {
@@ -178,7 +185,7 @@ pub fn UsersPage() -> impl IntoView {
                                                                             close_on=ok_version(reset_mfa)
                                                                             error=action_error(reset_mfa)
                                                                         >
-                                                                            <ActionForm action=reset_mfa>
+                                                                            <ActionForm action=reset_mfa attr:class="m-0">
                                                                                 <input type="hidden" name="user_id" value=uid/>
                                                                                 <p class="muted">"Their password alone will sign them in until they set it up again. Confirm it is really them asking."</p>
                                                                                 <button class="btn danger small" type="submit">"Reset two-step"</button>
@@ -189,7 +196,7 @@ pub fn UsersPage() -> impl IntoView {
                                                             {match (u.disabled, uid == me) {
                                                                 (_, true) => None,
                                                                 (true, false) => Some(view! {
-                                                                    <ActionForm action=enable>
+                                                                    <ActionForm action=enable attr:class="m-0">
                                                                         <input type="hidden" name="user_id" value=uid/>
                                                                         <input type="hidden" name="disabled" value="false"/>
                                                                         <button
@@ -210,7 +217,7 @@ pub fn UsersPage() -> impl IntoView {
                                                                         close_on=ok_version(disable)
                                                                         error=action_error(disable)
                                                                     >
-                                                                        <ActionForm action=disable>
+                                                                        <ActionForm action=disable attr:class="m-0">
                                                                             <input type="hidden" name="user_id" value=uid/>
                                                                             <input type="hidden" name="disabled" value="true"/>
                                                                             <p class="muted">"Signs them out now. Their findings and evidence stay."</p>
@@ -334,7 +341,7 @@ fn ResetPassword(
             "Reset password"
         </button>
         <Modal open=open title=format!("Reset password for {name}")>
-            <ActionForm action=action node_ref=form on:submit=move |_| submitted_here.set(true)>
+            <ActionForm action=action node_ref=form attr:class="m-0" on:submit=move |_| submitted_here.set(true)>
                 <input type="hidden" name="user_id" value=user_id/>
                 <div class="field">
                     <label for=field_id.clone()>"New password"</label>
@@ -514,7 +521,8 @@ fn groups_view(
             .into_any();
     }
     view! {
-        <div class="group-list">
+        // One column; two side by side on very wide screens.
+        <div class="flex flex-col gap-4 min-[1600px]:grid min-[1600px]:grid-cols-2 min-[1600px]:[align-items:start]">
             {groups
                 .into_iter()
                 .map(|g| view! { <GroupBlock group=g add=add remove=remove delete=delete/> })
@@ -536,12 +544,12 @@ fn GroupBlock(
     let count = people_count(g.members.len() as i64);
 
     view! {
-        <article class="panel-static group-block" aria-labelledby=format!("group-{gid}-h")>
-            <header class="group-head">
+        <article class="panel-static flex flex-col gap-3" aria-labelledby=format!("group-{gid}-h")>
+            <header class="flex flex-wrap items-center gap-3">
                 <Avatar name=g.name.clone() group=true/>
-                <div class="group-title">
-                    <h2 id=format!("group-{gid}-h")>{g.name.clone()}</h2>
-                    <p class="muted group-count">{count}</p>
+                <div class="min-w-0 flex-1">
+                    <h2 id=format!("group-{gid}-h") class="m-0 text-lg wrap-anywhere">{g.name.clone()}</h2>
+                    <p class="muted text-md">{count}</p>
                 </div>
                 <ConfirmDelete
                     label="Delete group"
@@ -564,22 +572,23 @@ fn GroupBlock(
                 </ConfirmDelete>
             </header>
             {if g.members.is_empty() {
-                view! { <p class="muted group-empty">"Nobody in this group yet."</p> }.into_any()
+                view! { <p class="muted text-md">"Nobody in this group yet."</p> }.into_any()
             } else {
                 view! {
-                    <ul class="plain people group-people">
+                    <ul class="plain flex flex-col border-t border-t-rule">
                         {g
                             .members
                             .into_iter()
                             .map(|m| {
                                 view! {
-                                    <li>
-                                        <span class="person">
+                                    // The person, then Remove at the far end.
+                                    <li class="flex min-h-(--row-h) items-center justify-between gap-4 px-0 py-1 not-first:border-t not-first:border-t-rule max-md:flex-wrap max-md:gap-x-3 max-md:gap-y-2">
+                                        <span class="inline-flex min-w-0 items-center gap-2 max-md:flex-wrap">
                                             <Avatar name=m.display_name.clone()/>
                                             <span>{m.display_name.clone()}</span>
-                                            <span class="mono muted">{m.username}</span>
+                                            <span class="mono muted text-sm wrap-anywhere">{m.username}</span>
                                         </span>
-                                        <ActionForm action=remove>
+                                        <ActionForm action=remove attr:class="m-0">
                                             <input type="hidden" name="group_id" value=gid/>
                                             <input type="hidden" name="user_id" value=m.user_id/>
                                             <button

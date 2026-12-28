@@ -45,7 +45,7 @@ pub fn SearchPage() -> impl IntoView {
             </div>
         </header>
         <form
-            class="search-form"
+            class="mb-5 flex gap-2"
             role="search"
             on:submit=move |ev: leptos::ev::SubmitEvent| {
                 ev.prevent_default();
@@ -53,6 +53,7 @@ pub fn SearchPage() -> impl IntoView {
             }
         >
             <input
+                class="min-w-0 flex-1"
                 type="search"
                 aria-label="Search text"
                 placeholder="Host, account, tool, CVE…"
@@ -112,7 +113,7 @@ fn Results(found: SearchResults) -> impl IntoView {
             let count = hits.len();
             let more = found.truncated.contains(&kind);
             Some(view! {
-                <section class="search-group">
+                <section class="mb-6">
                     <h2>{kind.label()} " " <span class="muted num">{count}</span></h2>
                     {more.then(|| view! {
                         <p class="help">"Only the newest matches are shown. Use a longer search to narrow them."</p>
@@ -121,10 +122,10 @@ fn Results(found: SearchResults) -> impl IntoView {
                         {hits
                             .into_iter()
                             .map(|h| view! {
-                                <li class="search-hit">
-                                    <a class="search-title" href=h.href>{h.title}</a>
+                                <li class="flex flex-col gap-1 border-t border-t-rule py-3">
+                                    <a class="min-w-0 wrap-anywhere" href=h.href>{h.title}</a>
                                     <span class="muted">{h.engagement_name} " · " {h.field}</span>
-                                    <p class="search-snippet mono">{h.snippet}</p>
+                                    <p class="mono m-0 min-w-0 whitespace-pre-wrap wrap-anywhere">{h.snippet}</p>
                                 </li>
                             })
                             .collect_view()}

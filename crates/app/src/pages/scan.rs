@@ -102,7 +102,8 @@ pub fn ImportScan(
                             <p class="form-ok" role="status">
                                 {format!("{verb} {} {} from {}; {} already here.", s.new.len(), s.kind, s.tool, s.skipped)}
                             </p>
-                            <ul class="plain scan-preview">
+                            // What would be added: a list that scrolls inside the dialog.
+                            <ul class="plain max-h-[16rem] overflow-auto overscroll-contain wrap-anywhere">
                                 {s.new.into_iter().map(|line| view! { <li class="mono">{line}</li> }).collect_view()}
                             </ul>
                         }
