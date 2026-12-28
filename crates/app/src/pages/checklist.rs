@@ -14,8 +14,8 @@ use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
     model::{
-        ChecklistEntry, ChecklistTemplate, CurrentUser, EvidenceOwner, FindingSummary, ItemStatus,
-        Role, item_count,
+        ChecklistComment, ChecklistEntry, ChecklistTemplate, CurrentUser, EvidenceOwner,
+        FindingSummary, ItemEvidence, ItemStatus, Role, item_count,
     },
 };
 
@@ -23,6 +23,9 @@ use crate::{
 // main.css still styles them: `check-title`, `note-form`, `tab-count` and
 // `status-select` whole, and `check-detail` and `evidence-row` for what they
 // change inside the shared evidence viewer.
+
+type ItemEvidenceResource = Resource<Result<Vec<ItemEvidence>, ServerFnError>>;
+type ItemCommentsResource = Resource<Result<Vec<ChecklistComment>, ServerFnError>>;
 
 /// A rule above every row of a list but the first.
 const RULE_ABOVE: &str = "not-first:border-t not-first:border-t-rule";
@@ -210,6 +213,43 @@ pub fn ChecklistPage() -> impl IntoView {
     let findings = Resource::new(
         move || (id.get(), ok_remove_checklist.get()),
         |(id, _)| with_id(id, list_findings),
+    );
+
+    // Evidence and comments of the open item. Made here, outside the `Suspend`
+    // below: a resource made inside it gets a different id on the server and
+    // in the browser, and the page then fails to hydrate with a row open.
+    let evidence: ItemEvidenceResource = Resource::new(
+        move || {
+            (
+                id.get(),
+                open.get(),
+                ok_add_evidence.get(),
+                ok_remove_evidence.get(),
+                links.version(),
+            )
+        },
+        |(id, open, ..)| async move {
+            match (id, open) {
+                (Some(id), Some(item_id)) => list_checklist_evidence(id, item_id).await,
+                _ => Ok(Vec::new()),
+            }
+        },
+    );
+    let comments: ItemCommentsResource = Resource::new(
+        move || {
+            (
+                id.get(),
+                open.get(),
+                ok_add_comment.get(),
+                ok_delete_comment.get(),
+            )
+        },
+        |(id, open, ..)| async move {
+            match (id, open) {
+                (Some(id), Some(item_id)) => list_checklist_comments(id, item_id).await,
+                _ => Ok(Vec::new()),
+            }
+        },
     );
 
     view! {
@@ -409,6 +449,8 @@ pub fn ChecklistPage() -> impl IntoView {
                                                                                             delete_comment=delete_comment
                                                                                             add_evidence=add_evidence
                                                                                             remove_evidence=remove_evidence
+                                                                                            evidence=evidence
+                                                                                            comments=comments
                                                                                         />
                                                                                     }
                                                                                 })
@@ -639,6 +681,8 @@ fn CheckRow(
     delete_comment: ServerAction<DeleteChecklistComment>,
     add_evidence: ServerAction<AddTextEvidence>,
     remove_evidence: ServerAction<DeleteEvidence>,
+    evidence: ItemEvidenceResource,
+    comments: ItemCommentsResource,
 ) -> impl IntoView {
     let eid = engagement;
     let item_id = item.id;
@@ -774,6 +818,8 @@ fn CheckRow(
                     delete_comment=delete_comment
                     add_evidence=add_evidence
                     remove_evidence=remove_evidence
+                    evidence=evidence
+                    comments=comments
                 />
             </Show>
         </li>
@@ -796,25 +842,13 @@ fn CheckDetail(
     delete_comment: ServerAction<DeleteChecklistComment>,
     add_evidence: ServerAction<AddTextEvidence>,
     remove_evidence: ServerAction<DeleteEvidence>,
+    evidence: ItemEvidenceResource,
+    comments: ItemCommentsResource,
 ) -> impl IntoView {
     let eid = engagement;
     let item_id = item.id;
     let me = expect_context::<CurrentUser>();
     let links = expect_context::<super::evidence::LinkActions>();
-    let ok_add_evidence = ok_trigger(add_evidence);
-    let ok_remove_evidence = ok_trigger(remove_evidence);
-    let ok_add_comment = ok_trigger(add_comment);
-    let ok_delete_comment = ok_trigger(delete_comment);
-    let evidence = Resource::new(
-        move || {
-            (
-                ok_add_evidence.get(),
-                ok_remove_evidence.get(),
-                links.version(),
-            )
-        },
-        move |_| list_checklist_evidence(eid, item_id),
-    );
     let evidence_heading = format!("evidence-{item_id}-h");
     // The add form stays tucked away in a modal until asked for, except right
     // after an upload for this item, when it opens once and clears `?upload=`.
@@ -853,10 +887,6 @@ fn CheckDetail(
         }
         v
     });
-    let comments = Resource::new(
-        move || (ok_add_comment.get(), ok_delete_comment.get()),
-        move |_| list_checklist_comments(eid, item_id),
-    );
     let comment_form = NodeRef::<leptos::html::Form>::new();
     Effect::new(move |prev: Option<usize>| {
         let v = add_comment.version().get();
