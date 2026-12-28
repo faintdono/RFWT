@@ -604,12 +604,19 @@ pub fn ProgressMeter(statuses: Vec<ItemStatus>) -> impl IntoView {
 }
 
 /// Keeps one filter in the address bar, so Back and shared links keep it.
-/// Runs in the browser only, so server rendering never differs.
+///
+/// The value in the address is applied here, before the first render, on the
+/// server and in the browser alike: a page opened from a filtered link arrives
+/// filtered, with no flash of the full list. Writing the address back happens
+/// in the browser only.
 pub(crate) fn url_filter(
     name: &'static str,
     get: impl Fn() -> String + 'static,
     set: impl Fn(String) + 'static,
 ) {
+    if let Some(v) = leptos_router::hooks::use_query_map().with_untracked(|q| q.get(name)) {
+        set(v);
+    }
     Effect::new(move |ran: Option<()>| {
         let value = get();
         #[cfg(feature = "hydrate")]
