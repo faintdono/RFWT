@@ -2,6 +2,12 @@
 
 Status: in progress (2026-11-29). Decisions: [ADR-0002](adr/0002-visual-redesign-architecture.md). Direction contract: `.impeccable/surfaces/style-main-css.md`. Chosen sketch: `.impeccable/mocks/decision/r1-canon.html`.
 
+> **Update, 2026-12-28.** The redesign shipped, and its styling has since moved to Tailwind CSS v4 (see the update under Option D in ADR-0002). The page anatomy, the design rules and the shared Leptos components in this document still hold. What no longer matches the code:
+>
+> - **Stylesheets.** There are two sources: `style/tailwind.css` (the theme tokens and the shared parts: button, field, tag, chip, code, empty state, help and form messages) and `style/main.css` (rules that depend on declaration order, on pseudo-elements or on state set by script). cargo-leptos builds both into `pkg/rfwt.css`.
+> - **Class names.** Page layout is written as Tailwind utilities in the view code. Many classes in the tables of section 4 no longer exist as CSS rules, among them `.context-bar` (now only a marker that keeps the bar out of the page's width limit), `.engagement-bar`, `.skeleton` and the per-page classes.
+> - **Sections 5 to 7** (file ownership between agents, partials merged by hand, the trade-offs of one stylesheet) record how the redesign was carried out and are kept as history.
+
 ## 1. Requirements
 
 **Functional:** every signed-in page and the sign-in page take on one shared anatomy and component set. Behavior stays the same: the same server functions, routes, forms, field names, authorization checks and confirm steps. One addition: the findings list gets search, a severity filter and sorting, all done in the browser over rows that are already loaded.
@@ -16,7 +22,7 @@ Status: in progress (2026-11-29). Decisions: [ADR-0002](adr/0002-visual-redesign
 
 **Constraints:**
 - Leptos 0.8 with SSR and hydration.
-- One stylesheet, `style/main.css`, compiled by cargo-leptos.
+- One stylesheet, `style/main.css`, compiled by cargo-leptos. (No longer true; see the update at the top.)
 - The code can't be compiled right now (the MSVC linker is missing). Rust has to be written conservatively, using only APIs already used in this codebase.
 - Several agents work at once, divided by file ownership (section 5).
 

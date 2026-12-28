@@ -124,6 +124,14 @@ output is plain CSS in `pkg/rfwt.css`, so nothing is fetched at runtime. The
 role tokens of decision 1 moved into Tailwind's `@theme`, and markup moves from
 the `components` and `pages` layers to utilities one page at a time.
 
+**Update, 2026-12-28:** the move is complete. Every page and the app shell use
+utilities, and the shared parts (button, field, tag, chip and similar) are
+classes defined with `@apply` in `style/tailwind.css`. `style/main.css` went
+from about 7,200 lines to about 2,950 and keeps only what utilities express
+badly: rules that depend on declaration order, on pseudo-elements, or on state
+set by script. Tailwind's default palette and scale are not used; the theme
+holds the project's own tokens only.
+
 ## Trade-off Analysis
 
 B costs more up front than A, but it is the only option where the new world is

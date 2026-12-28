@@ -21,6 +21,13 @@ This produces:
 Copy both to the host. The server serves `target/site` itself; no separate web
 server is needed for static files.
 
+The first build on a machine needs network access beyond crates.io.
+`cargo-leptos` downloads the Tailwind CSS binary, `wasm-bindgen` and `wasm-opt`
+(about 120 MB in total) into its cache folder: `~/.cache/cargo-leptos` on
+Linux, `~/Library/Caches/cargo-leptos` on macOS. Later builds reuse them; a
+first build with no network fails. Nothing is downloaded when the server runs:
+the result is plain CSS in `pkg/rfwt.css`.
+
 ## Container
 
 ```sh
