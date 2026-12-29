@@ -638,6 +638,10 @@ struct PackageForm {
     /// file is an update for a person whose field copy has already answered.
     #[serde(default)]
     code: String,
+    /// Present when ticked: include every evidence file, even those the
+    /// receiver is known to hold (after it reported one missing).
+    #[serde(default)]
+    all_files: Option<String>,
     /// "final" on a field copy for the last return; anything else is a
     /// daily return there, and an issue package on the PM's RFWT.
     #[serde(default)]
@@ -736,7 +740,16 @@ async fn make_package(
             }
         }
     }
-    let built = match package::collect::make_for(&app.pool, &app.files_dir, id, kind, lock).await {
+    let built = match package::collect::make_with(
+        &app.pool,
+        &app.files_dir,
+        id,
+        kind,
+        lock,
+        form.all_files.is_some(),
+    )
+    .await
+    {
         Ok(b) => b,
         Err(PackageError::Invalid(msg)) if msg == package::collect::MSG_UNCONFIRMED_PM => {
             return back("unconfirmed");
@@ -899,7 +912,7 @@ async fn import_package(
             let Some(key) = key else {
                 return back("error");
             };
-            package::open_with(&bytes, package::Unlock::Key(&key))
+            package::heavy(|| package::open_with(&bytes, package::Unlock::Key(&key)))
         }
         Ok(package::crypto::Mode::Passphrase) => {
             if passphrase.trim().is_empty() {
@@ -948,6 +961,10 @@ async fn import_package(
         Err(e) => {
             eprintln!("import into engagement {id}: {e}");
             back(match e {
+                // The sender left out a file this RFWT turned out not to have.
+                PackageError::Rejected(msg) if msg.contains("every file included") => {
+                    "missing-file"
+                }
                 PackageError::Rejected(_) => "rejected",
                 PackageError::Invalid(_) => "invalid",
                 _ => "error",

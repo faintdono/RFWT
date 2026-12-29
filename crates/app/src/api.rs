@@ -820,6 +820,51 @@ pub async fn handoff_people(id: i64) -> Result<Vec<HandoffPerson>, ServerFnError
     .await
 }
 
+/// What waits after a handoff file was imported (see [`ReviewItem`]):
+/// findings to review on the PM's RFWT, findings to change on a field copy.
+#[server]
+pub async fn review_queue(id: i64) -> Result<Vec<ReviewItem>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Read).await?;
+        let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+            "SELECT f.id, f.title, f.severity,
+                    CASE WHEN e.managed_by IS NULL THEN COALESCE(
+                           (SELECT u.display_name FROM handoff_pairings h
+                            JOIN users u ON u.id = h.user_id
+                            WHERE h.engagement_id = f.engagement_id
+                              AND h.peer_instance_id = f.origin_instance
+                            ORDER BY h.id DESC LIMIT 1),
+                           'a field copy')
+                         ELSE f.review_note END,
+                    f.updated_at
+             FROM findings f JOIN engagements e ON e.id = f.engagement_id
+             WHERE f.engagement_id = ?
+               AND ((e.managed_by IS NULL AND e.handoff_state IS NOT NULL
+                     AND f.origin_instance IS NOT NULL AND f.review_state = 'pending')
+                 OR (e.managed_by IS NOT NULL
+                     AND f.origin_instance IS NULL AND f.review_state = 'changes_requested'))
+             ORDER BY f.updated_at DESC, f.id DESC LIMIT 200",
+        )
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(finding_id, title, severity, detail, updated_at)| ReviewItem {
+                    finding_id,
+                    title,
+                    severity,
+                    detail,
+                    updated_at,
+                },
+            )
+            .collect())
+    })
+    .await
+}
+
 /// This installation's fingerprint, for confirming packages it signs.
 #[server]
 pub async fn instance_fingerprint() -> Result<String, ServerFnError> {

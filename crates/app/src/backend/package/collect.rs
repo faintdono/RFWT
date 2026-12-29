@@ -113,6 +113,18 @@ pub async fn collect(
     engagement_id: i64,
     kind: Kind,
 ) -> Result<Contents, PackageError> {
+    collect_without(pool, files_dir, engagement_id, kind, &BTreeSet::new()).await
+}
+
+/// [`collect`], without reading the evidence files named in `receiver_has`:
+/// the package will list them as left out.
+pub async fn collect_without(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+    receiver_has: &BTreeSet<String>,
+) -> Result<Contents, PackageError> {
     let mut tx = pool.begin().await?;
     let conn: &mut SqliteConnection = &mut tx;
 
@@ -387,7 +399,10 @@ pub async fn collect(
     let mut evidence = Vec::new();
     let mut blobs = BTreeMap::new();
     for r in evidence_rows {
-        if matches!(r.2.as_str(), "screenshot" | "file") && !blobs.contains_key(&r.9) {
+        if matches!(r.2.as_str(), "screenshot" | "file")
+            && !blobs.contains_key(&r.9)
+            && !receiver_has.contains(&r.9)
+        {
             let file_name = r.6.as_deref().ok_or(PackageError::Internal)?;
             if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(PackageError::Internal);
@@ -827,6 +842,19 @@ pub async fn make_for(
     kind: Kind,
     lock: Lock<'_>,
 ) -> Result<Built, PackageError> {
+    make_with(pool, files_dir, engagement_id, kind, lock, false).await
+}
+
+/// [`make_for`]; with `all_files`, every evidence file is included even if
+/// the receiver is known to hold it (for a receiver that lost its files).
+pub async fn make_with(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+    lock: Lock<'_>,
+    all_files: bool,
+) -> Result<Built, PackageError> {
     let passphrase = match &lock {
         Lock::Passphrase { passphrase, .. } => Some(*passphrase),
         Lock::Handoff { code, .. } => Some(*code),
@@ -879,7 +907,46 @@ pub async fn make_for(
             "Return packages are made on a field copy, for the PM's RFWT.".into(),
         ));
     }
-    let contents = collect(pool, files_dir, engagement_id, kind).await?;
+    // Evidence files the receiving RFWT is known to hold stay out of the
+    // file: those it listed in a package imported here, and those it wrote.
+    // Known only for a named receiver, and skipped when everything is asked for.
+    let receiver: Option<String> = match &lock {
+        Lock::Manager => sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT managed_by FROM engagements WHERE id = ?",
+        )
+        .bind(engagement_id)
+        .fetch_optional(pool)
+        .await?
+        .and_then(|(m,)| m),
+        Lock::Person { user_id } => sqlx::query_as::<_, (String,)>(
+            "SELECT peer_instance_id FROM handoff_pairings
+             WHERE engagement_id = ? AND user_id = ? AND peer_instance_id IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(engagement_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?
+        .map(|(p,)| p),
+        Lock::Passphrase { .. } | Lock::Handoff { .. } => None,
+    };
+    let receiver_has: BTreeSet<String> = match (&receiver, all_files) {
+        (Some(peer), false) => sqlx::query_as::<_, (String,)>(
+            "SELECT sha256 FROM peer_files WHERE engagement_id = ?1 AND peer_instance_id = ?2
+             UNION
+             SELECT sha256 FROM evidence
+             WHERE engagement_id = ?1 AND origin_instance = ?2 AND kind IN ('screenshot', 'file')",
+        )
+        .bind(engagement_id)
+        .bind(peer)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(sha,)| sha)
+        .collect(),
+        _ => BTreeSet::new(),
+    };
+    let contents = collect_without(pool, files_dir, engagement_id, kind, &receiver_has).await?;
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let key = signing_key(&mut tx).await?;
@@ -969,7 +1036,8 @@ pub async fn make_for(
             (Seal::Recipient(&recipient), pairing)
         }
     };
-    let built = build_sealed(&contents, header, &key, seal, pairing)?;
+    let built =
+        super::heavy(|| build_sealed(&contents, header, &key, seal, pairing, &receiver_has))?;
 
     sqlx::query(
         "INSERT INTO packages (id, engagement_id, direction, kind, signer_instance_id, seq,

@@ -256,6 +256,7 @@ pub async fn import_issue(
             pairing::remember(conn, eid, pkg).await?;
         }
         history::record_incoming(conn, pkg, eid).await?;
+        note_peer_files(conn, eid, pkg).await?;
         note(conn, pkg, &changes).await?;
         activity::append(
             conn,
@@ -415,6 +416,7 @@ pub async fn apply(
             history::pin(conn, pkg, &label, confirmed).await?;
         }
         history::record_incoming(conn, pkg, eid).await?;
+        note_peer_files(conn, eid, pkg).await?;
         note(conn, pkg, &changes).await?;
         activity::append(
             conn,
@@ -552,6 +554,29 @@ async fn people(
         ids.insert(p.uuid.clone(), id);
     }
     Ok(ids)
+}
+
+/// Records that the package's signer holds every evidence file the package
+/// lists, so files made for it later can leave those out.
+async fn note_peer_files(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+    pkg: &Opened,
+) -> Result<(), PackageError> {
+    for v in &pkg.contents.evidence {
+        if matches!(v.kind.as_str(), "screenshot" | "file") {
+            sqlx::query(
+                "INSERT OR IGNORE INTO peer_files (engagement_id, peer_instance_id, sha256)
+                 VALUES (?, ?, ?)",
+            )
+            .bind(engagement_id)
+            .bind(&pkg.manifest.signer.instance_id)
+            .bind(&v.sha256)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Screenshot files written during an import: removed again if it fails;
@@ -1151,6 +1176,50 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    /// The bytes of an evidence file: from the package, or, when the sender
+    /// left it out because this RFWT already has it, from this RFWT's own
+    /// copy, checked against the hash. A copy that is missing or changed
+    /// refuses the import; nothing is ever taken on trust.
+    async fn file_bytes(
+        &mut self,
+        dir: &Path,
+        sha: &str,
+        title: &str,
+    ) -> Result<std::borrow::Cow<'p, [u8]>, PackageError> {
+        let pkg = self.pkg;
+        if let Some(bytes) = pkg.contents.blobs.get(sha) {
+            return Ok(std::borrow::Cow::Borrowed(bytes));
+        }
+        if !pkg.manifest.omitted.iter().any(|s| s == sha) {
+            return Err(PackageError::format(format!("missing file {sha}")));
+        }
+        let missing = || {
+            PackageError::Rejected(format!(
+                "the sender left out the file of \"{title}\" because this RFWT should already \
+                 have it, but it does not. Ask them to send again with every file included"
+            ))
+        };
+        let local: Option<(String,)> = sqlx::query_as(
+            "SELECT file_name FROM evidence
+             WHERE engagement_id = ? AND sha256 = ? AND file_name IS NOT NULL LIMIT 1",
+        )
+        .bind(self.eid)
+        .bind(sha)
+        .fetch_optional(&mut *self.conn)
+        .await?;
+        let (name,) = local.ok_or_else(missing)?;
+        if !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(PackageError::Internal);
+        }
+        let bytes = tokio::fs::read(dir.join(&name))
+            .await
+            .map_err(|_| missing())?;
+        if super::sha256_hex(&bytes) != sha {
+            return Err(missing());
+        }
+        Ok(std::borrow::Cow::Owned(bytes))
+    }
+
     async fn evidence(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
         let pkg = self.pkg;
         for v in &pkg.contents.evidence {
@@ -1161,16 +1230,11 @@ impl<'c, 'p> Merge<'c, 'p> {
                 )
                 .await?;
             let owner = self.owner(&v.origin).to_owned();
-            let blob = |sha: &str| {
-                pkg.contents
-                    .blobs
-                    .get(sha)
-                    .ok_or_else(|| PackageError::format(format!("missing file {sha}")))
-            };
             match self.decide(&format!("evidence \"{}\"", v.title), local, &v.origin) {
                 Act::Insert => {
                     let file_name = if matches!(v.kind.as_str(), "screenshot" | "file") {
-                        Some(files.write(blob(&v.sha256)?).await?)
+                        let bytes = self.file_bytes(files.dir, &v.sha256, &v.title).await?;
+                        Some(files.write(&bytes).await?)
                     } else {
                         None
                     };
@@ -1221,8 +1285,9 @@ impl<'c, 'p> Merge<'c, 'p> {
                         let file_name = if matches!(v.kind.as_str(), "screenshot" | "file")
                             && sha != v.sha256
                         {
+                            let bytes = self.file_bytes(files.dir, &v.sha256, &v.title).await?;
                             files.obsolete.extend(file.clone());
-                            Some(files.write(blob(&v.sha256)?).await?)
+                            Some(files.write(&bytes).await?)
                         } else {
                             file
                         };

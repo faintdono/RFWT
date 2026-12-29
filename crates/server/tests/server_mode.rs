@@ -1931,6 +1931,25 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         r.headers()[header::LOCATION]
     );
     assert_eq!(findings().await, before + 1);
+    // What came back waits for the PM, on the page the import lands on and
+    // one click from the overview.
+    let page = send(
+        &hub,
+        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Waiting for your review (1)"), "review queue");
+    assert!(html.contains("Stored XSS in search"));
+    assert!(html.contains("drop the file anywhere in this box"));
+    let page = send(&hub, get(&format!("/engagements/{engagement}"), Some(&pm))).await;
+    assert!(body_string(page).await.contains("Import a return"));
+    let page = send(
+        &field,
+        get(&format!("/engagements/{field_engagement}"), Some(&tess)),
+    )
+    .await;
+    assert!(body_string(page).await.contains("Send to the PM"));
     // The return is of no use to the field copy that made it, or as a
     // handoff with a code.
     let r = import(&field, field_engagement, &tess, &ret).await;

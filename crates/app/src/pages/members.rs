@@ -12,7 +12,7 @@ use super::{
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
-    model::{CurrentUser, HandoffPerson, PackageRecord, Role, SearchHit, people_count},
+    model::{CurrentUser, HandoffPerson, PackageRecord, ReviewItem, Role, SearchHit, people_count},
 };
 
 /// One role in the legend above the table, with a rule between it and the
@@ -57,6 +57,7 @@ pub fn MembersPage() -> impl IntoView {
     let fingerprint = Resource::new(|| (), |_| instance_fingerprint());
     let packages = Resource::new(move || id.get(), |id| with_id(id, list_packages));
     let people = Resource::new(move || id.get(), |id| with_id(id, handoff_people));
+    let queue = Resource::new(move || id.get(), |id| with_id(id, review_queue));
     // Outside the list's Suspense: adding someone reloads the list but leaves
     // the dialog open, so several people can be added in a row.
     let add_open = RwSignal::new(false);
@@ -80,6 +81,7 @@ pub fn MembersPage() -> impl IntoView {
                         let fingerprint = fingerprint.await.map_err(|e| err_text(&e));
                         let packages = packages.await.unwrap_or_default();
                         let people = people.await.unwrap_or_default();
+                        let queue = queue.await.unwrap_or_default();
                         Some(view! {
                             <OfflineHandoff
                                 engagement=eid
@@ -88,6 +90,7 @@ pub fn MembersPage() -> impl IntoView {
                                 fingerprint=fingerprint
                                 packages=packages
                                 people=people
+                                queue=queue
                             />
                         })
                     } else {
@@ -298,6 +301,9 @@ fn import_message(code: &str) -> Option<Result<&'static str, &'static str>> {
             "This file is locked with a code or a passphrase. Enter it under \"The file has a code or passphrase\".",
         ),
         "not-for-this" => Err("This file was made for another RFWT, not this one."),
+        "missing-file" => Err(
+            "The sender left out an evidence file that this RFWT does not have. Ask them to tick \"Include every file\" and send again. Nothing was imported.",
+        ),
         "format" => Err("This is not an RFWT package, or it comes from a newer RFWT."),
         "tampered" => Err("The package failed its signature or integrity check. \
                            Do not use it; ask the sender for a new one."),
@@ -334,6 +340,8 @@ fn OfflineHandoff(
     packages: Vec<PackageRecord>,
     /// PM's RFWT: the pentesters the engagement can be handed to.
     people: Vec<HandoffPerson>,
+    /// Findings that wait for this side after the last file came in.
+    queue: Vec<ReviewItem>,
 ) -> impl IntoView {
     let query = use_query_map();
     let package_dismissed = RwSignal::new(false);
@@ -368,6 +376,28 @@ fn OfflineHandoff(
                 .flatten()
         })
     };
+    // Dropping a handoff file anywhere on this box chooses it and imports it.
+    let import_input = NodeRef::<leptos::html::Input>::new();
+    let dragging = RwSignal::new(false);
+    let on_drop = move |ev: leptos::ev::DragEvent| {
+        // Without this the browser would navigate away to the dropped file.
+        ev.prevent_default();
+        dragging.set(false);
+        #[cfg(feature = "hydrate")]
+        if let Some(files) = ev.data_transfer().and_then(|d| d.files())
+            && let Some(file) = files.get(0)
+            && let Some(input) = import_input.get_untracked()
+        {
+            input.set_files(Some(&files));
+            // Only an RFWT file is sent off at once; anything else waits for
+            // the person to look at what they dropped.
+            if file.name().ends_with(".rfwtpkg")
+                && let Some(form) = input.form()
+            {
+                let _ = form.request_submit();
+            }
+        }
+    };
     let returned = state.as_deref() == Some("returned");
     let (intro, send_title, import_title) = if field {
         (
@@ -394,7 +424,17 @@ fn OfflineHandoff(
     let import_hint = (!field && state.is_none())
         .then_some("Issue the engagement first; the pentester's returns are imported here.");
     view! {
-        <section class="section panel-static mt-6" aria-labelledby="handoff-heading">
+        <section
+            class="section panel-static mt-6 [&.dragging]:[outline:2px_dashed_var(--color-action)] [&.dragging]:outline-offset-2"
+            class:dragging=move || dragging.get()
+            aria-labelledby="handoff-heading"
+            on:drop=on_drop
+            on:dragover=move |ev: leptos::ev::DragEvent| {
+                ev.prevent_default();
+                dragging.set(true);
+            }
+            on:dragleave=move |_| dragging.set(false)
+        >
             <div class="section-head">
                 <div>
                     <h2 id="handoff-heading">"Offline handoff"</h2>
@@ -440,6 +480,12 @@ fn OfflineHandoff(
                                     <input id="handoff-final" type="checkbox" name="kind" value="final"/>
                                     <span>
                                         "Final return: testing is finished. This copy becomes read-only."
+                                    </span>
+                                </label>
+                                <label class="mb-3 flex items-center gap-2">
+                                    <input type="checkbox" name="all_files" value="yes"/>
+                                    <span class="muted">
+                                        "Include every file (only if the PM's RFWT reports a missing one)."
                                     </span>
                                 </label>
                                 <details class="mb-3">
@@ -515,6 +561,12 @@ fn OfflineHandoff(
                                                     <div class="form-actions">
                                                         <button class="btn primary" type="submit">"Download update for them"</button>
                                                     </div>
+                                                    <label class="mt-2 flex items-center gap-2">
+                                                        <input type="checkbox" name="all_files" value="yes"/>
+                                                        <span class="muted">
+                                                            "Include every file (only if their RFWT reports a missing one)."
+                                                        </span>
+                                                    </label>
                                                 </form>
                                                 <details class="mt-2">
                                                     <summary>"They lost their copy or changed machine"</summary>
@@ -561,7 +613,8 @@ fn OfflineHandoff(
                         {move || confirm().map(|fp| view! { <input type="hidden" name="fingerprint" value=fp/> })}
                         <div class="field">
                             <label for="import-file">"File"</label>
-                            <input id="import-file" name="file" type="file" accept=".rfwtpkg" required/>
+                            <input node_ref=import_input id="import-file" name="file" type="file" accept=".rfwtpkg" required aria-describedby="import-file-help"/>
+                            <p id="import-file-help" class="help">"Or drop the file anywhere in this box."</p>
                         </div>
                         <details class="my-2">
                             <summary>"The file has a code or passphrase"</summary>
@@ -578,6 +631,34 @@ fn OfflineHandoff(
                     </form>
                 }
             }
+            {(!queue.is_empty())
+                .then(|| {
+                    let count = queue.len();
+                    let title = if field {
+                        format!("The PM asked for changes ({count})")
+                    } else {
+                        format!("Waiting for your review ({count})")
+                    };
+                    view! {
+                        <h3 class=HANDOFF_TITLE>{title}</h3>
+                        <ul class="m-0 flex list-none flex-col gap-2 p-0">
+                            {queue
+                                .into_iter()
+                                .map(|item| {
+                                    view! {
+                                        <li class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                                            <span class="sev-pill" data-severity=item.severity.clone()>{item.severity.clone()}</span>
+                                            <a href=format!("/engagements/{engagement}/findings/{}", item.finding_id)>
+                                                {item.title}
+                                            </a>
+                                            <span class="muted">{item.detail}</span>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                    }
+                })}
             {
                 let rows = packages;
                 (!rows.is_empty())
