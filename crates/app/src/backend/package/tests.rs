@@ -3093,3 +3093,121 @@ async fn a_manifest_cannot_wish_files_away() {
     assert_eq!(opened.manifest.omitted, vec![file]);
     assert!(opened.contents.blobs.is_empty());
 }
+
+/// Unsorted evidence (captured, not attached to anything yet) has no row in
+/// `evidence_links`. It travels in a package like any other evidence, stays
+/// unsorted on the other side, and a link made later arrives as a change.
+#[tokio::test]
+async fn unsorted_evidence_travels_without_links() {
+    use crate::backend::{capture, evidence};
+    use import::import_issue;
+
+    let hub_dir = TempDir::new("unsorted-hub");
+    let field_dir = TempDir::new("unsorted-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let (kind, shot) = files::store_unsorted(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        1,
+        "Loose screenshot",
+        "loose.png",
+        &png(7),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kind, crate::model::EvidenceKind::Screenshot);
+    let text = evidence::add_text_unsorted(
+        &hub,
+        hub_eid,
+        crate::model::EvidenceKind::Output,
+        "Loose output",
+        "uid=0(root)",
+        "",
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        capture::list_unsorted(&hub, hub_eid).await.unwrap().len(),
+        2
+    );
+
+    let issued = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let pkg = open(&issued.file, PASS).unwrap();
+    let carried: Vec<_> = pkg
+        .contents
+        .evidence
+        .iter()
+        .filter(|v| v.title.starts_with("Loose"))
+        .collect();
+    assert_eq!(carried.len(), 2);
+    assert!(carried.iter().all(|v| v.links.is_empty()));
+    assert!(pkg.contents.blobs.values().any(|b| b == &png(7)));
+
+    let field = empty_instance().await;
+    let done = import_issue(&field, &field_dir.0, &pkg, "tess", true)
+        .await
+        .unwrap();
+    assert!(
+        done.changes.warnings.is_empty(),
+        "{:?}",
+        done.changes.warnings
+    );
+    let unsorted = capture::list_unsorted(&field, done.engagement_id)
+        .await
+        .unwrap();
+    let titles: Vec<&str> = unsorted.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Loose output", "Loose screenshot"]);
+    // Written on the PM's RFWT: listed here, and only its author deletes it.
+    assert!(unsorted.iter().all(|i| i.foreign));
+    assert_eq!(unsorted[1].sha256, shot.sha256);
+    assert_eq!(unsorted[0].sha256, text.sha256);
+    let (file_name,): (String,) =
+        sqlx::query_as("SELECT file_name FROM evidence WHERE engagement_id = ? AND title = ?")
+            .bind(done.engagement_id)
+            .bind("Loose screenshot")
+            .fetch_one(&field)
+            .await
+            .unwrap();
+    assert_eq!(std::fs::read(field_dir.0.join(file_name)).unwrap(), png(7));
+
+    // The pentester attaches one to a finding; the link goes back in the
+    // return and the PM's copy leaves Unsorted too.
+    let (field_finding, finding_uuid): (i64, String) =
+        sqlx::query_as("SELECT id, uuid FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(done.engagement_id)
+            .fetch_one(&field)
+            .await
+            .unwrap();
+    capture::attach(
+        &field,
+        done.engagement_id,
+        unsorted[0].id,
+        field_finding,
+        &user(done.user_id, "tess"),
+    )
+    .await
+    .unwrap();
+    let back = collect::collect(&field, &field_dir.0, done.engagement_id, Kind::Return)
+        .await
+        .unwrap();
+    let output = back
+        .evidence
+        .iter()
+        .find(|v| v.title == "Loose output")
+        .unwrap();
+    assert_eq!(output.links.len(), 1);
+    assert_eq!(
+        output.links[0].finding_uuid.as_deref(),
+        Some(finding_uuid.as_str())
+    );
+    let still_loose = back
+        .evidence
+        .iter()
+        .find(|v| v.title == "Loose screenshot")
+        .unwrap();
+    assert!(still_loose.links.is_empty());
+}

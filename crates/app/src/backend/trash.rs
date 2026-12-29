@@ -57,8 +57,11 @@ pub async fn restore(
         restore_finding(&mut tx, engagement_id, id).await?;
     } else {
         let evidence = revive_evidence(&mut tx, engagement_id, &uuid).await?;
-        // Back to where it was when deleted, as far as those places still exist.
-        let linked = sqlx::query(
+        // Back to where it was when deleted, as far as those places still
+        // exist. With none left (its finding or checklist is gone, or it was
+        // deleted from the Unsorted list) it comes back unsorted, and a
+        // finding restored later takes it again.
+        sqlx::query(
             "INSERT OR IGNORE INTO evidence_links (evidence_id, finding_id, checklist_item_id)
              SELECT ?1, f.id, i.id
              FROM deleted_items d, json_each(d.data, '$.links') l
@@ -71,13 +74,7 @@ pub async fn restore(
         .bind(evidence)
         .bind(id)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if linked == 0 {
-            return Err(AppError::invalid(
-                "Nothing it was attached to exists any more. If its finding was deleted, restore the finding; evidence from a removed checklist can only be removed for good.",
-            ));
-        }
+        .await?;
         forget(&mut tx, id).await?;
     }
     tx.commit().await?;
@@ -246,19 +243,28 @@ mod tests {
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
         let delete_finding = async || {
+            let linked =
+                super::super::evidence::linked_to(&pool, crate::model::EvidenceOwner::Finding(1))
+                    .await
+                    .unwrap();
             sqlx::query("DELETE FROM findings")
                 .execute(&pool)
                 .await
                 .unwrap();
-            super::super::evidence::prune(&pool, 1).await.unwrap()
+            super::super::evidence::prune(&pool, 1, &linked)
+                .await
+                .unwrap()
         };
 
         assert_eq!(delete_finding().await, ["ab"]);
         let kept = list(&pool, 1).await.unwrap();
         assert_eq!(kept.len(), 2);
-        // Evidence alone has nowhere to go while its finding is deleted.
+        // Evidence alone comes back unsorted while its finding is deleted;
+        // the finding takes it again when it is restored.
         let evidence = kept.iter().find(|k| k.kind == "evidence").unwrap().id;
-        assert!(restore(&pool, 1, evidence).await.is_err());
+        restore(&pool, 1, evidence).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM evidence").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM evidence_links").await, 0);
         let finding = kept.iter().find(|k| k.kind == "finding").unwrap().id;
         assert!(
             restore(&pool, 2, finding).await.is_err(),

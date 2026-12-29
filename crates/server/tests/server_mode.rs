@@ -2023,3 +2023,292 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         "a daily return from a locked copy"
     );
 }
+
+/// `POST /capture`, the capture box's file upload: contributors only, the
+/// same limits and type rules as `/upload`, and with no finding the file
+/// waits in Unsorted, an evidence row with no link.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn captured_files_land_unsorted_for_contributors_only() {
+    use rfwt_app::backend::{auth::hash_password, files::max_attachment_bytes};
+
+    let _serial = serial();
+    let dir = TempDir::new("capture");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let admin = sign_in(&router).await;
+    let capture = |cookie: Option<&str>, fields: &[(&str, &str)], file: &[u8]| {
+        let (content_type, body) = multipart(fields, file);
+        let mut request = Request::post("/capture").header(header::CONTENT_TYPE, content_type);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::from(body)).unwrap()
+    };
+    let eid = engagement.to_string();
+    let count = async |sql: &'static str| -> i64 {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .0
+    };
+    let seeded = count("SELECT COUNT(*) FROM evidence").await;
+
+    // Signed out: refused, nothing stored.
+    let anonymous = send(&router, capture(None, &[("id", &eid)], &png())).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    // No finding: the file lands unsorted, titled after the file.
+    let r = send(
+        &router,
+        capture(Some(&admin), &[("id", &eid), ("title", "")], &png()),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let saved: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(saved["kind"], "screenshot");
+    assert_eq!(saved["reused"], false);
+    assert_eq!(saved["place"], "Unsorted");
+    let evidence = saved["evidence_id"].as_i64().unwrap();
+    let (title, kind, mime, links): (String, String, String, i64) = sqlx::query_as(
+        "SELECT title, kind, mime,
+                (SELECT COUNT(*) FROM evidence_links l WHERE l.evidence_id = v.id)
+         FROM evidence v WHERE id = ? AND engagement_id = ?",
+    )
+    .bind(evidence)
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (title.as_str(), kind.as_str(), mime.as_str(), links),
+        ("shot.png", "screenshot", "image/png", 0)
+    );
+    let file = send(&router, get(&format!("/files/{evidence}"), Some(&admin))).await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(body_bytes(file).await, png());
+    let (logged,): (String,) = sqlx::query_as(
+        "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'evidence.added'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        logged.starts_with("Captured Screenshot evidence \"shot.png\" on the Unsorted list"),
+        "{logged}"
+    );
+    // The Unsorted page lists it.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/unsorted"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("shot.png"), "the item is listed");
+    assert!(html.contains("Attach to a finding\u{2026}"));
+
+    // The same file again is not stored twice.
+    let r = send(
+        &router,
+        capture(Some(&admin), &[("id", &eid), ("title", "Again")], &png()),
+    )
+    .await;
+    let again: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(again["reused"], true);
+    assert_eq!(again["evidence_id"], evidence);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, seeded + 1);
+
+    // Markup is never an image: stored as a file, only offered as a download.
+    let r = send(
+        &router,
+        capture(
+            Some(&admin),
+            &[("id", &eid), ("title", "Page")],
+            b"<html><script>alert(1)</script>",
+        ),
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(page["kind"], "file");
+    let shown = send(
+        &router,
+        get(&format!("/files/{}", page["evidence_id"]), Some(&admin)),
+    )
+    .await;
+    assert_eq!(
+        shown.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert!(
+        shown.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+
+    // With a finding of this engagement it is attached at once.
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut other_png = png();
+    other_png.extend_from_slice(b"on a finding");
+    let r = send(
+        &router,
+        capture(
+            Some(&admin),
+            &[
+                ("id", &eid),
+                ("title", "On a finding"),
+                ("finding_id", &finding.to_string()),
+            ],
+            &other_png,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let attached: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(attached["place"]["Finding"]["id"], finding);
+    let (links,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM evidence_links WHERE evidence_id = ? AND finding_id = ?",
+    )
+    .bind(attached["evidence_id"].as_i64().unwrap())
+    .bind(finding)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(links, 1);
+    let stored = count("SELECT COUNT(*) FROM evidence").await;
+
+    // Ids from the client are never trusted: a finding of another engagement,
+    // or an engagement the user is not on, is not found.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'K', '2026-01-01', '2026-01-02', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (foreign_finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Elsewhere', 'low', 1) RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut third = png();
+    third.extend_from_slice(b"third");
+    for fields in [
+        vec![
+            ("id", eid.clone()),
+            ("finding_id", foreign_finding.to_string()),
+        ],
+        vec![("id", other.to_string())],
+        vec![
+            ("id", other.to_string()),
+            ("finding_id", foreign_finding.to_string()),
+        ],
+    ] {
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let r = send(&router, capture(Some(&admin), &fields, &third)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{fields:?}");
+    }
+    // Malformed requests.
+    for fields in [
+        vec![("title", "No engagement")],
+        vec![("id", eid.as_str()), ("finding_id", "1 OR 1=1")],
+    ] {
+        let r = send(&router, capture(Some(&admin), &fields, &third)).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{fields:?}");
+    }
+    let empty = send(&router, capture(Some(&admin), &[("id", &eid)], b"")).await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(empty).await.contains("Choose a file"));
+
+    // Limits: an image over the screenshot limit is kept as a plain file,
+    // and a body over the attachment limit is refused.
+    let mut big_image = png();
+    big_image.resize(10 * 1024 * 1024 + 1, 0);
+    let r = send(&router, capture(Some(&admin), &[("id", &eid)], &big_image)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let big: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(big["kind"], "file");
+    drop(big_image);
+    let too_big = vec![0u8; max_attachment_bytes() + 128 * 1024];
+    let r = send(&router, capture(Some(&admin), &[("id", &eid)], &too_big)).await;
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    drop(too_big);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 1);
+
+    // Roles: a viewer is refused, a pentester captures.
+    let hash = hash_password(PASSWORD.to_owned()).await.unwrap();
+    for (username, role) in [("vera", "viewer"), ("tess", "pentester")] {
+        let (user,): (i64,) = sqlx::query_as(
+            "INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, ?)
+             RETURNING id",
+        )
+        .bind(username)
+        .bind(username)
+        .bind(&hash)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, ?)")
+            .bind(engagement)
+            .bind(user)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let vera = sign_in_as(&router, "vera").await;
+    let tess = sign_in_as(&router, "tess").await;
+    let r = send(&router, capture(Some(&vera), &[("id", &eid)], &third)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 1);
+    let r = send(&router, capture(Some(&tess), &[("id", &eid)], &third)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 2);
+    // A viewer reads the list but gets no controls.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/unsorted"), Some(&vera)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("shot.png"));
+    assert!(!html.contains("Attach to a finding\u{2026}"));
+
+    // A field copy locked by its final return takes nothing more, and
+    // neither does a closed engagement.
+    let mut fourth = png();
+    fourth.extend_from_slice(b"fourth");
+    sqlx::query(
+        "UPDATE engagements SET managed_by = 'hub', handoff_state = 'returned' WHERE id = ?",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = send(&router, capture(Some(&tess), &[("id", &eid)], &fourth)).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(r).await.contains("final return"));
+    sqlx::query(
+        "UPDATE engagements SET managed_by = NULL, handoff_state = NULL, status = 'closed'
+         WHERE id = ?",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = send(&router, capture(Some(&tess), &[("id", &eid)], &fourth)).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(r).await.contains("closed"));
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 2);
+}

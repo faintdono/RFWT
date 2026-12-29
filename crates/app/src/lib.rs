@@ -6,6 +6,7 @@ pub mod api;
 pub mod assets_api;
 #[cfg(feature = "ssr")]
 pub mod backend;
+pub mod capture_api;
 pub mod cvss;
 pub mod live_api;
 pub mod model;
@@ -128,6 +129,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("") view=OverviewPage/>
                         <Route path=path!("findings") view=FindingsPage/>
                         <Route path=path!("findings/:fid") view=FindingPage/>
+                        <Route path=path!("unsorted") view=pages::UnsortedPage/>
                         <Route path=path!("checklist") view=ChecklistPage/>
                         <Route path=path!("members") view=MembersPage/>
                         <Route path=path!("oplog") view=OplogPage/>

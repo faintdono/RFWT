@@ -31,7 +31,7 @@ use rfwt_app::{
     backend::{
         AppError, AppState, activity,
         auth::{MSG_CLOSED, Need, authorize, user_from_headers},
-        checklists,
+        capture, checklists,
         files::{
             MAX_LOGO_BYTES, max_attachment_bytes, owner_engagement, store_brand_logo, store_upload,
         },
@@ -122,6 +122,10 @@ pub fn router_with_setup(
         .route(
             "/upload",
             post(upload).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
+        )
+        .route(
+            "/capture",
+            post(capture_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
         .route("/files/{id}", get(evidence_file))
         .route("/files/{id}/download", get(evidence_download))
@@ -445,6 +449,85 @@ async fn upload(
         },
         Err(_) => "error",
     })
+}
+
+/// `POST /capture`: multipart file upload from the capture box, called by
+/// the page's script and answered with JSON instead of a redirect. Fields:
+/// `id` (the engagement), `title` (the file's name when empty), `file`, and
+/// optionally `finding_id`. With no finding the file goes to the engagement's
+/// Unsorted list. Same limits, type rules and activity entry as `/upload`.
+async fn capture_file(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    mut form: Multipart,
+) -> Response {
+    let app = &state.app;
+    let user = match user_from_headers(&app.pool, &headers).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return fail(AppError::Unauthorized),
+        Err(e) => return fail(e),
+    };
+
+    let (mut engagement_id, mut finding_id, mut title, mut original_name, mut bytes) =
+        (None, None, String::new(), String::new(), None);
+    loop {
+        match form.next_field().await {
+            Ok(Some(field)) => match field.name() {
+                Some("id") => {
+                    engagement_id = field.text().await.ok().and_then(|v| v.parse::<i64>().ok())
+                }
+                // Empty means no finding; anything else must be a number.
+                Some("finding_id") => match field.text().await.as_deref().map(str::trim) {
+                    Ok("") => {}
+                    Ok(v) => match v.parse::<i64>() {
+                        Ok(id) => finding_id = Some(id),
+                        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    },
+                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                },
+                Some("title") => title = field.text().await.unwrap_or_default(),
+                Some("file") => {
+                    original_name = field.file_name().unwrap_or_default().to_owned();
+                    match field.bytes().await {
+                        Ok(b) => bytes = Some(b),
+                        // 413 when the body is over the limit, else 400.
+                        Err(e) => return e.status().into_response(),
+                    }
+                }
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(e) => return e.status().into_response(),
+        }
+    }
+    let Some(engagement_id) = engagement_id else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // The role is checked on the engagement named in the form; a finding
+    // from any other engagement is then refused as not found.
+    if let Err(e) = authorize(&app.pool, &user, engagement_id, Need::Contribute).await {
+        return fail(e);
+    }
+    match capture::save_file(
+        &app.pool,
+        &app.files_dir,
+        engagement_id,
+        finding_id,
+        &title,
+        &original_name,
+        &bytes.unwrap_or_default(),
+        &user,
+    )
+    .await
+    {
+        Ok(saved) => axum::Json(saved).into_response(),
+        Err(e) => fail(e),
+    }
+}
+
+/// An error as its status and message, for a script to show.
+fn fail(e: AppError) -> Response {
+    (e.status(), e.to_string()).into_response()
 }
 
 /// A CSV download: UTF-8 with a byte order mark so spreadsheets read non-ASCII correctly.

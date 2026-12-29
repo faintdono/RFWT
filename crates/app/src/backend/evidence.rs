@@ -4,8 +4,11 @@
 //! Rules owned here, so every entry point (forms, uploads, REST, MCP) follows them:
 //! - Identical content (same kind and SHA-256) is stored once per engagement;
 //!   adding it again links the existing copy instead.
-//! - Evidence always has at least one link. Removing its last link, or the
-//!   finding or checklist item behind it, deletes it ([`prune`]).
+//! - Evidence with no link is unsorted: captured, waiting to be attached to
+//!   a finding or deleted (see `backend::capture`). Only capturing makes it.
+//! - Linked evidence keeps at least one link: its last link cannot be
+//!   removed, and deleting the finding or checklist behind its last link
+//!   deletes it ([`prune`]). Unsorted evidence is never pruned.
 
 use std::collections::HashMap;
 
@@ -61,9 +64,50 @@ pub async fn add_text(
     body2: &str,
     user_id: i64,
 ) -> Result<Saved, AppError> {
+    insert_text(
+        pool,
+        engagement_id,
+        Some(owner),
+        kind,
+        title,
+        body,
+        body2,
+        user_id,
+    )
+    .await
+}
+
+/// Adds HTTP or tool-output evidence with no link: it waits in the
+/// engagement's Unsorted list. Content already on the engagement is left
+/// where it is (`reused`). The caller authorizes the user.
+pub async fn add_text_unsorted(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    kind: EvidenceKind,
+    title: &str,
+    body: &str,
+    body2: &str,
+    user_id: i64,
+) -> Result<Saved, AppError> {
+    insert_text(pool, engagement_id, None, kind, title, body, body2, user_id).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_text(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    owner: Option<EvidenceOwner>,
+    kind: EvidenceKind,
+    title: &str,
+    body: &str,
+    body2: &str,
+    user_id: i64,
+) -> Result<Saved, AppError> {
     let sha256 = text_digest(body, body2);
     if let Some((id, created_at)) = find_same(pool, engagement_id, kind, &sha256).await? {
-        link(pool, id, owner, user_id).await?;
+        if let Some(owner) = owner {
+            link(pool, id, owner, user_id).await?;
+        }
         return Ok(Saved {
             id,
             sha256,
@@ -85,7 +129,9 @@ pub async fn add_text(
     .bind(user_id)
     .fetch_one(&mut *tx)
     .await?;
-    insert_link(&mut *tx, id, owner, user_id).await?;
+    if let Some(owner) = owner {
+        insert_link(&mut *tx, id, owner, user_id).await?;
+    }
     tx.commit().await?;
     Ok(Saved {
         id,
@@ -95,12 +141,13 @@ pub async fn add_text(
     })
 }
 
-/// Records a stored file and links it to `owner`.
+/// Records a stored file and links it to `owner`; with no owner it is
+/// unsorted.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_file(
     pool: &SqlitePool,
     engagement_id: i64,
-    owner: EvidenceOwner,
+    owner: Option<EvidenceOwner>,
     kind: EvidenceKind,
     title: &str,
     file_name: &str,
@@ -124,7 +171,9 @@ pub async fn add_file(
     .bind(user_id)
     .fetch_one(&mut *tx)
     .await?;
-    insert_link(&mut *tx, id, owner, user_id).await?;
+    if let Some(owner) = owner {
+        insert_link(&mut *tx, id, owner, user_id).await?;
+    }
     tx.commit().await?;
     Ok(Saved {
         id,
@@ -234,23 +283,75 @@ pub async fn delete(
     row.map(|(f,)| f).ok_or(AppError::NotFound)
 }
 
-/// Deletes the engagement's evidence that has no links left, for example
-/// after its finding or checklist item was deleted. Returns the stored file
+/// The evidence linked to `owner`, read before the owner is deleted so
+/// [`prune`] knows what the delete may have left without a link.
+pub async fn linked_to<'e>(
+    db: impl sqlx::Executor<'e, Database = Sqlite>,
+    owner: EvidenceOwner,
+) -> Result<Vec<i64>, AppError> {
+    let (finding_id, item_id) = files::owner_columns(owner);
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT evidence_id FROM evidence_links
+         WHERE finding_id IS ? AND checklist_item_id IS ?",
+    )
+    .bind(finding_id)
+    .bind(item_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// The evidence linked to any item of one checklist of the engagement, for
+/// [`prune`] after the checklist is removed.
+pub async fn linked_to_checklist<'e>(
+    db: impl sqlx::Executor<'e, Database = Sqlite>,
+    engagement_id: i64,
+    source: &str,
+) -> Result<Vec<i64>, AppError> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT DISTINCT l.evidence_id FROM evidence_links l
+         JOIN checklist_items i ON i.id = l.checklist_item_id
+         WHERE i.engagement_id = ? AND i.source = ?",
+    )
+    .bind(engagement_id)
+    .bind(source)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Deletes those of `was_linked` that have no links left, after their
+/// finding or checklist item was deleted. Evidence that never had a link
+/// (unsorted) is not in `was_linked` and stays. Returns the stored file
 /// names, for the caller to remove once the transaction commits.
 pub async fn prune<'e>(
     db: impl sqlx::Executor<'e, Database = Sqlite>,
     engagement_id: i64,
+    was_linked: &[i64],
 ) -> Result<Vec<String>, AppError> {
+    if was_linked.is_empty() {
+        return Ok(Vec::new());
+    }
     let rows: Vec<(Option<String>,)> = sqlx::query_as(
         "DELETE FROM evidence
          WHERE engagement_id = ?
+           AND id IN (SELECT value FROM json_each(?))
            AND NOT EXISTS (SELECT 1 FROM evidence_links l WHERE l.evidence_id = evidence.id)
          RETURNING file_name",
     )
     .bind(engagement_id)
+    .bind(id_array(was_linked))
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().filter_map(|(f,)| f).collect())
+}
+
+/// Ids as one JSON array parameter, instead of building SQL per call.
+fn id_array(ids: &[i64]) -> String {
+    format!(
+        "[{}]",
+        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    )
 }
 
 /// Every link of the given evidence, labelled for display:
@@ -263,15 +364,7 @@ pub async fn links_of(
     if evidence_ids.is_empty() {
         return Ok(out);
     }
-    // One JSON array parameter instead of building SQL per call.
-    let ids = format!(
-        "[{}]",
-        evidence_ids
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let ids = id_array(evidence_ids);
     let rows: Vec<LinkRow> = sqlx::query_as(
         "SELECT l.evidence_id, l.finding_id, f.title, l.checklist_item_id, i.ref, i.title
          FROM evidence_links l
@@ -399,18 +492,27 @@ mod tests {
         let (pool, user, e, finding, _) = setup().await;
         let owner = EvidenceOwner::Finding(finding);
         let kind = EvidenceKind::File;
-        let a = add_file(&pool, e, owner, kind, "A", "aa", "a.pcap", "x", "1", user)
+        let to = Some(owner);
+        let a = add_file(&pool, e, to, kind, "A", "aa", "a.pcap", "x", "1", user)
             .await
             .unwrap();
-        add_file(&pool, e, owner, kind, "B", "bb", "b.pcap", "x", "2", user)
+        let b = add_file(&pool, e, to, kind, "B", "bb", "b.pcap", "x", "2", user)
             .await
             .unwrap();
         assert_eq!(delete(&pool, e, a.id).await.unwrap().as_deref(), Some("aa"));
+        // Captured with no link: deleting a finding must leave it alone.
+        let loose = add_file(&pool, e, None, kind, "C", "cc", "c.pcap", "x", "3", user)
+            .await
+            .unwrap();
+        let linked = linked_to(&pool, owner).await.unwrap();
+        assert_eq!(linked, [b.id]);
         sqlx::query("DELETE FROM evidence_links")
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(prune(&pool, e).await.unwrap(), ["bb"]);
+        assert_eq!(prune(&pool, e, &linked).await.unwrap(), ["bb"]);
+        assert_eq!(engagement_of(&pool, loose.id).await.unwrap(), e);
+        assert_eq!(link_count(&pool, loose.id).await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -494,12 +596,14 @@ mod tests {
             "the last link stays"
         );
         // Deleting the checklist item leaves the evidence unlinked; prune removes it.
+        let linked = linked_to_checklist(&pool, e, "AD").await.unwrap();
+        assert_eq!(linked, [saved.id]);
         sqlx::query("DELETE FROM checklist_items WHERE id = ?")
             .bind(item)
             .execute(&pool)
             .await
             .unwrap();
-        prune(&pool, e).await.unwrap();
+        prune(&pool, e, &linked).await.unwrap();
         assert!(matches!(
             engagement_of(&pool, saved.id).await,
             Err(AppError::NotFound)
