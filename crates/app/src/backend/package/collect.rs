@@ -12,9 +12,10 @@ use sqlx::{SqliteConnection, SqlitePool};
 use super::{
     ActivityData, Built, ChecklistCommentData, ChecklistItemData, Contents, CustomField,
     EngagementData, EvidenceData, EvidenceLinkData, FindingData, FindingTemplateData, Header,
-    KdfParams, Kind, Member, OplogData, PackageError, Person, Randomness, build, sha256_hex,
+    KdfParams, Kind, Member, OplogData, PackageError, Person, Randomness, Seal, build_sealed,
+    pairing, sha256_hex,
 };
-use crate::backend::identity;
+use crate::backend::{hex, identity};
 
 /// Kept free in a package for everything that is not an evidence file.
 const PACKAGE_HEADROOM: usize = 32 * 1024 * 1024;
@@ -762,11 +763,105 @@ pub async fn make(
     passphrase: &str,
     params: KdfParams,
 ) -> Result<Built, PackageError> {
-    if passphrase.chars().count() < super::crypto::MIN_PASSPHRASE {
+    make_for(
+        pool,
+        files_dir,
+        engagement_id,
+        kind,
+        Lock::Passphrase { passphrase, params },
+    )
+    .await
+}
+
+/// The username of `user_id`, who must be a pentester on the engagement.
+async fn pentester(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+    user_id: i64,
+) -> Result<String, PackageError> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT u.username FROM members m JOIN users u ON u.id = m.user_id
+         WHERE m.engagement_id = ? AND m.user_id = ? AND m.role = 'pentester'",
+    )
+    .bind(engagement_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    row.map(|(username,)| username).ok_or_else(|| {
+        PackageError::Invalid("That person is not a pentester on this engagement.".into())
+    })
+}
+
+/// Why a return cannot be encrypted to the PM's key on this field copy.
+pub const MSG_UNCONFIRMED_PM: &str = "This copy never confirmed that its engagement file came \
+    from the PM, so it does not encrypt returns to that file's key. Lock the return with a \
+    passphrase instead, and compare fingerprints with the PM.";
+
+/// How [`make_for`] locks the package and who it is for.
+pub enum Lock<'a> {
+    /// A passphrase chosen by a person; the package is for whoever has it.
+    Passphrase {
+        passphrase: &'a str,
+        params: KdfParams,
+    },
+    /// PM's RFWT, first file for one person: locked with a generated handoff
+    /// code, and starts a one-code handoff to that person (see [`pairing`]).
+    Handoff {
+        code: &'a str,
+        params: KdfParams,
+        user_id: i64,
+    },
+    /// PM's RFWT, later files for a person whose field copy has answered:
+    /// encrypted to that copy's key.
+    Person { user_id: i64 },
+    /// Field copy: encrypted to the key of the PM's RFWT.
+    Manager,
+}
+
+/// Makes a package of `kind` for `engagement_id`, records it and returns the
+/// file.
+pub async fn make_for(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+    lock: Lock<'_>,
+) -> Result<Built, PackageError> {
+    let passphrase = match &lock {
+        Lock::Passphrase { passphrase, .. } => Some(*passphrase),
+        Lock::Handoff { code, .. } => Some(*code),
+        Lock::Person { .. } | Lock::Manager => None,
+    };
+    if passphrase.is_some_and(|p| p.chars().count() < super::crypto::MIN_PASSPHRASE) {
         return Err(PackageError::Invalid(format!(
             "Use a passphrase of at least {} characters.",
             super::crypto::MIN_PASSPHRASE
         )));
+    }
+    // A chosen passphrase must not look like a generated handoff code: a
+    // file opened with a code is trusted without a fingerprint check, and
+    // only RFWT's own codes may earn that.
+    if let Lock::Passphrase { passphrase, .. } = &lock
+        && pairing::canonical_code(passphrase).is_some()
+    {
+        return Err(PackageError::Invalid(
+            "That passphrase has the shape of a handoff code. Choose a different one.".into(),
+        ));
+    }
+    if let Lock::Handoff { code, .. } = &lock
+        && pairing::canonical_code(code).as_deref() != Some(*code)
+    {
+        return Err(PackageError::Invalid("That is not a handoff code.".into()));
+    }
+    if matches!(lock, Lock::Handoff { .. } | Lock::Person { .. }) && kind != Kind::Issue {
+        return Err(PackageError::Invalid(
+            "Only the PM's RFWT hands an engagement to a person.".into(),
+        ));
+    }
+    if matches!(lock, Lock::Manager) && kind == Kind::Issue {
+        return Err(PackageError::Invalid(
+            "Only returns are encrypted to the PM's RFWT.".into(),
+        ));
     }
     let managed: Option<(Option<String>,)> =
         sqlx::query_as("SELECT managed_by FROM engagements WHERE id = ?")
@@ -812,14 +907,69 @@ pub async fn make(
         created_at,
         schema_version,
     };
-    let built = build(
-        &contents,
-        header,
-        &key,
-        passphrase,
-        params,
-        &Randomness::fresh()?,
-    )?;
+    // Who the file is for decides how it is locked and what its manifest adds.
+    let random = Randomness::fresh()?;
+    let public_key = hex(&key.verifying_key().to_bytes());
+    let recipient: [u8; 32];
+    let (seal, pairing) = match lock {
+        Lock::Passphrase { passphrase, params } => (
+            Seal::Passphrase {
+                passphrase,
+                params,
+                random: &random,
+            },
+            None,
+        ),
+        Lock::Handoff {
+            code,
+            params,
+            user_id,
+        } => {
+            let username = pentester(&mut tx, engagement_id, user_id).await?;
+            let pairing = pairing::start(&mut tx, engagement_id, user_id, &username).await?;
+            (
+                Seal::Passphrase {
+                    passphrase: code,
+                    params,
+                    random: &random,
+                },
+                Some(pairing),
+            )
+        }
+        Lock::Person { user_id } => {
+            let username = pentester(&mut tx, engagement_id, user_id).await?;
+            recipient = pairing::peer_key(&mut tx, engagement_id, user_id)
+                .await?
+                .ok_or_else(|| {
+                    PackageError::Invalid(format!(
+                        "{username} has not sent a return yet. Hand the engagement off to \
+                         them with a code first."
+                    ))
+                })?;
+            (Seal::Recipient(&recipient), None)
+        }
+        Lock::Manager => {
+            // Only to a key a person or a handoff code vouched for: a field
+            // copy created without that check must not send its work to
+            // whoever made the file it was created from.
+            let manager: Option<(Vec<u8>, bool)> = sqlx::query_as(
+                "SELECT p.public_key, p.confirmed_at IS NOT NULL FROM engagements e
+                 JOIN peers p ON p.instance_id = e.managed_by WHERE e.id = ?",
+            )
+            .bind(engagement_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            recipient = match manager {
+                Some((key, true)) => key.try_into().map_err(|_| PackageError::Internal)?,
+                Some((_, false)) => return Err(PackageError::Invalid(MSG_UNCONFIRMED_PM.into())),
+                None => return Err(PackageError::Internal),
+            };
+            let uuid = contents.engagement()?.uuid.clone();
+            let pairing = pairing::for_return(&mut tx, engagement_id, &uuid, &public_key).await?;
+            (Seal::Recipient(&recipient), pairing)
+        }
+    };
+    let built = build_sealed(&contents, header, &key, seal, pairing)?;
 
     sqlx::query(
         "INSERT INTO packages (id, engagement_id, direction, kind, signer_instance_id, seq,

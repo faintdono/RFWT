@@ -1,7 +1,7 @@
 # System design: fast, small, online and offline
 
-Status: proposal, 2026-12-29. Phases 1 and 2 (section 8) are built; results
-are in sections 6 and 6.1. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
+Status: proposal, 2026-12-29. Phases 1 and 2 and the core of phase 3
+(section 8) are built; results are in sections 6, 6.1 and 6.2. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
 what to change, in order.
 
 Related: [PRODUCT.md](../PRODUCT.md), [roadmap.md](roadmap.md),
@@ -281,9 +281,10 @@ Daily cost: one click and one file on each side.
 
 **How it stays safe for confidential data**
 
-1. **The code is made by RFWT, not chosen.** Six random words (about 77
-   bits), shown once to the coordinator, given to the pentester by voice or
-   in person. It is the only secret a person handles, and it is used once.
+1. **The code is made by RFWT, not chosen.** Sixteen random characters
+   (about 79 bits; first planned as six words), shown to the coordinator,
+   given to the pentester by voice or in person. It is the only secret a
+   person handles, and it is used once.
 2. **The code does three jobs.** It decrypts the first file (Argon2id, then
    XChaCha20-Poly1305, as today). It proves the file came from the
    coordinator, because only the coordinator knew the code; this replaces
@@ -454,6 +455,57 @@ hand-made `.br` files).
   job; the lost-device decision in section 7 is still open, and the page
   only tells the person to use an encrypted disk.
 
+### 6.2 Phase 3 as built (core)
+
+Built: the simple handoff of section 4.5.
+
+- **One code.** The PM's Team page lists each pentester with a generated
+  code and one button. The code is 16 characters from a 31-letter alphabet
+  (about 79 bits) instead of six words: no word list in the binary. It locks
+  the first file with the existing passphrase format, so that file needs no
+  new format.
+- **Pairing.** The first file carries a one-time secret and the person it is
+  for. Opening it with the code pins the PM's key without a fingerprint
+  check. Each return carries a proof (a hash of the secret, the signer's key
+  and the engagement); the first valid one binds the handoff to that field
+  copy and pins its key.
+- **Keys after that.** Returns are encrypted to the PM's key and updates to
+  the field copy's key: file format version 2, X25519 with the instance's
+  Ed25519 key converted to X25519, so the pinned signing key is also the
+  encryption key and no second key needs trusting. Nothing is typed on
+  either side.
+- **Screens.** PM: *Download handoff file* then *Download update for them*;
+  import is a file and a button. Pentester: first-run page takes the file
+  and the code and asks only for a password; *Download my return* daily.
+  File names say what they are (`acme-handoff-1-dara`, `acme-return-3-dara`).
+- **Still works:** passphrase packages, fingerprint confirmation for an
+  unknown sender, the command line, and every package made before this
+  change (the golden fixtures open and rebuild byte for byte).
+
+Checked: unit tests for the encryption, the code and the proof; a full loop
+between two databases (handoff, return, update, second return) and its
+refusals (wrong person, no secret, made-up proof, secret reused by a second
+copy); the same loop through the web routes; and a run between two real
+instances with nothing typed after the code.
+
+An independent security review of this change found no critical or high
+issue and two medium ones, both fixed before merge: a file opened with a
+chosen passphrase could claim to be a code handoff and skip the fingerprint
+check (now only a generated code counts, and a chosen passphrase may not
+have a code's shape), and a field copy with an unconfirmed PM key encrypted
+its returns to that key (now refused; a passphrase is used instead). Lower
+findings fixed with them: code-shaped passphrases of older packages open as
+typed, acceptance by proof is written to the activity log, a handoff file
+for another person does not rebind a copy, and downloading a handoff file
+twice keeps the first one valid.
+
+Not built yet from section 4.5: sending only new files, streaming large
+packages, the "changes since the last return" page, dropping a file anywhere
+on the page, and handoff buttons on the engagement overview.
+
+Not checked: Windows; a second pentester on the same engagement through the
+web pages (covered only by the per-person design and the database tests).
+
 ## 7. Trade-offs and open questions
 
 | Decision | Chosen | Cost |
@@ -488,7 +540,7 @@ Open, for the maintainers:
 |---|---|---|---|
 | 1 (built) | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
 | 2 (built) | 4.4 portable layout, first run in the browser, local Docker, macOS binaries | 1 to 2 weeks | Plug and play |
-| 3 | 4.5 handoff: one code then keys, drop to import, new files only, streaming, changes view | 1 to 2 weeks | Offline handoff |
+| 3 (core built) | 4.5 handoff: one code then keys, import with nothing typed. Not yet: new files only, streaming, changes view, drop anywhere | 1 to 2 weeks | Offline handoff |
 | 4 | 4.3 single writer, FTS5 search, live marker | 1 week | Speed |
 | 5 | 4.6 WASM size, if still needed | Open | Speed |
 

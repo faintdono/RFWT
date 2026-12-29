@@ -243,10 +243,18 @@ async fn open_handoff(State(state): State<SetupState>, mut form: Multipart) -> R
     let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
         return fail("Choose the handoff file your PM sent (it ends in .rfwtpkg).");
     };
-    let opened = match package::open(&bytes, &passphrase) {
+    // A handoff code is accepted however it was typed; anything else is a
+    // passphrase the PM chose, exactly as typed.
+    let opened = match package::open_typed(&bytes, &passphrase) {
         Ok(opened) => opened,
         Err(PackageError::WrongPassphraseOrDamaged) => {
-            return fail("Wrong passphrase, or the file is damaged.");
+            return fail("Wrong code or passphrase, or the file is damaged.");
+        }
+        Err(PackageError::Invalid(_)) => {
+            return fail(
+                "That file is an update for a copy that already exists. Ask your PM for a \
+                 handoff file with a code.",
+            );
         }
         Err(PackageError::Format(_)) => {
             return fail("That is not an RFWT handoff file, or a newer RFWT made it.");
@@ -318,7 +326,11 @@ async fn confirm_handoff(
             &confirm_page(setup, opened, &pentesters, Some(msg)),
         )
     };
-    if form.confirmed.is_none() {
+    // Opened with the PM's code: the code already says who sent it and who
+    // it is for. Otherwise the person compares the fingerprint.
+    let by_code = handed_to(opened);
+    let username = by_code.unwrap_or(form.username.as_str()).to_owned();
+    if by_code.is_none() && form.confirmed.is_none() {
         return again("Compare the fingerprint with your PM and tick the box before going on.");
     }
     if form.password != form.repeat {
@@ -333,8 +345,8 @@ async fn confirm_handoff(
         &state.app.pool,
         &state.app.files_dir,
         opened,
-        &form.username,
-        true,
+        &username,
+        by_code.is_none(),
     )
     .await
     {
@@ -378,6 +390,12 @@ async fn confirm_handoff(
         );
     }
     Redirect::to("/login").into_response()
+}
+
+/// The person a handoff file is for, when it was opened with the PM's
+/// generated code (see `rfwt_app::backend::package::pairing`).
+fn handed_to(opened: &Opened) -> Option<&str> {
+    opened.handoff().map(|(_, for_user)| for_user)
 }
 
 fn render(status: StatusCode, html: &str) -> Response {
@@ -489,11 +507,12 @@ fn start_page(setup: &Setup, code: &str, error: Option<&str>) -> String {
          {code_a}\
          <div class=\"field\"><label for=\"file\">Handoff file</label>\
          <input id=\"file\" name=\"file\" type=\"file\" accept=\".rfwtpkg\" required></div>\
-         <div class=\"field\"><label for=\"passphrase\">Passphrase</label>\
-         <input id=\"passphrase\" name=\"passphrase\" type=\"password\" autocomplete=\"off\" \
-         required aria-describedby=\"passphrase-help\">\
-         <p id=\"passphrase-help\" class=\"help\">The PM gives it to you separately from the \
-         file.</p></div>\
+         <div class=\"field\"><label for=\"passphrase\">Handoff code</label>\
+         <input id=\"passphrase\" name=\"passphrase\" class=\"mono\" autocomplete=\"off\" \
+         spellcheck=\"false\" autocapitalize=\"characters\" required \
+         aria-describedby=\"passphrase-help\">\
+         <p id=\"passphrase-help\" class=\"help\">Your PM tells you this code. If they gave \
+         you a passphrase instead, type that.</p></div>\
          <button type=\"submit\" class=\"btn primary\">Open the file</button></form></section>\
          <section class=\"{PANEL}\" aria-labelledby=\"new-title\">\
          <h2 id=\"new-title\">Start a new workspace</h2>\
@@ -520,6 +539,29 @@ fn confirm_page(
     pentesters: &[String],
     error: Option<&str>,
 ) -> String {
+    if let Some(person) = handed_to(opened) {
+        let body = format!(
+            "<header class=\"flex flex-col gap-2\"><h1>Almost there</h1>\
+             <p class=\"{LEAD}\">Engagement: <strong>{engagement}</strong>, handed to \
+             <strong>{person}</strong>.</p>\
+             <p class=\"{NOTE}\">The code matched, so this file comes from the PM who gave it \
+             to you.</p></header>\
+             {error}\
+             <section class=\"{PANEL}\" aria-labelledby=\"password-title\">\
+             <h2 id=\"password-title\">Choose your password for this machine</h2>\
+             <form class=\"{FORM}\" method=\"post\" action=\"/setup/handoff/confirm\">\
+             <input type=\"hidden\" name=\"code\" value=\"{code}\">\
+             {passwords}\
+             <button type=\"submit\" class=\"btn primary\">Import and continue</button></form>\
+             </section>",
+            engagement = escape(&opened.manifest.engagement_name),
+            person = escape(person),
+            error = error_block(error),
+            code = escape(&setup.code()),
+            passwords = password_fields("field"),
+        );
+        return document("Almost there", &body);
+    }
     let options: String = pentesters
         .iter()
         .map(|name| format!("<option value=\"{0}\">{0}</option>", escape(name)))

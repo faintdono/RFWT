@@ -29,6 +29,9 @@ roxmltree = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 qrcodegen = { workspace = true, optional = true }
+# Packages encrypted to the receiving RFWT's key (server only). Same curve
+# library as ed25519-dalek.
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 
 [features]
 hydrate = ["leptos/hydrate", "dep:web-sys", "dep:wasm-bindgen-futures"]
@@ -47,6 +50,7 @@ ssr = [
     "dep:getrandom",
     "dep:ed25519-dalek",
     "dep:chacha20poly1305",
+    "dep:x25519-dalek",
     "dep:tokio",
     "dep:roxmltree",
     "dep:hmac",

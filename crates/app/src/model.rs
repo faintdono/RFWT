@@ -360,6 +360,21 @@ pub struct PackageRecord {
     pub note: String,
 }
 
+/// A pentester an engagement can be handed to, on the PM's RFWT.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct HandoffPerson {
+    pub user_id: i64,
+    pub name: String,
+    pub username: String,
+    /// Their field copy has sent a return, so files for them need no code.
+    pub paired: bool,
+    /// When their last return was imported.
+    pub last_return: Option<String>,
+    /// A fresh handoff code for a first (or repeated) handoff to them. It
+    /// locks the file made with it and is not stored.
+    pub code: String,
+}
+
 /// Company CI / workspace branding shown in the sidebar and sign-in hero.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct BrandConfig {

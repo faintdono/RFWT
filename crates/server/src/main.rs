@@ -51,7 +51,11 @@ Checks:
 
 Packages (encrypted, signed engagement snapshots to carry between machines):
     rfwt-server package make <engagement> --kind issue|return|final
+                             [--for <username>] [--passphrase]
                              [--workspace <dir>] [-o <file>]
+        A return is encrypted to the PM's RFWT. An issue --for a person gets a
+        generated handoff code the first time, and is encrypted to that
+        person's field copy afterwards. --passphrase asks for one instead.
         <engagement> is its number or UUID. Without --workspace, uses
         RFWT_DATABASE_URL and RFWT_FILES_DIR like the server does.
     rfwt-server package inspect <file> [--workspace <dir>]
@@ -62,8 +66,8 @@ Packages (encrypted, signed engagement snapshots to carry between machines):
         field workspace); the first package from another RFWT asks you to
         confirm its fingerprint
 
-    The passphrase is asked on the terminal, or read as one line from
-    standard input when that is not a terminal.
+    A code or passphrase, when a file has one, is asked on the terminal, or
+    read as one line from standard input when that is not a terminal.
 ";
 
 fn env_or(name: &str, default: &str) -> String {
@@ -219,12 +223,16 @@ async fn init_field(
     use rfwt_app::backend::package;
 
     let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let passphrase = read_passphrase(false)?;
-    let pkg = package::open(&bytes, &passphrase)?;
+    // A handoff code is accepted however it was typed.
+    let pkg = package::open_typed(&bytes, &read_passphrase(false)?)?;
     print_manifest(&pkg.id, &pkg.manifest);
+    // Opened with the PM's generated code: the code says who sent the file
+    // and who it is for, so there is no fingerprint to compare.
+    let handed_to = pkg.handoff().map(|(_, for_user)| for_user.to_owned());
     let choices = package::import::pentesters(&pkg);
     let username = match (username, choices.as_slice()) {
         (Some(u), _) => u.to_owned(),
+        (None, _) if handed_to.is_some() => handed_to.clone().unwrap_or_default(),
         (None, [only]) => only.clone(),
         (None, []) => {
             return Err(
@@ -243,7 +251,10 @@ async fn init_field(
     };
 
     let interactive = std::io::stdin().is_terminal();
-    let confirmed = if interactive {
+    let confirmed = if handed_to.is_some() {
+        println!("\nThe handoff code matched: this file comes from the PM who gave it to you.");
+        false
+    } else if interactive {
         println!(
             "\nAsk the PM to read you the fingerprint of their RFWT (shown on the engagement's \
              Team page). It must be:\n\n    {}\n",
@@ -744,7 +755,7 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let mut out = Vec::new();
         let mut it = args.iter().skip(1);
         while let Some(a) = it.next() {
-            if matches!(a.as_str(), "--workspace" | "--kind" | "-o") {
+            if matches!(a.as_str(), "--workspace" | "--kind" | "-o" | "--for") {
                 it.next();
             } else if !a.starts_with('-') {
                 out.push(a);
@@ -801,17 +812,66 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             };
             // Claimed before the package is recorded, so a bad path costs nothing.
             let mut file = create_private(&out)?;
-            let passphrase = read_passphrase(true)?;
+            // How the file is locked. A return goes to the PM's key. An issue
+            // `--for` a person uses a generated code the first time and that
+            // person's key afterwards. `--passphrase` asks for one instead.
+            let ask = args.iter().any(|a| a == "--passphrase");
+            let for_user: Option<(i64, bool)> = match flag_value(args, "--for") {
+                Some(username) if kind == Kind::Issue => {
+                    let (id,): (i64,) =
+                        sqlx::query_as("SELECT id FROM users WHERE username = ? COLLATE NOCASE")
+                            .bind(username)
+                            .fetch_optional(&pool)
+                            .await?
+                            .ok_or_else(|| format!("no user {username}"))?;
+                    let mut conn = pool.acquire().await?;
+                    let answered = package::pairing::peer_key(&mut conn, engagement_id, id)
+                        .await?
+                        .is_some();
+                    Some((id, answered))
+                }
+                Some(_) => return Err("--for is for issue packages".into()),
+                None => None,
+            };
+            let (passphrase, code);
+            let (lock, advice) = match (kind, for_user) {
+                (Kind::Issue, Some((user_id, true))) if !ask => (
+                    collect::Lock::Person { user_id },
+                    "Only that person's field copy can open this file.".to_owned(),
+                ),
+                (Kind::Issue, Some((user_id, _))) if !ask => {
+                    code = package::pairing::new_code()?;
+                    (
+                        collect::Lock::Handoff {
+                            code: &code,
+                            params: KdfParams::RECOMMENDED,
+                            user_id,
+                        },
+                        format!(
+                            "Handoff code: {code}\nTell them this code by voice or in person; \
+                             they type it once."
+                        ),
+                    )
+                }
+                (Kind::Return | Kind::Final, _) if !ask => (
+                    collect::Lock::Manager,
+                    "Only the PM's RFWT can open this file.".to_owned(),
+                ),
+                _ => {
+                    passphrase = read_passphrase(true)?;
+                    (
+                        collect::Lock::Passphrase {
+                            passphrase: &passphrase,
+                            params: KdfParams::RECOMMENDED,
+                        },
+                        "Send the passphrase separately from the file, and have the receiver \
+                         compare the signer fingerprint with you by phone or in person."
+                            .to_owned(),
+                    )
+                }
+            };
             let built = async {
-                let built = collect::make(
-                    &pool,
-                    &files_dir,
-                    engagement_id,
-                    kind,
-                    &passphrase,
-                    KdfParams::RECOMMENDED,
-                )
-                .await?;
+                let built = collect::make_for(&pool, &files_dir, engagement_id, kind, lock).await?;
                 file.write_all(&built.file)?;
                 file.sync_all()?;
                 Ok::<_, Box<dyn std::error::Error>>(built)
@@ -822,10 +882,7 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             })?;
             println!("Wrote {} ({} bytes).", out.display(), built.file.len());
             print_manifest(&built.id, &built.manifest);
-            println!(
-                "Send the passphrase separately from the file, and have the receiver \
-                 compare the signer fingerprint with you by phone or in person."
-            );
+            println!("{advice}");
             Ok(())
         }
         Some("inspect") => {
@@ -833,8 +890,11 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("usage: package inspect <file> [--workspace <dir>]".into());
             };
             let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-            let passphrase = read_passphrase(false)?;
-            let opened = package::open(&bytes, &passphrase)?;
+            let key_pool = match &workspace {
+                Some(ws) => Some(connect_file(&ws.database_file()).await?),
+                None => None,
+            };
+            let opened = open_package(&bytes, key_pool.as_ref()).await?;
             print_manifest(&opened.id, &opened.manifest);
             let c = &opened.contents;
             println!(
@@ -883,9 +943,6 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("usage: package import <file> [--workspace <dir>]".into());
             };
             let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-            let passphrase = read_passphrase(false)?;
-            let opened = package::open(&bytes, &passphrase)?;
-            print_manifest(&opened.id, &opened.manifest);
             let (pool, files_dir) = match &workspace {
                 Some(ws) => (connect_file(&ws.database_file()).await?, ws.files_dir()),
                 None => (
@@ -893,6 +950,8 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
                 ),
             };
+            let opened = open_package(&bytes, Some(&pool)).await?;
+            print_manifest(&opened.id, &opened.manifest);
             let applied = match package::import::apply(&pool, &files_dir, &opened, false).await {
                 Err(package::PackageError::Unconfirmed(id)) => {
                     if !std::io::stdin().is_terminal() {
@@ -955,6 +1014,29 @@ fn group4(s: &str) -> String {
 }
 
 /// Terminal: hidden prompt (twice when choosing one). Otherwise one line of stdin.
+/// Opens a package file: with this RFWT's key when the file is encrypted to
+/// it, otherwise with the code or passphrase asked on the terminal.
+async fn open_package(
+    bytes: &[u8],
+    pool: Option<&sqlx::SqlitePool>,
+) -> Result<rfwt_app::backend::package::Opened, Box<dyn std::error::Error>> {
+    use rfwt_app::backend::package::{self, Unlock, crypto::Mode};
+    match package::crypto::mode(bytes)? {
+        Mode::Key => {
+            let pool = pool.ok_or(
+                "this file is encrypted to an RFWT's key: name that RFWT with --workspace <dir>",
+            )?;
+            let mut conn = pool.acquire().await?;
+            let key = package::collect::signing_key(&mut conn).await?;
+            Ok(package::open_with(bytes, Unlock::Key(&key))?)
+        }
+        Mode::Passphrase => {
+            // A handoff code is accepted however it was typed.
+            Ok(package::open_typed(bytes, &read_passphrase(false)?)?)
+        }
+    }
+}
+
 fn read_passphrase(choose: bool) -> Result<String, Box<dyn std::error::Error>> {
     if !std::io::stdin().is_terminal() {
         let mut line = String::new();

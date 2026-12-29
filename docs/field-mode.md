@@ -8,13 +8,19 @@ The design and its reasoning are in
 server deployment are in [deployment.md](deployment.md).
 
 ```
- PM (hub workspace or server)                        Pentester (field workspace)
- ───────────────────────────                         ───────────────────────────
- set up engagement, team ── issue package ─────────▶ init --from, work all day
- import, review findings ◀── return package (daily) ─ "Send to the PM"
- approve / request changes ─ issue package ────────▶ import update, fix findings
- import final, close     ◀── final return ────────── copy locks, then wipe
+ PM (own RFWT or team server)                        Pentester (own RFWT)
+ ────────────────────────────                        ────────────────────
+ "Hand off": a file + a code ── file ──────────────▶ start RFWT, open the file,
+                             ── code, by voice ────▶ type the code, set a password
+ drop the file; review       ◀── file ─────────────── "Download my return" (daily)
+ approve / request changes
+ "Download update for them" ─── file ──────────────▶ drop the file
+ drop the final return       ◀── file ─────────────── final return, then wipe
 ```
+
+One code, once, per person per engagement. After that nobody types a
+passphrase or compares a fingerprint: each file is encrypted to the RFWT it is
+for.
 
 ## Before the engagement
 
@@ -47,30 +53,31 @@ Both sides:
 2. **Set up the engagement** as usual: details, scope, checklists, and the
    team. Every pentester who works offline must be on the team with the
    Pentester role; they will sign in as that account on their machine.
-3. **Issue.** On the engagement's **Team** page, under *Offline handoff →
-   Issue to a pentester*, choose a passphrase (12 characters or more) and
-   download the issue package. Send the file, then the passphrase by the other
-   channel.
-4. **Read out your fingerprint.** The Team page shows this RFWT's fingerprint
-   (`b6dc caf1 09ed …`). When the pentester opens the package, their terminal
-   shows the signer's fingerprint; they must compare it with you by voice or
-   in person before going on.
-5. **Daily: import the return.** Under *Import a return*, choose the file and
-   enter its passphrase. The first time, RFWT shows the field copy's
-   fingerprint and asks you to confirm it with the pentester (they see it on
-   their Team page). Choose the file again and confirm. The package history
-   below the forms shows what each import changed
-   (`findings +2 ~1 -0, evidence +4 …`). Imports are refused if the package was
-   altered, replayed, older than one already imported, or rewrites activity
-   that an earlier return already carried.
+3. **Hand off.** On the engagement's **Team** page, under *Offline handoff →
+   Hand off to a pentester*, each pentester has a code and a button. Press
+   **Download handoff file**, send the file any way you like, and tell the
+   person the code by voice or in person. The code is made by RFWT; you do
+   not choose it.
+4. **Nothing to read out.** The code tells the pentester's RFWT that the file
+   is yours, and their first return proves it comes from the person who
+   opened your file. The fingerprint stays on the Team page for the cases in
+   "Passphrases and fingerprints" below.
+5. **Daily: import the return.** Under *Import a return*, choose the file.
+   There is nothing to type. The package history below the forms shows what
+   each import changed (`findings +2 ~1 -0, evidence +4 …`). Imports are
+   refused if the file was altered, replayed, older than one already
+   imported, made for another RFWT, or rewrites activity that an earlier
+   return already carried.
 6. **Review.** Findings from the field copy are read-only for you and marked
    so. On each finding page, set the review to *Approved* or *Changes
    requested*, with a note. A finding the pentester changes afterwards goes
    back to *Awaiting review*.
-7. **Send feedback and changes down.** Issue a new package the same way as in
-   step 3. It updates the existing field copy: your review notes, scope,
-   checklist changes and team changes arrive, and the pentester's work is not
-   touched.
+7. **Send feedback and changes down.** Once a person's first return is in,
+   their row shows **Download update for them**. That file is encrypted to
+   their RFWT; there is no code. Your review notes, scope, checklist changes
+   and team changes arrive, and their work is not touched. If they lost
+   their copy or changed machine, open *They lost their copy or changed
+   machine* for a new handoff file and a new code.
 8. **End.** When the pentester sends their final return and you import it,
    the handoff is closed on your side: later returns are refused, and the
    findings and evidence now belong to your RFWT, so you can edit them.
@@ -80,29 +87,27 @@ Both sides:
 
 ## Pentester runbook
 
-1. **Create the field workspace** from the issue package. In the browser:
-   start RFWT ([plug and play](deployment.md#plug-and-play-your-own-machine-no-server)),
-   choose *Open a handoff file* on the first-run page, and follow it. Or on
-   the terminal:
+1. **Create your copy** from the PM's handoff file. Start RFWT
+   ([plug and play](deployment.md#plug-and-play-your-own-machine-no-server)),
+   choose *Open a handoff file* on the first-run page, choose the file, type
+   the code the PM told you, and set your password. Or on the terminal:
 
    ```sh
-   rfwt-server init ~/rfwt/acme --from acme-issue-1.rfwtpkg
+   rfwt-server init ~/rfwt/acme --from acme-handoff-1-dara.rfwtpkg
    ```
 
-   Enter the passphrase. Compare the fingerprint shown with the one the PM
-   reads out; answer `n` if it differs and tell the PM. Then set your
-   password. If several pentesters are on the team, add `--as <username>`.
+   Enter the code, then set your password.
 
 2. **Work.** Start it each day with `rfwt-server open ~/rfwt/acme`. It only
    listens on `127.0.0.1`. Engagement details and the team come from the PM
    and are read-only; everything else works as on a server. Findings the PM
    wrote are read-only for you.
 3. **Daily: send to the PM.** On the **Team** page, under *Send to the PM*,
-   choose a passphrase and download the return package. Each return holds
-   everything so far, so if one is lost, the next one replaces it. Send it,
-   then the passphrase by the other channel.
-4. **Feedback.** When the PM sends an update, import it under *Import an
-   update from the PM*. Review notes appear on each finding (*Changes
+   press **Download my return** and send the file any way you like. Only the
+   PM's RFWT can open it. Each return holds everything so far, so if one is
+   lost, the next one replaces it.
+4. **Feedback.** When the PM sends a file back, choose it under *Import a
+   file from the PM*. Review notes appear on each finding (*Changes
    requested* with the PM's note). Nothing you wrote is overwritten.
 5. **Final return.** On the last day tick **Final return** before
    downloading. The copy then locks: nothing can be changed until the PM
@@ -121,19 +126,52 @@ Both sides:
    listed. Delete package files (`.rfwtpkg`) you made or received yourself,
    from the USB stick too.
 
-The command line can do the same as the Team page:
+The command line can do the same as the Team page. A return is encrypted to
+the PM's RFWT; `package make <engagement> --kind issue --for <username>`
+prints a handoff code the first time and encrypts to that person's RFWT
+afterwards:
 `rfwt-server package make <engagement> --kind return|final --workspace <dir>`,
 `rfwt-server package import <file> --workspace <dir>`, and
 `rfwt-server package inspect <file>` to check a file without importing it.
+
+## Passphrases and fingerprints
+
+The one-code handoff replaces both, but they still work. Only a code that
+RFWT generated stands in for a fingerprint check: a file opened with a chosen
+passphrase is never trusted that way, whatever it contains, and RFWT refuses
+to lock a file with a passphrase that has the shape of a code.
+
+- A field copy created without confirming the PM (for example with
+  `init --from` and no terminal) does not encrypt returns to the PM's key.
+  Its Team page says so; use *Use a passphrase instead* and compare
+  fingerprints with the PM.
+- When the PM's RFWT accepts a field copy by its handoff proof, the
+  activity log records it, and records when a person's field copy is
+  replaced by a new one.
+
+- A file from an RFWT this one has not seen, with no handoff behind it, is
+  not imported until you confirm its fingerprint. The Team page shows the
+  sender's fingerprint and asks you to choose the file again.
+- `rfwt-server package make … --passphrase` locks a file with a passphrase
+  you choose, for example to hand an engagement to someone outside the team
+  list. The receiver types it under *The file has a code or passphrase*, and
+  compares your fingerprint.
 
 ## Threat model and guarantees
 
 What packages protect against:
 
-- **A lost or intercepted package.** The contents are encrypted with
-  XChaCha20-Poly1305 under a key derived from the passphrase with Argon2id
-  (64 MiB, 3 passes). Without the passphrase the file reveals its size and
-  nothing else.
+- **A lost or intercepted file.** The first file for a person is encrypted
+  with XChaCha20-Poly1305 under a key derived from its handoff code with
+  Argon2id (64 MiB, 3 passes); the code is 16 random characters, about 79
+  bits. Every later file is encrypted to the receiving RFWT's key (X25519,
+  then XChaCha20-Poly1305), and there is no code or passphrase that could
+  leak. Without the code, or outside the receiving workspace, a file reveals
+  its size and nothing else.
+- **A handoff answered by the wrong person.** The first file carries a
+  one-time secret. A return is accepted without a fingerprint check only if
+  it proves its maker holds that secret, and the first copy that does so is
+  the only one the secret ever admits.
 - **A package altered in transit.** Every package is signed with the Ed25519
   key of the RFWT that made it, and each file inside is listed by SHA-256 in
   the signed manifest. Any change fails the import.
@@ -159,8 +197,18 @@ returns keep that window to one day.
 
 What packages do not protect against:
 
-- A weak or leaked passphrase. Anyone with the file and the passphrase can
-  read it.
+- A leaked handoff code together with the first file. Anyone with both can
+  read that file and can answer in the pentester's place, until the real
+  pentester's return arrives first. Give the code by voice or in person,
+  never in the same message as the file.
+- A stolen workspace. Files sent to an RFWT are only as safe as its
+  workspace folder, which holds the key that opens them, including every
+  file sent to it earlier (there is no forward secrecy). Keep it on an
+  encrypted disk.
+- Who sends a key-encrypted file. Encryption to a key hides the content and
+  nothing more: anyone who knows an RFWT's public key can make a file that
+  opens there. Who made it is proved by its signature, the pinned key and
+  the handoff proof, which are checked after opening.
 - A compromised machine on either side, or someone with the PM's database
   and signing key, which live in the workspace folder.
 - Deleted data recovered from disk. Use full-disk encryption; `wipe` is a

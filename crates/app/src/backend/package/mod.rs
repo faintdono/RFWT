@@ -19,6 +19,7 @@ pub mod collect;
 pub mod crypto;
 pub mod history;
 pub mod import;
+pub mod pairing;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -163,6 +164,25 @@ pub struct Manifest {
     pub entries: BTreeMap<String, String>,
     /// Head of every activity chain in the package, sorted.
     pub chains: Vec<ChainHead>,
+    /// One-code handoff (see [`pairing`]). Absent in packages that do not use
+    /// it, so those keep their exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<Pairing>,
+}
+
+/// What a one-code handoff adds to a manifest.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pairing {
+    /// In the PM's first file for a person: the one-time secret, 32 bytes hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// In the PM's first file for a person: who it is for (username).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_user: Option<String>,
+    /// In a return: proof that the signer holds the secret (see
+    /// [`pairing::proof`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
 }
 
 // Content -------------------------------------------------------------------
@@ -649,7 +669,27 @@ pub struct Built {
     pub manifest: Manifest,
 }
 
-/// Makes a package file from `contents`, signed with `key`.
+/// How a package being made is locked.
+pub enum Seal<'a> {
+    /// With a passphrase, or a handoff code used as one.
+    Passphrase {
+        passphrase: &'a str,
+        params: KdfParams,
+        random: &'a Randomness,
+    },
+    /// To the Ed25519 instance key of the RFWT it is for.
+    Recipient(&'a [u8; 32]),
+}
+
+/// What opens a package file.
+pub enum Unlock<'a> {
+    Passphrase(&'a str),
+    /// This RFWT's instance key, for a file encrypted to it.
+    Key(&'a SigningKey),
+}
+
+/// Makes a package file from `contents`, signed with `key` and locked with a
+/// passphrase.
 pub fn build(
     contents: &Contents,
     header: Header,
@@ -657,6 +697,27 @@ pub fn build(
     passphrase: &str,
     params: KdfParams,
     random: &Randomness,
+) -> Result<Built, PackageError> {
+    build_sealed(
+        contents,
+        header,
+        key,
+        Seal::Passphrase {
+            passphrase,
+            params,
+            random,
+        },
+        None,
+    )
+}
+
+/// Makes a package file from `contents`, signed with `key`.
+pub fn build_sealed(
+    contents: &Contents,
+    header: Header,
+    key: &SigningKey,
+    seal: Seal<'_>,
+    pairing: Option<Pairing>,
 ) -> Result<Built, PackageError> {
     let engagement = contents.engagement()?;
     check_blobs(contents)?;
@@ -713,6 +774,7 @@ pub fn build(
             .map(|(n, d)| (n.clone(), sha256_hex(d)))
             .collect(),
         chains,
+        pairing,
     };
     let manifest_bytes = to_json(&manifest)?;
     let signature = key.sign(&manifest_bytes);
@@ -723,7 +785,15 @@ pub fn build(
         ("manifest.sig".to_owned(), signature.to_bytes().to_vec()),
     ];
     all.extend(entries);
-    let file = crypto::encrypt(&archive::write(&all)?, passphrase, params, random)?;
+    let archive = archive::write(&all)?;
+    let file = match seal {
+        Seal::Passphrase {
+            passphrase,
+            params,
+            random,
+        } => crypto::encrypt(&archive, passphrase, params, random)?,
+        Seal::Recipient(public_key) => crypto::seal_to(&archive, public_key)?,
+    };
     Ok(Built { id, file, manifest })
 }
 
@@ -734,15 +804,58 @@ pub struct Opened {
     pub id: String,
     pub manifest: Manifest,
     pub contents: Contents,
+    /// How the file was locked.
+    pub locked: crypto::Mode,
+    /// The string that opened it was a generated handoff code, exactly as
+    /// RFWT writes one. A chosen passphrase never is (making a package
+    /// refuses passphrases of that shape), so this cannot be set by the
+    /// sender of a passphrase package.
+    pub opened_with_code: bool,
+}
+
+impl Opened {
+    /// The one-code handoff this file starts, if it is one: opened with a
+    /// generated code, and carrying both the secret and the person it is
+    /// for. Only then does the code stand in for a fingerprint check.
+    pub fn handoff(&self) -> Option<(&str, &str)> {
+        let pairing = self.manifest.pairing.as_ref()?;
+        match (self.opened_with_code, &pairing.secret, &pairing.for_user) {
+            (true, Some(secret), Some(for_user)) => Some((secret, for_user)),
+            _ => None,
+        }
+    }
+}
+
+/// Opens a file with what a person typed: a handoff code in any spelling
+/// (case, spaces, dashes), or a passphrase exactly as typed.
+pub fn open_typed(file: &[u8], typed: &str) -> Result<Opened, PackageError> {
+    match pairing::canonical_code(typed) {
+        Some(code) if code != typed => match open(file, &code) {
+            // Shaped like a code but not one: it may be a passphrase.
+            Err(PackageError::WrongPassphraseOrDamaged) => open(file, typed),
+            other => other,
+        },
+        _ => open(file, typed),
+    }
 }
 
 /// Decrypts and fully verifies a package file. Nothing is trusted until this
 /// returns; it does not consult the database (see [`history`] for that).
 pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
-    let mut entries: BTreeMap<String, Vec<u8>> =
-        archive::read(&crypto::decrypt(file, passphrase)?)?
-            .into_iter()
-            .collect();
+    open_with(file, Unlock::Passphrase(passphrase))
+}
+
+/// [`open`], for either way a file can be locked.
+pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError> {
+    let (plaintext, locked, opened_with_code) = match unlock {
+        Unlock::Passphrase(passphrase) => (
+            crypto::decrypt(file, passphrase)?,
+            crypto::Mode::Passphrase,
+            pairing::canonical_code(passphrase).as_deref() == Some(passphrase),
+        ),
+        Unlock::Key(key) => (crypto::open_sealed(file, key)?, crypto::Mode::Key, false),
+    };
+    let mut entries: BTreeMap<String, Vec<u8>> = archive::read(&plaintext)?.into_iter().collect();
 
     let manifest_bytes = entries
         .remove("manifest.json")
@@ -867,6 +980,8 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
         id: sha256_hex(&manifest_bytes),
         manifest,
         contents,
+        locked,
+        opened_with_code,
     })
 }
 
