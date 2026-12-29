@@ -182,6 +182,7 @@ pub fn SidebarUser(user: CurrentUser) -> impl IntoView {
                     </p>
                 </div>
             </div>
+            <A href="/help" attr:class="mt-2 inline-flex min-h-[24px] items-center self-start text-sm max-md:mt-0 pointer-coarse:min-h-[44px]">"Help"</A>
             <div class="mt-3 flex gap-2 max-md:m-0 max-md:flex-none max-xs:basis-full">
                 <A href="/account" attr:class=format!("{USER_BUTTON} {USER_ACTION}")>
                     "Account"

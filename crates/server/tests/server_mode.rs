@@ -2023,3 +2023,234 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         "a daily return from a locked copy"
     );
 }
+
+/// The summary and the defenders' list: members download them, nobody else
+/// does, each download is logged, and neither carries write-ups or notes.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn exports_for_an_audience_are_for_members_and_leave_internals_out() {
+    let _serial = serial();
+    let dir = TempDir::new("audience");
+    let (router, pool, engagement) = start(dir.path()).await;
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = ?")
+        .bind(ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, target, description, review_note,
+                               created_by)
+         VALUES (?, 'Zzfinding title', 'critical', 'zztarget.example.test',
+                 'zzinternal description', 'zzinternal review', ?)",
+    )
+    .bind(engagement)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oplog_entries (engagement_id, at, operator, source, destination, tool,
+                                    command, output, note)
+         VALUES (?, '2026-02-03T04:05:06Z', 'zzoperator', '10.9.8.7', 'zzdest.example.test',
+                 'zztool', '=zzcommand --run', 'zzinternal output', 'zzinternal note')",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    const PATHS: [&str; 3] = ["summary.md", "defenders.md", "defenders.csv"];
+    for path in PATHS {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), None),
+        )
+        .await;
+        assert_eq!(
+            r.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} without a session"
+        );
+    }
+    let cookie = sign_in(&router).await;
+    for path in PATHS {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{other}/{path}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path} for a non-member");
+        assert!(!body_string(r).await.contains("Other"));
+    }
+
+    let fetch = async |path: &str, content_type: &str| -> String {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let h = r.headers();
+        assert_eq!(h[header::CONTENT_TYPE], content_type, "{path}");
+        assert_eq!(h[header::CACHE_CONTROL], "private, no-store", "{path}");
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
+        let disposition = h[header::CONTENT_DISPOSITION].to_str().unwrap();
+        assert!(disposition.starts_with("attachment"), "{disposition}");
+        assert!(
+            disposition.contains(path.rsplit('.').next().unwrap()),
+            "{disposition}"
+        );
+        body_string(r).await
+    };
+
+    let summary = fetch("summary.md", "text/markdown; charset=utf-8").await;
+    assert!(summary.contains("summary of findings"), "{summary}");
+    assert!(summary.contains(" in total."), "{summary}");
+    assert!(summary.contains("| Risk accepted | 0 |"), "{summary}");
+    assert!(
+        summary.contains("| Critical | Zzfinding title | `zztarget.example.test` | Pending fix |"),
+        "{summary}"
+    );
+    assert!(!summary.contains("zzinternal"), "{summary}");
+    assert!(!summary.contains("zzcommand"), "{summary}");
+
+    let defenders = fetch("defenders.md", "text/markdown; charset=utf-8").await;
+    assert!(
+        defenders.contains(
+            "| 2026-02-03T04:05:06Z | 10.9.8.7 | zzdest.example.test | zztool | `=zzcommand --run` |"
+        ),
+        "{defenders}"
+    );
+    assert!(
+        defenders.contains("| `zztarget.example.test` | Finding target |"),
+        "{defenders}"
+    );
+    assert!(
+        defenders.contains("| `zzdest.example.test` | Operation log |"),
+        "{defenders}"
+    );
+
+    let csv = fetch("defenders.csv", "text/csv; charset=utf-8").await;
+    assert!(
+        csv.starts_with("\u{feff}Record,Time (UTC),Source,Destination,Tool,Command,Known from\r\n"),
+        "{csv}"
+    );
+    // A command that starts like a formula is kept as text.
+    assert!(
+        csv.contains(
+            "Action,2026-02-03T04:05:06Z,10.9.8.7,zzdest.example.test,zztool,'=zzcommand --run,Operation log\r\n"
+        ),
+        "{csv}"
+    );
+    assert!(
+        csv.contains("Target,,,zztarget.example.test,,,Finding target\r\n"),
+        "{csv}"
+    );
+
+    for text in [&defenders, &csv] {
+        for internal in [
+            "zzinternal",
+            "zzoperator",
+            "Zzfinding title",
+            "password_hash",
+            "argon2",
+        ] {
+            assert!(!text.contains(internal), "{internal} in:\n{text}");
+        }
+    }
+
+    // Each download is in the activity log; the refused ones are not.
+    let logged: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, summary FROM activity WHERE engagement_id = ? AND action LIKE 'export.%'
+         ORDER BY id",
+    )
+    .bind(engagement)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = logged.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["export.summary", "export.defenders", "export.defenders"]
+    );
+    assert!(logged[2].1.contains("CSV"), "{}", logged[2].1);
+    let (elsewhere,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ?")
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(elsewhere, 0);
+}
+
+/// Help is served from the binary to anyone signed in, and the Export page
+/// offers every export to members.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn help_and_the_export_page_render() {
+    let _serial = serial();
+    let dir = TempDir::new("help");
+    let (router, _pool, engagement) = start(dir.path()).await;
+
+    let anonymous = send(&router, get("/help", None)).await;
+    assert!(
+        !body_string(anonymous).await.contains("The working loop"),
+        "help is for signed-in users"
+    );
+
+    let cookie = sign_in(&router).await;
+    let help = send(&router, get("/help", Some(&cookie))).await;
+    assert_eq!(help.status(), StatusCode::OK);
+    let html = body_string(help).await;
+    for id in [
+        "start", "loop", "menu", "capture", "handoff", "keys", "roles",
+    ] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "section {id}");
+        assert!(
+            html.contains(&format!("href=\"#{id}\"")),
+            "contents link to {id}"
+        );
+    }
+    for text in [
+        "The working loop",
+        "Handing off without a shared server",
+        "Include every file",
+        "Go to Unsorted",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    // The account block links to it from every page.
+    assert!(html.contains("href=\"/help\""));
+
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/export"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for path in [
+        "report.md",
+        "export.json",
+        "summary.md",
+        "defenders.md",
+        "defenders.csv",
+    ] {
+        assert!(
+            html.contains(&format!("href=\"/engagements/{engagement}/{path}\"")),
+            "{path}"
+        );
+    }
+    assert!(
+        html.contains("For the client&#x27;s defenders")
+            || html.contains("For the client's defenders")
+    );
+}

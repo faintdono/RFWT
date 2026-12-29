@@ -15,8 +15,9 @@ use crate::{
     api::*,
     model::{
         ChecklistComment, ChecklistEntry, ChecklistTemplate, CurrentUser, EvidenceOwner,
-        FindingSummary, ItemEvidence, ItemStatus, Role, item_count,
+        FindingSummary, ItemEvidence, ItemStatus, Role, TemplateItem, item_count,
     },
+    preview_api::{TemplatePreview, preview_checklist_template},
 };
 
 // Layout of this page, as Tailwind utilities. A few classes stay because
@@ -26,6 +27,9 @@ use crate::{
 
 type ItemEvidenceResource = Resource<Result<Vec<ItemEvidence>, ServerFnError>>;
 type ItemCommentsResource = Resource<Result<Vec<ChecklistComment>, ServerFnError>>;
+/// What the template picked in the "Add a checklist" dialog would add;
+/// `None` while no template is picked.
+type TemplatePreviewResource = Resource<Result<Option<TemplatePreview>, ServerFnError>>;
 
 /// A rule above every row of a list but the first.
 const RULE_ABOVE: &str = "not-first:border-t not-first:border-t-rule";
@@ -51,6 +55,10 @@ const BOXED_LIST: &str = "plain flex flex-col rounded-base border border-rule bg
 const EVIDENCE_SUMMARY: &str = "group/summary flex min-h-(--row-h) cursor-pointer items-center gap-3 px-3 py-1 text-sm [list-style:none] max-md:flex-wrap pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease] focus-visible:[outline:2px_solid_var(--color-focus)] focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden [&:hover]:bg-raised [[open]>&]:-mx-3 [[open]>&]:mt-0 [[open]>&]:mb-3 [[open]>&]:border-b [[open]>&]:border-b-rule";
 /// Free text as it was typed, kept to a readable width.
 const TYPED_TEXT: &str = "description max-w-[72ch] whitespace-pre-wrap";
+/// One item in the preview of a template: its ref, then its title.
+const PREVIEW_ITEM: &str = "grid grid-cols-[7rem_minmax(0,1fr)] gap-3 px-3 py-1.5 text-sm max-xs:grid-cols-[minmax(0,1fr)] max-xs:gap-0";
+/// How many items the preview shows before "Show all".
+const PREVIEW_FIRST: usize = 6;
 
 /// A category heading and its items.
 type Category = (String, Vec<ChecklistEntry>);
@@ -121,6 +129,20 @@ pub fn ChecklistPage() -> impl IntoView {
     let note_item = RwSignal::new(None::<i64>);
     let comment_item = RwSignal::new(None::<i64>);
     let adding = RwSignal::new(false);
+    // The template picked in the "Add a checklist" dialog, and what adding it
+    // would add. Both made here, outside the `Suspend` below, like `templates`.
+    let picked = RwSignal::new(None::<i64>);
+    let template_preview: TemplatePreviewResource = Resource::new(
+        move || (id.get(), picked.get(), ok_add_checklist.get()),
+        |(id, picked, _)| async move {
+            match (id, picked) {
+                (Some(id), Some(template_id)) => {
+                    preview_checklist_template(id, template_id).await.map(Some)
+                }
+                _ => Ok(None),
+            }
+        },
+    );
 
     Effect::new(move |prev: Option<Option<i64>>| {
         let cur = open.get();
@@ -144,6 +166,7 @@ pub fn ChecklistPage() -> impl IntoView {
                     .and_then(|_| q.get("item")?.parse::<i64>().ok())
             }));
             adding.set(false);
+            picked.set(None);
             note_item.set(None);
             comment_item.set(None);
             set_status.clear();
@@ -487,8 +510,16 @@ pub fn ChecklistPage() -> impl IntoView {
                         .can_manage()
                         .then(|| {
                             view! {
-                                <Modal open=adding title="Add a checklist">
-                                    <AddChecklist engagement=eid action=add_checklist chosen=chosen open=adding templates=templates/>
+                                <Modal open=adding title="Add a checklist" wide=true>
+                                    <AddChecklist
+                                        engagement=eid
+                                        action=add_checklist
+                                        chosen=chosen
+                                        open=adding
+                                        templates=templates
+                                        picked=picked
+                                        preview=template_preview
+                                    />
                                 </Modal>
                             }
                         })}
@@ -1270,7 +1301,8 @@ fn CheckDetail(
 }
 
 /// PM-only: copy another checklist template onto this engagement, then show
-/// its tab.
+/// its tab. Picking a template shows what it would add; only then can it be
+/// added.
 #[component]
 fn AddChecklist(
     engagement: i64,
@@ -1281,16 +1313,26 @@ fn AddChecklist(
     /// `Suspend` gets a different id on the server and in the browser, and
     /// hydration fails.
     templates: Resource<Result<Vec<ChecklistTemplate>, ServerFnError>>,
+    /// The template picked in the list, kept by the page for `preview`.
+    picked: RwSignal<Option<i64>>,
+    /// Created by the page too, for the same reason as `templates`.
+    preview: TemplatePreviewResource,
 ) -> impl IntoView {
-    let picker = NodeRef::<leptos::html::Select>::new();
     let submitted_here = RwSignal::new(false);
-    let has_templates =
-        Signal::derive(move || matches!(templates.get(), Some(Ok(ref l)) if !l.is_empty()));
+    // How many items the picked template would add, once that is known.
+    let to_add = Signal::derive(move || {
+        picked.get()?;
+        match preview.get() {
+            Some(Ok(Some(p))) => Some(p.items.len()),
+            _ => None,
+        }
+    });
 
     Effect::new(move |prev: Option<bool>| {
         let now = open.get();
         if prev == Some(true) && !now {
             submitted_here.set(false);
+            picked.set(None);
             action.clear();
         }
         now
@@ -1301,13 +1343,13 @@ fn AddChecklist(
         if prev.is_some_and(|p| p != v)
             && matches!(action.value().get_untracked(), Some(Ok(n)) if n > 0)
         {
-            let picked = picker.get_untracked().map(|s| s.value());
+            let picked = picked.get_untracked();
             let name = templates
                 .get_untracked()
                 .and_then(Result::ok)
                 .and_then(|list| {
                     list.into_iter()
-                        .find(|t| Some(t.id.to_string()) == picked)
+                        .find(|t| Some(t.id) == picked)
                         .map(|t| t.name)
                 });
             if name.is_some() {
@@ -1331,6 +1373,10 @@ fn AddChecklist(
             ),
             Err(e) => Some(view! { <p class="form-error" role="alert">{err_text(&e)}</p> }.into_any()),
         }
+    };
+    let pick = move |ev: leptos::ev::Event| {
+        submitted_here.set(false);
+        picked.set(event_target_value(&ev).parse::<i64>().ok());
     };
 
     view! {
@@ -1362,7 +1408,15 @@ fn AddChecklist(
                             }
                             .into_any(),
                             Ok(list) => view! {
-                                <select id="add-template" name="template_id" node_ref=picker aria-describedby="add-template-help">
+                                <select
+                                    id="add-template"
+                                    name="template_id"
+                                    required
+                                    aria-describedby="add-template-help"
+                                    prop:value=move || picked.get().map(|t| t.to_string()).unwrap_or_default()
+                                    on:change=pick
+                                >
+                                    <option value="">"Choose a checklist…"</option>
                                     {list
                                         .into_iter()
                                         .map(|t| {
@@ -1379,8 +1433,19 @@ fn AddChecklist(
                         }
                     })}
                 </Suspense>
-                <p id="add-template-help" class="help">"Items already on this engagement are skipped."</p>
+                <p id="add-template-help" class="help">
+                    "Pick one to see its items before anything is added. Items already on this engagement are skipped."
+                </p>
             </div>
+            <Transition fallback=|| view! { <p class="muted" role="status">"Loading the items…"</p> }>
+                {move || Suspend::new(async move {
+                    match preview.await {
+                        Err(e) => view! { <p class="form-error" role="alert">{err_text(&e)}</p> }.into_any(),
+                        Ok(None) => ().into_any(),
+                        Ok(Some(p)) => view! { <TemplatePreviewList preview=p/> }.into_any(),
+                    }
+                })}
+            </Transition>
             {result}
             <div class="modal-actions">
                 <button type="button" class="btn" on:click=move |_| open.set(false)>
@@ -1389,12 +1454,124 @@ fn AddChecklist(
                 <button
                     class="btn primary"
                     type="submit"
-                    disabled=move || action.pending().get() || !has_templates.get()
+                    disabled=move || action.pending().get() || to_add.get().is_none_or(|n| n == 0)
                     aria-busy=move || action.pending().get().to_string()
                 >
-                    {move || if action.pending().get() { "Adding…" } else { "Add checklist" }}
+                    {move || {
+                        if action.pending().get() {
+                            "Adding…".to_owned()
+                        } else {
+                            match to_add.get() {
+                                Some(n) if n > 0 => format!("Add {}", item_count(n as i64)),
+                                _ => "Add checklist".to_owned(),
+                            }
+                        }
+                    }}
                 </button>
             </div>
         </ActionForm>
     }
+}
+
+/// The preview's items in their categories, in checklist order.
+fn by_category(items: &[TemplateItem]) -> Vec<(String, Vec<TemplateItem>)> {
+    let mut out: Vec<(String, Vec<TemplateItem>)> = Vec::new();
+    for item in items {
+        match out.iter_mut().find(|(c, _)| *c == item.category) {
+            Some((_, list)) => list.push(item.clone()),
+            None => out.push((item.category.clone(), vec![item.clone()])),
+        }
+    }
+    out
+}
+
+/// One previewed item: ref, then title.
+fn preview_item(item: TemplateItem) -> impl IntoView {
+    view! {
+        <li class=format!("{PREVIEW_ITEM} {RULE_ABOVE}")>
+            <span class="mono min-w-0 wrap-anywhere text-ink-muted">{item.item_ref}</span>
+            <span class="min-w-0 wrap-anywhere">{item.title}</span>
+        </li>
+    }
+}
+
+/// What a template would add, shown before it is added: how many items, in
+/// which categories, the first few, and all of them on request.
+#[component]
+fn TemplatePreviewList(preview: TemplatePreview) -> impl IntoView {
+    let total = preview.items.len();
+    let skipped = preview.skipped;
+    if total == 0 {
+        return view! {
+            <p class="form-ok" role="status">
+                {if skipped == 0 {
+                    "This checklist has no items, so there is nothing to add.".to_owned()
+                } else {
+                    format!(
+                        "Nothing to add: all {} of this checklist are already on this engagement.",
+                        item_count(skipped),
+                    )
+                }}
+            </p>
+        }
+        .into_any();
+    }
+    let categories = by_category(&preview.items);
+    let first: Vec<TemplateItem> = preview.items.iter().take(PREVIEW_FIRST).cloned().collect();
+    let more = total > PREVIEW_FIRST;
+    view! {
+        <section class=SECTION aria-labelledby="add-preview-h">
+            <h3 id="add-preview-h">"What will be added"</h3>
+            <p class="m-0" role="status">
+                <span class="num">{item_count(total as i64)}</span>
+                " in "
+                <span class="num">{plural(categories.len() as i64, "category", "categories")}</span>
+                "."
+                {(skipped > 0)
+                    .then(|| format!(" {} already here will be skipped.", item_count(skipped)))}
+            </p>
+            <ul class="plain flex flex-wrap gap-1" aria-label="Categories">
+                {categories
+                    .iter()
+                    .map(|(name, items)| {
+                        view! {
+                            <li class="chip neutral">
+                                {name.clone()} " "
+                                <span class="num">{items.len()}</span>
+                            </li>
+                        }
+                    })
+                    .collect_view()}
+            </ul>
+            <ul class=BOXED_LIST aria-label=if more { "First items" } else { "Items" }>
+                {first.into_iter().map(preview_item).collect_view()}
+            </ul>
+            {more
+                .then(|| {
+                    view! {
+                        <details>
+                            <summary class="cursor-pointer py-1 text-sm">
+                                {format!("Show all {}", item_count(total as i64))}
+                            </summary>
+                            <div class="mt-2 flex flex-col gap-3">
+                                {categories
+                                    .into_iter()
+                                    .map(|(name, items)| {
+                                        view! {
+                                            <div class="flex flex-col gap-1">
+                                                <h4 class="m-0 text-sm">{name}</h4>
+                                                <ul class=BOXED_LIST>
+                                                    {items.into_iter().map(preview_item).collect_view()}
+                                                </ul>
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                        </details>
+                    }
+                })}
+        </section>
+    }
+    .into_any()
 }

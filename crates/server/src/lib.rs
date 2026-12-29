@@ -141,6 +141,9 @@ pub fn router_with_setup(
         .route("/engagements/{id}/oplog/csv", get(oplog_csv))
         .route("/engagements/{id}/report.md", get(report_markdown))
         .route("/engagements/{id}/export.json", get(export_json))
+        .route("/engagements/{id}/summary.md", get(summary_markdown))
+        .route("/engagements/{id}/defenders.md", get(defenders_markdown))
+        .route("/engagements/{id}/defenders.csv", get(defenders_csv))
         .route("/engagements/{id}/package", post(make_package))
         .route(
             "/engagements/{id}/package/import",
@@ -582,12 +585,45 @@ async fn export_json(
     export(&state, &headers, id, Export::Json).await
 }
 
+/// `GET /engagements/{id}/summary.md`: the findings counted and listed, for
+/// members. No write-ups and no evidence.
+async fn summary_markdown(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::Summary).await
+}
+
+/// `GET /engagements/{id}/defenders.md`: the time line of logged actions and
+/// the targets touched, for members to hand to the client's defenders.
+async fn defenders_markdown(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::DefendersMarkdown).await
+}
+
+/// `GET /engagements/{id}/defenders.csv`: the same list as a spreadsheet.
+async fn defenders_csv(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::DefendersCsv).await
+}
+
 enum Export {
     Json,
     Markdown,
+    Summary,
+    DefendersMarkdown,
+    DefendersCsv,
 }
 
-/// Engagement exports for members. Both include evidence, so both are logged.
+/// Engagement exports for members. Every one leaves the application with
+/// engagement data, so every one is logged.
 async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Export) -> Response {
     let result = async {
         let app = &state.app;
@@ -614,6 +650,32 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
                     "text/markdown; charset=utf-8",
                     &format!("{name}-report.md"),
                     report::markdown(&data),
+                ),
+            ),
+            Export::Summary => (
+                "export.summary",
+                "Exported a summary of findings (Markdown)",
+                download(
+                    "text/markdown; charset=utf-8",
+                    &format!("{name}-summary.md"),
+                    report::summary_markdown(&data),
+                ),
+            ),
+            Export::DefendersMarkdown => (
+                "export.defenders",
+                "Exported the list for the client's defenders (Markdown)",
+                download(
+                    "text/markdown; charset=utf-8",
+                    &format!("{name}-defenders.md"),
+                    report::defenders_markdown(&data),
+                ),
+            ),
+            Export::DefendersCsv => (
+                "export.defenders",
+                "Exported the list for the client's defenders (CSV)",
+                csv_download(
+                    &format!("{name}-defenders.csv"),
+                    report::defenders_csv(&data),
                 ),
             ),
         };

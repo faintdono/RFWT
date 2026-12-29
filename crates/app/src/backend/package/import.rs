@@ -51,6 +51,30 @@ pub struct Applied {
     pub changes: Changes,
 }
 
+/// What [`apply`] would change, from [`preview`]. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub engagement_id: i64,
+    pub kind: Kind,
+    pub seq: i64,
+    /// The counts [`apply`] reports for the same package, with its warnings.
+    pub changes: Changes,
+    /// The first [`PREVIEW_TITLES`] findings that would be added or changed,
+    /// in package order. `changes.findings` has the full counts.
+    pub findings: Vec<FindingChange>,
+}
+
+/// A finding a package adds or changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingChange {
+    pub title: String,
+    /// New here; otherwise an existing finding whose content changes.
+    pub added: bool,
+}
+
+/// How many finding titles a [`Preview`] lists.
+pub const PREVIEW_TITLES: usize = 20;
+
 /// Added, changed and removed rows of one kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Count {
@@ -312,138 +336,178 @@ pub async fn apply(
     let mut files = Files::new(files_dir).await?;
     let result = async {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let conn: &mut SqliteConnection = &mut tx;
-        let local: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT id, name, managed_by, handoff_state FROM engagements
-             WHERE uuid = ? AND deleted_at IS NULL",
-        )
-        .bind(&pkg.manifest.engagement_uuid)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some((eid, name, managed_by, handoff)) = local else {
-            return Err(PackageError::Invalid(format!(
-                "\"{}\" is not in this RFWT. A pentester creates a field workspace from an \
-                 issue package with `rfwt-server init <folder> --from <file>`.",
-                pkg.manifest.engagement_name
-            )));
-        };
-        let signer = &pkg.manifest.signer.instance_id;
-        let from_manager = match (pkg.manifest.kind, managed_by.as_deref()) {
-            (Kind::Issue, Some(m)) if m == signer => true,
-            (Kind::Issue, Some(_)) => {
-                return Err(PackageError::Rejected(
-                    "this field copy was issued by a different RFWT".into(),
-                ));
-            }
-            (Kind::Issue, None) => {
-                return Err(PackageError::Rejected(
-                    "this RFWT issues this engagement; it does not import issue packages for it"
-                        .into(),
-                ));
-            }
-            (_, Some(_)) => {
-                return Err(PackageError::Rejected(
-                    "this is a field copy; returns go to the PM's RFWT".into(),
-                ));
-            }
-            (_, None) if handoff.as_deref() == Some("returned") => {
-                return Err(PackageError::Rejected(
-                    "the final return was already imported; issue the engagement again before \
-                     importing more work"
-                        .into(),
-                ));
-            }
-            (_, None) => false,
-        };
-
-        let report = history::check(conn, pkg).await?;
-        // A return that proves it holds a handoff's secret needs no
-        // fingerprint check; a later handoff file renews the field copy's secret.
-        let confirmed = if from_manager {
-            // A new handoff file renews this copy's secret, but only if it
-            // is for the person this copy belongs to.
-            if let Some((_, for_user)) = pkg.handoff() {
-                let (here,): (i64,) = sqlx::query_as(
-                    "SELECT COUNT(*) FROM users
-                     WHERE username = ? COLLATE NOCASE AND disabled = 0",
-                )
-                .bind(for_user)
-                .fetch_one(&mut *conn)
-                .await?;
-                if here == 0 {
-                    return Err(PackageError::Rejected(format!(
-                        "this handoff file is for {for_user}, not for this copy"
-                    )));
-                }
-                pairing::remember(conn, eid, pkg).await?;
-            }
-            confirmed
-        } else {
-            confirmed || pairing::accept(conn, eid, pkg).await?
-        };
-        if report.signer == history::SignerStatus::New && !confirmed {
-            return Err(PackageError::Unconfirmed(signer.clone()));
-        }
-
-        let users = people(conn, pkg).await?;
-        let mut m = Merge::new(conn, pkg, eid, users, from_manager).await?;
-        m.changes.warnings.extend(report.warnings);
-        if from_manager {
-            m.managed().await?;
-        }
-        m.content(&mut files).await?;
-        let changes = m.changes;
-
-        let state = match pkg.manifest.kind {
-            Kind::Issue => "issued",
-            Kind::Return => "in_review",
-            Kind::Final => "returned",
-        };
-        sqlx::query("UPDATE engagements SET handoff_state = ? WHERE id = ?")
-            .bind(state)
-            .bind(eid)
-            .execute(&mut *conn)
-            .await?;
-        if pkg.manifest.kind == Kind::Final {
-            adopt(conn, eid, signer).await?;
-        }
-        let label = if from_manager {
-            "PM".to_owned()
-        } else {
-            format!("field copy of {name}")
-        };
-        if report.signer == history::SignerStatus::New || confirmed {
-            history::pin(conn, pkg, &label, confirmed).await?;
-        }
-        history::record_incoming(conn, pkg, eid).await?;
-        note_peer_files(conn, eid, pkg).await?;
-        note(conn, pkg, &changes).await?;
-        activity::append(
-            conn,
-            eid,
-            None,
-            "RFWT",
-            "package.imported",
-            &format!(
-                "Imported {} package #{} ({}) from {}: {changes}",
-                pkg.manifest.kind.key(),
-                pkg.manifest.seq,
-                &pkg.id[..16],
-                signer
-            ),
-        )
-        .await?;
+        let (applied, _) = merge_existing(&mut tx, &mut files, pkg, confirmed).await?;
         tx.commit().await?;
-        Ok(Applied {
-            engagement_id: eid,
-            kind: pkg.manifest.kind,
-            seq: pkg.manifest.seq,
-            changes,
-        })
+        Ok(applied)
     }
     .await;
     files.finish(result.is_ok()).await;
     result
+}
+
+/// What [`apply`] would do with `pkg`, without doing it: the same checks
+/// (signer, sequence, ownership) and the same merge run inside a transaction
+/// that is always rolled back, and no file is written to or removed from
+/// `files_dir`. A package [`apply`] refuses is refused here with the same
+/// error, so pass the same `confirmed`.
+pub async fn preview(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    pkg: &Opened,
+    confirmed: bool,
+) -> Result<Preview, PackageError> {
+    let mut files = Files::dry(files_dir);
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = merge_existing(&mut tx, &mut files, pkg, confirmed).await;
+    tx.rollback().await?;
+    let (applied, mut findings) = result?;
+    findings.truncate(PREVIEW_TITLES);
+    Ok(Preview {
+        engagement_id: applied.engagement_id,
+        kind: applied.kind,
+        seq: applied.seq,
+        changes: applied.changes,
+        findings,
+    })
+}
+
+/// The whole of [`apply`] but the commit: checks `pkg` against the engagement
+/// it names and merges it on `conn`, which must be inside a transaction.
+async fn merge_existing(
+    conn: &mut SqliteConnection,
+    files: &mut Files<'_>,
+    pkg: &Opened,
+    confirmed: bool,
+) -> Result<(Applied, Vec<FindingChange>), PackageError> {
+    let local: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, managed_by, handoff_state FROM engagements
+         WHERE uuid = ? AND deleted_at IS NULL",
+    )
+    .bind(&pkg.manifest.engagement_uuid)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((eid, name, managed_by, handoff)) = local else {
+        return Err(PackageError::Invalid(format!(
+            "\"{}\" is not in this RFWT. A pentester creates a field workspace from an \
+             issue package with `rfwt-server init <folder> --from <file>`.",
+            pkg.manifest.engagement_name
+        )));
+    };
+    let signer = &pkg.manifest.signer.instance_id;
+    let from_manager = match (pkg.manifest.kind, managed_by.as_deref()) {
+        (Kind::Issue, Some(m)) if m == signer => true,
+        (Kind::Issue, Some(_)) => {
+            return Err(PackageError::Rejected(
+                "this field copy was issued by a different RFWT".into(),
+            ));
+        }
+        (Kind::Issue, None) => {
+            return Err(PackageError::Rejected(
+                "this RFWT issues this engagement; it does not import issue packages for it".into(),
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(PackageError::Rejected(
+                "this is a field copy; returns go to the PM's RFWT".into(),
+            ));
+        }
+        (_, None) if handoff.as_deref() == Some("returned") => {
+            return Err(PackageError::Rejected(
+                "the final return was already imported; issue the engagement again before \
+                 importing more work"
+                    .into(),
+            ));
+        }
+        (_, None) => false,
+    };
+
+    let report = history::check(conn, pkg).await?;
+    // A return that proves it holds a handoff's secret needs no
+    // fingerprint check; a later handoff file renews the field copy's secret.
+    let confirmed = if from_manager {
+        // A new handoff file renews this copy's secret, but only if it
+        // is for the person this copy belongs to.
+        if let Some((_, for_user)) = pkg.handoff() {
+            let (here,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM users
+                 WHERE username = ? COLLATE NOCASE AND disabled = 0",
+            )
+            .bind(for_user)
+            .fetch_one(&mut *conn)
+            .await?;
+            if here == 0 {
+                return Err(PackageError::Rejected(format!(
+                    "this handoff file is for {for_user}, not for this copy"
+                )));
+            }
+            pairing::remember(conn, eid, pkg).await?;
+        }
+        confirmed
+    } else {
+        confirmed || pairing::accept(conn, eid, pkg).await?
+    };
+    if report.signer == history::SignerStatus::New && !confirmed {
+        return Err(PackageError::Unconfirmed(signer.clone()));
+    }
+
+    let users = people(conn, pkg).await?;
+    let mut m = Merge::new(conn, pkg, eid, users, from_manager).await?;
+    m.changes.warnings.extend(report.warnings);
+    if from_manager {
+        m.managed().await?;
+    }
+    m.content(files).await?;
+    let finding_changes = std::mem::take(&mut m.finding_changes);
+    let changes = m.changes;
+
+    let state = match pkg.manifest.kind {
+        Kind::Issue => "issued",
+        Kind::Return => "in_review",
+        Kind::Final => "returned",
+    };
+    sqlx::query("UPDATE engagements SET handoff_state = ? WHERE id = ?")
+        .bind(state)
+        .bind(eid)
+        .execute(&mut *conn)
+        .await?;
+    if pkg.manifest.kind == Kind::Final {
+        adopt(conn, eid, signer).await?;
+    }
+    let label = if from_manager {
+        "PM".to_owned()
+    } else {
+        format!("field copy of {name}")
+    };
+    if report.signer == history::SignerStatus::New || confirmed {
+        history::pin(conn, pkg, &label, confirmed).await?;
+    }
+    history::record_incoming(conn, pkg, eid).await?;
+    note_peer_files(conn, eid, pkg).await?;
+    note(conn, pkg, &changes).await?;
+    activity::append(
+        conn,
+        eid,
+        None,
+        "RFWT",
+        "package.imported",
+        &format!(
+            "Imported {} package #{} ({}) from {}: {changes}",
+            pkg.manifest.kind.key(),
+            pkg.manifest.seq,
+            &pkg.id[..16],
+            signer
+        ),
+    )
+    .await?;
+    Ok((
+        Applied {
+            engagement_id: eid,
+            kind: pkg.manifest.kind,
+            seq: pkg.manifest.seq,
+            changes,
+        },
+        finding_changes,
+    ))
 }
 
 async fn note(
@@ -585,6 +649,8 @@ struct Files<'a> {
     dir: &'a Path,
     written: Vec<String>,
     obsolete: Vec<String>,
+    /// A preview: names are handed out but nothing is written or removed.
+    dry: bool,
 }
 
 impl<'a> Files<'a> {
@@ -596,11 +662,26 @@ impl<'a> Files<'a> {
             dir,
             written: Vec::new(),
             obsolete: Vec::new(),
+            dry: false,
         })
+    }
+
+    /// For a preview: the folder is not created, written to or cleaned.
+    fn dry(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            written: Vec::new(),
+            obsolete: Vec::new(),
+            dry: true,
+        }
     }
 
     async fn write(&mut self, bytes: &[u8]) -> Result<String, PackageError> {
         let name = files::random_name()?;
+        if self.dry {
+            self.written.push(name.clone());
+            return Ok(name);
+        }
         tokio::fs::write(self.dir.join(&name), bytes)
             .await
             .map_err(|e| io_error(self.dir, e))?;
@@ -609,6 +690,9 @@ impl<'a> Files<'a> {
     }
 
     async fn finish(self, committed: bool) {
+        if self.dry {
+            return;
+        }
         let gone = if committed {
             self.obsolete
         } else {
@@ -643,6 +727,8 @@ struct Merge<'c, 'p> {
     from_manager: bool,
     users: HashMap<String, i64>,
     changes: Changes,
+    /// The findings counted as added or changed, for a preview.
+    finding_changes: Vec<FindingChange>,
 }
 
 impl<'c, 'p> Merge<'c, 'p> {
@@ -663,6 +749,7 @@ impl<'c, 'p> Merge<'c, 'p> {
             from_manager,
             users,
             changes: Changes::default(),
+            finding_changes: Vec::new(),
         })
     }
 
@@ -938,6 +1025,10 @@ impl<'c, 'p> Merge<'c, 'p> {
                     .execute(&mut *self.conn)
                     .await?;
                     self.changes.findings.added += 1;
+                    self.finding_changes.push(FindingChange {
+                        title: f.title.clone(),
+                        added: true,
+                    });
                 }
                 Act::Update(id) => {
                     type Content = (
@@ -1017,6 +1108,10 @@ impl<'c, 'p> Merge<'c, 'p> {
                     }
                     if changed {
                         self.changes.findings.changed += 1;
+                        self.finding_changes.push(FindingChange {
+                            title: f.title.clone(),
+                            added: false,
+                        });
                     }
                 }
                 Act::Skip => {}
@@ -1182,7 +1277,7 @@ impl<'c, 'p> Merge<'c, 'p> {
     /// refuses the import; nothing is ever taken on trust.
     async fn file_bytes(
         &mut self,
-        dir: &Path,
+        files: &Files<'_>,
         sha: &str,
         title: &str,
     ) -> Result<std::borrow::Cow<'p, [u8]>, PackageError> {
@@ -1206,7 +1301,13 @@ impl<'c, 'p> Merge<'c, 'p> {
         if !name.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(PackageError::Internal);
         }
-        let bytes = tokio::fs::read(dir.join(&name))
+        // A preview wrote no file for a row it added earlier in this merge.
+        // That row's bytes were checked against `sha` then, and a preview
+        // does not store what this returns.
+        if files.dry && files.written.contains(&name) {
+            return Ok(std::borrow::Cow::Borrowed(&[]));
+        }
+        let bytes = tokio::fs::read(files.dir.join(&name))
             .await
             .map_err(|_| missing())?;
         if super::sha256_hex(&bytes) != sha {
@@ -1228,7 +1329,7 @@ impl<'c, 'p> Merge<'c, 'p> {
             match self.decide(&format!("evidence \"{}\"", v.title), local, &v.origin) {
                 Act::Insert => {
                     let file_name = if matches!(v.kind.as_str(), "screenshot" | "file") {
-                        let bytes = self.file_bytes(files.dir, &v.sha256, &v.title).await?;
+                        let bytes = self.file_bytes(files, &v.sha256, &v.title).await?;
                         Some(files.write(&bytes).await?)
                     } else {
                         None
@@ -1280,7 +1381,7 @@ impl<'c, 'p> Merge<'c, 'p> {
                         let file_name = if matches!(v.kind.as_str(), "screenshot" | "file")
                             && sha != v.sha256
                         {
-                            let bytes = self.file_bytes(files.dir, &v.sha256, &v.title).await?;
+                            let bytes = self.file_bytes(files, &v.sha256, &v.title).await?;
                             files.obsolete.extend(file.clone());
                             Some(files.write(&bytes).await?)
                         } else {

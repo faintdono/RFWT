@@ -3093,3 +3093,206 @@ async fn a_manifest_cannot_wish_files_away() {
     assert_eq!(opened.manifest.omitted, vec![file]);
     assert!(opened.contents.blobs.is_empty());
 }
+
+// Preview of an import ------------------------------------------------------------
+
+/// The PM's instance like [`hub_with_tester`], but in a database file, so a
+/// test can compare the file's bytes.
+async fn file_hub(db: &std::path::Path, files_dir: &std::path::Path) -> (SqlitePool, i64) {
+    let pool = SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(db)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    for sql in [
+        "INSERT INTO users (username, display_name, password_hash, is_admin)
+         VALUES ('pm', 'Pat PM', '$argon2id$secret-hash', 1)",
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let eid = engagement(&pool, files_dir).await;
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, 2, 'pentester')")
+        .bind(eid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    (pool, eid)
+}
+
+/// Every file under `dir` with its bytes, by name.
+fn folder(dir: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_preview_reports_what_apply_then_does_and_writes_nothing() {
+    use import::{FindingChange, apply, import_issue, preview};
+
+    let state = TempDir::new("preview-db");
+    let hub_dir = TempDir::new("preview-hub");
+    let field_dir = TempDir::new("preview-field");
+    let db = state.0.join("hub.db");
+    let (hub, hub_eid) = file_hub(&db, &hub_dir.0).await;
+    let field = empty_instance().await;
+    let issued = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let issued = open(&issued.file, PASS).unwrap();
+    let done = import_issue(&field, &field_dir.0, &issued, "tess", true)
+        .await
+        .unwrap();
+    let (eid, tess) = (done.engagement_id, done.user_id);
+
+    // Day one on the field: a finding with a screenshot and a log entry.
+    let finding = field_finding(&field, eid, tess, "Stored XSS").await;
+    let shot = files::store_screenshot(
+        &field,
+        &field_dir.0,
+        eid,
+        EvidenceOwner::Finding(finding),
+        tess,
+        "Payload fires",
+        "xss.png",
+        &png(7),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oplog_entries (engagement_id, at, operator_id, operator, command)
+         VALUES (?, '2099-01-01T10:05:00Z', ?, 'Tess', 'curl -X POST /comment')",
+    )
+    .bind(eid)
+    .bind(tess)
+    .execute(&field)
+    .await
+    .unwrap();
+    let r1 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let r1 = open(&r1.file, PASS).unwrap();
+
+    // What a preview must leave alone: the database file and the files folder.
+    let snapshot = || (std::fs::read(&db).unwrap(), folder(&hub_dir.0));
+    let before = snapshot();
+
+    // Refused the same way as `apply`: a signer nobody confirmed, and a
+    // package of the wrong kind for this RFWT.
+    assert_eq!(
+        preview(&hub, &hub_dir.0, &r1, false).await.unwrap_err(),
+        PackageError::Unconfirmed(r1.manifest.signer.instance_id.clone())
+    );
+    let refused = preview(&hub, &hub_dir.0, &issued, true).await.unwrap_err();
+    assert!(matches!(refused, PackageError::Rejected(_)), "{refused}");
+    assert_eq!(
+        refused,
+        apply(&hub, &hub_dir.0, &issued, true).await.unwrap_err()
+    );
+    assert!(before == snapshot(), "a refused preview wrote something");
+
+    let seen = preview(&hub, &hub_dir.0, &r1, true).await.unwrap();
+    assert!(before == snapshot(), "the preview wrote something");
+    assert_eq!(
+        (seen.engagement_id, seen.kind, seen.seq),
+        (hub_eid, Kind::Return, 1)
+    );
+    assert_eq!(seen.changes.findings.added, 1);
+    assert_eq!(seen.changes.evidence.added, 1);
+    assert_eq!(seen.changes.oplog.added, 1);
+    assert_eq!(
+        seen.findings,
+        vec![FindingChange {
+            title: "Stored XSS".into(),
+            added: true
+        }]
+    );
+    // A preview pins nothing: the signer still needs its confirmation.
+    assert!(matches!(
+        apply(&hub, &hub_dir.0, &r1, false).await.unwrap_err(),
+        PackageError::Unconfirmed(_)
+    ));
+    // Asking twice gives the same answer, and `apply` then reports it.
+    assert_eq!(preview(&hub, &hub_dir.0, &r1, true).await.unwrap(), seen);
+    let applied = apply(&hub, &hub_dir.0, &r1, true).await.unwrap();
+    assert_eq!(applied.changes, seen.changes);
+    assert!(before != snapshot());
+
+    // The same package again is a replay, for both.
+    let replay = apply(&hub, &hub_dir.0, &r1, true).await.unwrap_err();
+    assert_eq!(
+        preview(&hub, &hub_dir.0, &r1, true).await.unwrap_err(),
+        replay
+    );
+
+    // Day two: the finding is rewritten, its screenshot is replaced by another
+    // and many findings are added. Applying removes the old file; a preview
+    // must not.
+    sqlx::query("UPDATE findings SET title = 'Stored XSS in comments' WHERE id = ?")
+        .bind(finding)
+        .execute(&field)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM evidence WHERE id = ?")
+        .bind(shot.id)
+        .execute(&field)
+        .await
+        .unwrap();
+    files::store_screenshot(
+        &field,
+        &field_dir.0,
+        eid,
+        EvidenceOwner::Finding(finding),
+        tess,
+        "Payload fires again",
+        "xss2.png",
+        &png(8),
+    )
+    .await
+    .unwrap();
+    for n in 0..import::PREVIEW_TITLES + 5 {
+        field_finding(&field, eid, tess, &format!("Extra {n}")).await;
+    }
+    let r2 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let r2 = open(&r2.file, PASS).unwrap();
+    let before = snapshot();
+    let seen = preview(&hub, &hub_dir.0, &r2, false).await.unwrap();
+    assert!(before == snapshot(), "the second preview wrote something");
+    assert_eq!(seen.changes.findings.changed, 1);
+    assert_eq!(
+        seen.changes.findings.added as usize,
+        import::PREVIEW_TITLES + 5
+    );
+    assert_eq!(seen.changes.evidence.added, 1);
+    assert_eq!(seen.changes.evidence.removed, 1);
+    assert_eq!(
+        seen.findings.len(),
+        import::PREVIEW_TITLES,
+        "titles are capped"
+    );
+    assert_eq!(
+        seen.findings[0],
+        FindingChange {
+            title: "Stored XSS in comments".into(),
+            added: false
+        }
+    );
+    let applied = apply(&hub, &hub_dir.0, &r2, false).await.unwrap();
+    assert_eq!(applied.changes, seen.changes);
+    let after = folder(&hub_dir.0);
+    assert_eq!(after.len(), before.1.len(), "one file in, one file out");
+    assert!(after != before.1);
+}
