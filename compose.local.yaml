@@ -1,0 +1,19 @@
+# Your own RFWT on this machine, for engagements where the team may not
+# deploy a shared server (docs/deployment.md, "Plug and play").
+#
+#   docker compose -f compose.local.yaml up
+#
+# The first start prints a one-time setup code; open http://127.0.0.1:3000
+# and enter it. Work moves between people as handoff files, never over the
+# network: keep the port on 127.0.0.1.
+services:
+  rfwt:
+    image: ghcr.io/faintdono/rfwt:${RFWT_VERSION:-latest}
+    build: .
+    command: ["local", "/data", "--container"]
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - rfwt-local:/data
+volumes:
+  rfwt-local:

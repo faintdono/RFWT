@@ -1,7 +1,7 @@
 # System design: fast, small, online and offline
 
-Status: proposal, 2026-12-29. Phase 1 (section 8) is built; its results are
-in section 6. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
+Status: proposal, 2026-12-29. Phases 1 and 2 (section 8) are built; results
+are in sections 6 and 6.1. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
 what to change, in order.
 
 Related: [PRODUCT.md](../PRODUCT.md), [roadmap.md](roadmap.md),
@@ -227,14 +227,15 @@ Further:
    a binary:
 
    ```sh
-   docker run --rm -p 127.0.0.1:3000:3000 -v "$PWD/rfwt-data:/data" rfwt local
+   docker run --rm -p 127.0.0.1:3000:3000 -v "$PWD/rfwt-data:/data" rfwt local /data --container
    ```
 
-   `local` starts the image as a local workspace instead of a team server.
+   `local /data --container` starts the image as a local workspace instead
+   of a team server.
    Inside a container the program cannot tell who is connecting, so the
    loopback rule is kept by the port mapping: the documented command and the
    compose file publish the port on `127.0.0.1` only, and the first-run page
-   warns when a request arrives from another address. A terminal is not
+   needs a one-time setup code printed where RFWT was started. A terminal is not
    available in this case, which is one more reason for the first-run page
    below.
 
@@ -432,6 +433,27 @@ image job on GitHub (they run on tags only); the on-disk site path with
 `cargo leptos build --precompress` (the server side of it was checked with
 hand-made `.br` files).
 
+### 6.1 Phase 2 as built
+
+- `rfwt-server local [<dir>]` opens a workspace and creates it if needed;
+  a bare `rfwt-server` does the same when a folder `rfwt-data` sits next to
+  the program. Without that folder a bare start is a server, as before.
+- A workspace with no account shows a first-run page: *Open a handoff file*
+  or *Start a new workspace*. The pages are plain HTML with no scripts, need
+  the one-time setup code, and close for good once an account exists.
+  `init` and `open` keep their terminal prompts.
+- The handoff on that page is still today's: passphrase and fingerprint
+  check. The one-code flow of section 4.5 is phase 3.
+- Docker: `local /data --container`, and `compose.local.yaml`.
+- macOS: a release job builds both processor types. It has not run on
+  GitHub yet, and the binaries are unsigned.
+- Checked: unit and integration tests for the whole first-run flow; a real
+  run from a portable folder in Chrome (first-run page, account, sign-in);
+  the image started as a local workspace.
+- Not checked: FAT and exFAT sticks; Firefox and Safari; Windows; the macOS
+  job; the lost-device decision in section 7 is still open, and the page
+  only tells the person to use an encrypted disk.
+
 ## 7. Trade-offs and open questions
 
 | Decision | Chosen | Cost |
@@ -465,7 +487,7 @@ Open, for the maintainers:
 | Phase | Content | Effort | Goal served |
 |---|---|---|---|
 | 1 (built) | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
-| 2 | 4.4 portable layout, first run in the browser, macOS binaries | 1 to 2 weeks | Plug and play |
+| 2 (built) | 4.4 portable layout, first run in the browser, local Docker, macOS binaries | 1 to 2 weeks | Plug and play |
 | 3 | 4.5 handoff: one code then keys, drop to import, new files only, streaming, changes view | 1 to 2 weeks | Offline handoff |
 | 4 | 4.3 single writer, FTS5 search, live marker | 1 week | Speed |
 | 5 | 4.6 WASM size, if still needed | Open | Speed |

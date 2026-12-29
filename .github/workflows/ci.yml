@@ -179,11 +179,60 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # Single-file macOS binaries (site embedded), for both processor types,
+  # built for version tags and on demand. They are not signed: see
+  # docs/deployment.md for what macOS asks the first time.
+  macos:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: wasm32-unknown-unknown,aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-leptos@0.3.14
+      # Site files only: the next step builds the server with them embedded.
+      - run: cargo leptos build --release --frontend-only
+        env:
+          # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
+          RUSTFLAGS: ""
+      - name: Build binaries with the site embedded
+        env:
+          LEPTOS_OUTPUT_NAME: rfwt
+          RFWT_EMBED_SITE: target/site
+          RUSTFLAGS: ""
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build -p rfwt-server --release --locked --target "$target"
+          done
+      - name: Smoke test and checksum
+        run: |
+          # The runner's own processor type runs its binary.
+          bin="target/$(rustc -vV | sed -n 's/^host: //p')/release/rfwt-server"
+          "$bin" --help
+          "$bin" init "$RUNNER_TEMP/ws"
+          test -f "$RUNNER_TEMP/ws/workspace.toml"
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cp "target/$target/release/rfwt-server" "dist/rfwt-server-$target"
+            (cd dist && shasum -a 256 "rfwt-server-$target" > "rfwt-server-$target.sha256")
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rfwt-server-apple-darwin
+          path: dist/
+          if-no-files-found: error
+
   # A version tag collects the binaries and checksums into a draft release.
   # It stays a draft until someone publishes it by hand.
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, windows, local-binaries, audit]
+    needs: [build, windows, local-binaries, macos, audit]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -210,6 +259,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker compose config --quiet
+      - run: docker compose -f compose.local.yaml config --quiet
       - name: Log in to GHCR
         run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
         env:
@@ -246,6 +296,13 @@ jobs:
           # The image has no shell: check the user and the database from outside.
           test "$(docker inspect --format '{{.Config.User}}' rfwt)" = 10001:10001
           docker cp rfwt:/data/rfwt.db rfwt.db && test -s rfwt.db && rm rfwt.db
+          # The same image as one person's local workspace: first-run page and code.
+          docker run --detach --name rfwt-local --publish 127.0.0.1:3001:3000 \
+            rfwt:ci local /data --container
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors \
+            http://127.0.0.1:3001/setup | grep -q 'Set up this RFWT'
+          docker logs rfwt-local 2>&1 | grep -q 'Setup code: '
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:3001/)" = 303
           # Size budget (docs/system-design.md): fail when the image grows past it.
           size="$(docker image inspect rfwt:ci --format '{{.Size}}')"
           echo "image size: $size bytes"

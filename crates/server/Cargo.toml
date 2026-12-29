@@ -16,6 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 sqlx.workspace = true
+# The one-time setup code of a local workspace (already in the tree through rfwt-app).
+getrandom.workspace = true
 # Hidden password and passphrase prompts on Linux, macOS and Windows consoles.
 rpassword = "7.5.5"
 # Embedded site files are stored brotli-compressed; this reads them back for

@@ -1418,3 +1418,305 @@ async fn assets_are_listed_and_created_over_the_api_and_deleted_with_the_engagem
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// A local workspace with no account yet, as `rfwt-server local` starts it:
+/// its own folder, an empty database and the first-run pages.
+async fn start_unset(
+    dir: &Path,
+) -> (
+    Router,
+    SqlitePool,
+    std::sync::Arc<rfwt_server::setup::Setup>,
+) {
+    use rfwt_server::workspace::{Mode, Workspace};
+    let ws = Workspace::init(&dir.join("rfwt-data"), Mode::Hub, 3000).unwrap();
+    let pool = rfwt_app::backend::connect_file(&ws.database_file())
+        .await
+        .unwrap();
+    let app = AppState {
+        pool: pool.clone(),
+        files_dir: ws.files_dir(),
+    };
+    let setup = rfwt_server::setup::Setup::new(ws).unwrap();
+    (
+        rfwt_server::router_with_setup(options(), app, Some(setup.clone())),
+        pool,
+        setup,
+    )
+}
+
+fn form_post(uri: &str, body: String) -> Request<Body> {
+    Request::post(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn user_count(pool: &SqlitePool) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    n
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_new_local_workspace_is_set_up_in_the_browser() {
+    let _serial = serial();
+    let dir = TempDir::new("setup");
+    let (router, pool, setup) = start_unset(dir.path()).await;
+    let code = setup.code();
+
+    // Until an account exists, every page leads to the first-run page.
+    for uri in ["/", "/login", "/engagements", "/api/v1/engagements"] {
+        let r = send(&router, get(uri, None)).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{uri}");
+        assert_eq!(r.headers()[header::LOCATION], "/setup", "{uri}");
+    }
+    let r = send(&router, get("/setup", None)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        csp.contains("default-src 'none'") && !csp.contains("script"),
+        "{csp}"
+    );
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_string(r).await;
+    assert!(html.contains("Set up this RFWT"));
+    assert!(html.contains("rfwt-data"), "says where the data is kept");
+    // The code is never part of the page unless the visitor brought it.
+    assert!(!html.contains(&code));
+
+    let account = |code: &str, password: &str, repeat: &str| {
+        form_post(
+            "/setup/account",
+            format!("code={code}&username={ADMIN}&password={password}&repeat={repeat}"),
+        )
+    };
+    // Without the code shown where RFWT was started, nothing is created.
+    let r = send(&router, account("AAAAA-AAAAA", PASSWORD, PASSWORD)).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body_string(r).await.contains("setup code is not right"));
+    let r = send(&router, account("", PASSWORD, PASSWORD)).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let r = send(&router, account(&code, PASSWORD, "something-else-entirely")).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let r = send(&router, account(&code, "short", "short")).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(user_count(&pool).await, 0);
+
+    let r = send(&router, account(&code, PASSWORD, PASSWORD)).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+    assert_eq!(user_count(&pool).await, 1);
+
+    // Setup is over: its pages are closed, the code is worth nothing, and the
+    // new account signs in.
+    let r = send(&router, get("/setup", None)).await;
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+    let r = send(
+        &router,
+        form_post(
+            "/setup/account",
+            format!("code={code}&username=second&password={PASSWORD}&repeat={PASSWORD}"),
+        ),
+    )
+    .await;
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+    assert_eq!(user_count(&pool).await, 1);
+    assert_eq!(
+        send(&router, get("/login", None)).await.status(),
+        StatusCode::OK
+    );
+    sign_in(&router).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_server_has_no_first_run_page() {
+    let _serial = serial();
+    let dir = TempDir::new("no-setup");
+    let (router, pool, _) = start(dir.path()).await;
+    let before = user_count(&pool).await;
+    let r = send(&router, get("/setup", None)).await;
+    assert!(!body_string(r).await.contains("Set up this RFWT"));
+    let r = send(
+        &router,
+        form_post(
+            "/setup/account",
+            format!("code=&username=intruder&password={PASSWORD}&repeat={PASSWORD}"),
+        ),
+    )
+    .await;
+    assert!(!r.status().is_success() && !r.status().is_redirection());
+    assert_eq!(user_count(&pool).await, before);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_handoff_file_opened_in_the_browser_becomes_a_field_copy() {
+    use rfwt_app::backend::package::{KdfParams, Kind, collect};
+    use rfwt_server::workspace::{Mode, Workspace};
+
+    const PASS: &str = "offline handoff 1";
+    const FAST: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let _serial = serial();
+    let hub_dir = TempDir::new("setup-hub");
+    let field_dir = TempDir::new("setup-field");
+    let (_, hub, engagement) = start(hub_dir.path()).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&hub)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess'",
+    )
+    .bind(engagement)
+    .execute(&hub)
+    .await
+    .unwrap();
+    let issue = collect::make(
+        &hub,
+        &hub_dir.path().join("files"),
+        engagement,
+        Kind::Issue,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+    let pm_fingerprint = rfwt_app::backend::package::open(&issue.file, PASS)
+        .unwrap()
+        .manifest
+        .signer
+        .instance_id;
+
+    let (router, pool, setup) = start_unset(field_dir.path()).await;
+    let code = setup.code();
+    let upload = |code: &str, passphrase: &str, file: &[u8]| {
+        let (content_type, body) = multipart(&[("code", code), ("passphrase", passphrase)], file);
+        Request::post("/setup/handoff")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let confirm = |fields: &str| form_post("/setup/handoff/confirm", fields.to_owned());
+
+    // Refusals say why and import nothing.
+    let r = send(&router, upload("AAAAA-AAAAA", PASS, &issue.file)).await;
+    assert!(body_string(r).await.contains("setup code is not right"));
+    let r = send(&router, upload(&code, "not the passphrase", &issue.file)).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body_string(r).await.contains("Wrong passphrase"));
+    let r = send(&router, upload(&code, PASS, b"not a package at all")).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    // Confirming with nothing opened leads back to the start.
+    let r = send(
+        &router,
+        confirm(&format!(
+            "code={code}&confirmed=yes&username=tess&password={PASSWORD}&repeat={PASSWORD}"
+        )),
+    )
+    .await;
+    assert!(
+        body_string(r)
+            .await
+            .contains("Choose the handoff file again")
+    );
+    assert_eq!(user_count(&pool).await, 0);
+
+    // The opened file shows who signed it and who may use it.
+    let r = send(&router, upload(&code, PASS, &issue.file)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let html = body_string(r).await;
+    assert!(html.contains("Check the handoff"));
+    assert!(
+        html.contains(&pm_fingerprint[..4]),
+        "shows the PM's fingerprint"
+    );
+    assert!(html.contains("<option value=\"tess\">"));
+    assert_eq!(user_count(&pool).await, 0, "nothing is imported yet");
+
+    // The fingerprint must be confirmed, and the password must be usable,
+    // before anything is imported.
+    let r = send(
+        &router,
+        confirm(&format!(
+            "code={code}&username=tess&password={PASSWORD}&repeat={PASSWORD}"
+        )),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let r = send(
+        &router,
+        confirm(&format!(
+            "code={code}&confirmed=yes&username=tess&password=short&repeat=short"
+        )),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let r = send(
+        &router,
+        confirm(&format!(
+            "code=AAAAA-AAAAA&confirmed=yes&username=tess&password={PASSWORD}&repeat={PASSWORD}"
+        )),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(user_count(&pool).await, 0);
+
+    let r = send(
+        &router,
+        confirm(&format!(
+            "code={code}&confirmed=yes&username=tess&password={PASSWORD}&repeat={PASSWORD}"
+        )),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+
+    // The workspace is now tess's field copy of that engagement.
+    let (managed_by,): (Option<String>,) =
+        sqlx::query_as("SELECT managed_by FROM engagements LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(managed_by.as_deref(), Some(pm_fingerprint.as_str()));
+    let (usable,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM users WHERE username = 'tess' AND disabled = 0
+         AND password_hash LIKE '$argon2%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(usable, 1);
+    let ws = Workspace::load(&field_dir.path().join("rfwt-data")).unwrap();
+    assert_eq!(ws.mode, Mode::Field);
+    let r = send(&router, get("/setup", None)).await;
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+    let r = send(
+        &router,
+        form_post(Login::PATH, format!("username=tess&password={PASSWORD}")),
+    )
+    .await;
+    assert!(r.status().is_success() || r.status().is_redirection());
+    assert!(
+        r.headers().get_all(header::SET_COOKIE).iter().any(|c| c
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=")
+            && !c.to_str().unwrap().contains("Max-Age=0")),
+        "tess can sign in"
+    );
+}
