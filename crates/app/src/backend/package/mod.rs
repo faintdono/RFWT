@@ -804,9 +804,39 @@ pub struct Opened {
     pub id: String,
     pub manifest: Manifest,
     pub contents: Contents,
-    /// How the file was locked. A handoff file opened with its code is
-    /// thereby known to come from whoever gave out the code.
+    /// How the file was locked.
     pub locked: crypto::Mode,
+    /// The string that opened it was a generated handoff code, exactly as
+    /// RFWT writes one. A chosen passphrase never is (making a package
+    /// refuses passphrases of that shape), so this cannot be set by the
+    /// sender of a passphrase package.
+    pub opened_with_code: bool,
+}
+
+impl Opened {
+    /// The one-code handoff this file starts, if it is one: opened with a
+    /// generated code, and carrying both the secret and the person it is
+    /// for. Only then does the code stand in for a fingerprint check.
+    pub fn handoff(&self) -> Option<(&str, &str)> {
+        let pairing = self.manifest.pairing.as_ref()?;
+        match (self.opened_with_code, &pairing.secret, &pairing.for_user) {
+            (true, Some(secret), Some(for_user)) => Some((secret, for_user)),
+            _ => None,
+        }
+    }
+}
+
+/// Opens a file with what a person typed: a handoff code in any spelling
+/// (case, spaces, dashes), or a passphrase exactly as typed.
+pub fn open_typed(file: &[u8], typed: &str) -> Result<Opened, PackageError> {
+    match pairing::canonical_code(typed) {
+        Some(code) if code != typed => match open(file, &code) {
+            // Shaped like a code but not one: it may be a passphrase.
+            Err(PackageError::WrongPassphraseOrDamaged) => open(file, typed),
+            other => other,
+        },
+        _ => open(file, typed),
+    }
 }
 
 /// Decrypts and fully verifies a package file. Nothing is trusted until this
@@ -817,11 +847,13 @@ pub fn open(file: &[u8], passphrase: &str) -> Result<Opened, PackageError> {
 
 /// [`open`], for either way a file can be locked.
 pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError> {
-    let (plaintext, locked) = match unlock {
-        Unlock::Passphrase(passphrase) => {
-            (crypto::decrypt(file, passphrase)?, crypto::Mode::Passphrase)
-        }
-        Unlock::Key(key) => (crypto::open_sealed(file, key)?, crypto::Mode::Key),
+    let (plaintext, locked, opened_with_code) = match unlock {
+        Unlock::Passphrase(passphrase) => (
+            crypto::decrypt(file, passphrase)?,
+            crypto::Mode::Passphrase,
+            pairing::canonical_code(passphrase).as_deref() == Some(passphrase),
+        ),
+        Unlock::Key(key) => (crypto::open_sealed(file, key)?, crypto::Mode::Key, false),
     };
     let mut entries: BTreeMap<String, Vec<u8>> = archive::read(&plaintext)?.into_iter().collect();
 
@@ -949,6 +981,7 @@ pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError
         manifest,
         contents,
         locked,
+        opened_with_code,
     })
 }
 

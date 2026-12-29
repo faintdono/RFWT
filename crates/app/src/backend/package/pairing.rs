@@ -98,9 +98,13 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Unanswered handoff files kept open per person. Downloading again (a
+/// double click, a retry) must not invalidate a file already sent.
+const OPEN_HANDOFFS: i64 = 5;
+
 /// PM's RFWT: starts a handoff to `user_id` and returns what the handoff
-/// file's manifest must carry. A person has one open handoff per engagement:
-/// starting again replaces one that was never answered.
+/// file's manifest must carry. Earlier unanswered handoffs to the same
+/// person stay valid, up to the newest few.
 pub async fn start(
     conn: &mut SqliteConnection,
     engagement_id: i64,
@@ -108,20 +112,24 @@ pub async fn start(
     username: &str,
 ) -> Result<Pairing, PackageError> {
     let secret = new_secret()?;
-    sqlx::query(
-        "DELETE FROM handoff_pairings
-         WHERE engagement_id = ? AND user_id = ? AND peer_instance_id IS NULL",
-    )
-    .bind(engagement_id)
-    .bind(user_id)
-    .execute(&mut *conn)
-    .await?;
     sqlx::query("INSERT INTO handoff_pairings (engagement_id, user_id, secret) VALUES (?, ?, ?)")
         .bind(engagement_id)
         .bind(user_id)
         .bind(&secret)
         .execute(&mut *conn)
         .await?;
+    sqlx::query(
+        "DELETE FROM handoff_pairings
+         WHERE engagement_id = ?1 AND user_id = ?2 AND peer_instance_id IS NULL
+           AND id NOT IN (SELECT id FROM handoff_pairings
+                          WHERE engagement_id = ?1 AND user_id = ?2 AND peer_instance_id IS NULL
+                          ORDER BY id DESC LIMIT ?3)",
+    )
+    .bind(engagement_id)
+    .bind(user_id)
+    .bind(OPEN_HANDOFFS)
+    .execute(&mut *conn)
+    .await?;
     Ok(Pairing {
         secret: Some(secret),
         for_user: Some(username.to_owned()),
@@ -129,19 +137,15 @@ pub async fn start(
     })
 }
 
-/// Field copy: keeps the secret from the PM's file, for the proofs its
-/// returns carry.
+/// Field copy: keeps the secret from the PM's handoff file, for the proofs
+/// its returns carry. Does nothing unless the file is a one-code handoff
+/// (see [`Opened::handoff`]).
 pub async fn remember(
     conn: &mut SqliteConnection,
     engagement_id: i64,
     pkg: &Opened,
 ) -> Result<(), PackageError> {
-    let Some(secret) = pkg
-        .manifest
-        .pairing
-        .as_ref()
-        .and_then(|p| p.secret.as_ref())
-    else {
+    let Some((secret, _)) = pkg.handoff() else {
         return Ok(());
     };
     sqlx::query("DELETE FROM handoff_pairings WHERE engagement_id = ? AND user_id IS NULL")
@@ -205,16 +209,53 @@ pub async fn accept(
     .await?;
     for (id, secret, peer) in open {
         let expected = proof(&secret, &signer.public_key, &pkg.manifest.engagement_uuid);
-        if same(&expected, given) {
-            if peer.is_none() {
-                sqlx::query("UPDATE handoff_pairings SET peer_instance_id = ? WHERE id = ?")
-                    .bind(&signer.instance_id)
-                    .bind(id)
-                    .execute(&mut *conn)
-                    .await?;
-            }
-            return Ok(true);
+        if !same(&expected, given) {
+            continue;
         }
+        if peer.is_none() {
+            // First answer to this handoff: bind it, and say so in the
+            // record, because no person compared a fingerprint.
+            let (username, earlier): (String, Option<String>) = sqlx::query_as(
+                "SELECT u.username,
+                        (SELECT o.peer_instance_id FROM handoff_pairings o
+                         WHERE o.engagement_id = h.engagement_id AND o.user_id = h.user_id
+                           AND o.peer_instance_id IS NOT NULL AND o.peer_instance_id <> ?1
+                         ORDER BY o.id DESC LIMIT 1)
+                 FROM handoff_pairings h JOIN users u ON u.id = h.user_id WHERE h.id = ?2",
+            )
+            .bind(&signer.instance_id)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+            sqlx::query("UPDATE handoff_pairings SET peer_instance_id = ? WHERE id = ?")
+                .bind(&signer.instance_id)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+            let summary = match earlier {
+                Some(old) => format!(
+                    "Accepted RFWT {} as {username}'s field copy by its handoff proof (no \
+                     fingerprint check). It replaces {old}: updates for {username} now go to \
+                     the new copy",
+                    signer.instance_id
+                ),
+                None => format!(
+                    "Accepted RFWT {} as {username}'s field copy by its handoff proof (no \
+                     fingerprint check)",
+                    signer.instance_id
+                ),
+            };
+            crate::backend::activity::append(
+                conn,
+                engagement_id,
+                None,
+                "RFWT",
+                "handoff.paired",
+                &summary,
+            )
+            .await?;
+        }
+        return Ok(true);
     }
     Ok(false)
 }

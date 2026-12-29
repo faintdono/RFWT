@@ -2507,3 +2507,306 @@ async fn a_return_without_the_handoff_secret_still_needs_a_fingerprint() {
         Err(PackageError::Invalid(_))
     ));
 }
+
+#[tokio::test]
+async fn only_a_generated_code_stands_in_for_a_fingerprint() {
+    use collect::{Lock, collect, make_for};
+    use import::import_issue;
+
+    let hub_dir = TempDir::new("m1-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+
+    // A chosen passphrase may not look like a code, and a handoff may not be
+    // locked with anything but a code.
+    let shaped = "ABCD-EFGH-JKMN-PQRS";
+    assert!(pairing::canonical_code(shaped).is_some());
+    for passphrase in [shaped, "abcdefghjkmnpqrs"] {
+        assert!(matches!(
+            make(&hub, &hub_dir.0, hub_eid, Kind::Issue, passphrase, FAST).await,
+            Err(PackageError::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        make_for(
+            &hub,
+            &hub_dir.0,
+            hub_eid,
+            Kind::Issue,
+            Lock::Handoff {
+                code: PASS,
+                params: FAST,
+                user_id: 2
+            }
+        )
+        .await,
+        Err(PackageError::Invalid(_))
+    ));
+
+    // An attacker who knows a PM's chosen passphrase makes their own file
+    // for the same engagement, adds a pairing block, and swaps it in.
+    let contents = collect(&hub, &hub_dir.0, hub_eid, Kind::Issue)
+        .await
+        .unwrap();
+    let attacker = SigningKey::from_bytes(&[9u8; 32]);
+    let random = Randomness::fresh().unwrap();
+    let forged = build_sealed(
+        &contents,
+        Header {
+            kind: Kind::Issue,
+            seq: 1,
+            parent_id: None,
+            created_at: "2099-01-01T00:00:00Z".into(),
+            schema_version: 1,
+        },
+        &attacker,
+        Seal::Passphrase {
+            passphrase: PASS,
+            params: FAST,
+            random: &random,
+        },
+        Some(Pairing {
+            secret: Some(pairing::new_secret().unwrap()),
+            for_user: Some("tess".into()),
+            proof: None,
+        }),
+    );
+    // The file builds and opens: its content is the attacker's to sign.
+    let forged = forged.unwrap();
+    {
+        let opened = open(&forged.file, PASS).unwrap();
+        assert!(!opened.opened_with_code);
+        assert!(opened.handoff().is_none());
+        let field_dir = TempDir::new("m1-field");
+        let field = empty_instance().await;
+        let done = import_issue(&field, &field_dir.0, &opened, "tess", false)
+            .await
+            .unwrap();
+        // The attacker's key is pinned but NOT confirmed, nothing says "code".
+        assert_eq!(
+            one(
+                &field,
+                "SELECT COUNT(*) FROM peers WHERE confirmed_at IS NOT NULL AND ?1 = ?1",
+                0
+            )
+            .await,
+            0
+        );
+        assert!(
+            text(
+                &field,
+                "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'package.imported'",
+                done.engagement_id
+            )
+            .await
+            .unwrap()
+            .contains("fingerprint NOT confirmed")
+        );
+        assert_eq!(
+            one(
+                &field,
+                "SELECT COUNT(*) FROM handoff_pairings WHERE ?1 = ?1",
+                0
+            )
+            .await,
+            0
+        );
+        // And this copy will not encrypt its work to that unconfirmed key.
+        match make_for(
+            &field,
+            &field_dir.0,
+            done.engagement_id,
+            Kind::Return,
+            Lock::Manager,
+        )
+        .await
+        {
+            Err(PackageError::Invalid(msg)) => assert_eq!(msg, collect::MSG_UNCONFIRMED_PM),
+            other => panic!("expected a refusal, got {:?}", other.map(|b| b.id)),
+        }
+        // A passphrase return still works there.
+        make(
+            &field,
+            &field_dir.0,
+            done.engagement_id,
+            Kind::Return,
+            PASS,
+            FAST,
+        )
+        .await
+        .unwrap();
+    }
+
+    // A secret without a named person is not a handoff either.
+    let code = pairing::new_code().unwrap();
+    let real = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Handoff {
+            code: &code,
+            params: FAST,
+            user_id: 2,
+        },
+    )
+    .await
+    .unwrap();
+    let mut opened = open(&real.file, &code).unwrap();
+    assert!(opened.handoff().is_some());
+    opened.manifest.pairing.as_mut().unwrap().for_user = None;
+    assert!(opened.handoff().is_none());
+}
+
+#[test]
+fn typed_codes_and_code_shaped_passphrases_both_open() {
+    let random = Randomness::fresh().unwrap();
+    let key = SigningKey::from_bytes(&[5u8; 32]);
+    let header = || Header {
+        kind: Kind::Issue,
+        seq: 1,
+        parent_id: None,
+        created_at: "2099-01-01T00:00:00Z".into(),
+        schema_version: 1,
+    };
+    // A package made before this rule existed, with a passphrase that
+    // happens to have the shape of a code, opens as typed.
+    let old = build(
+        &golden_contents(),
+        header(),
+        &key,
+        "testtesttesttest",
+        FAST,
+        &random,
+    )
+    .unwrap();
+    let opened = open_typed(&old.file, "testtesttesttest").unwrap();
+    assert!(!opened.opened_with_code);
+    // A real code opens however it is typed, and counts as a code.
+    let code = pairing::new_code().unwrap();
+    let new = build(&golden_contents(), header(), &key, &code, FAST, &random).unwrap();
+    let typed = code.to_lowercase().replace('-', "  ");
+    assert!(open_typed(&new.file, &typed).unwrap().opened_with_code);
+    assert!(open_typed(&new.file, &code).unwrap().opened_with_code);
+    assert_eq!(
+        open_typed(&new.file, "AAAA-AAAA-AAAA-AAAA").unwrap_err(),
+        PackageError::WrongPassphraseOrDamaged
+    );
+}
+
+#[tokio::test]
+async fn a_second_download_keeps_the_first_file_valid_and_pairing_is_recorded() {
+    use collect::{Lock, make_for};
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("l4-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let handoff = |code: String| {
+        let (hub, dir) = (hub.clone(), hub_dir.0.clone());
+        async move {
+            make_for(
+                &hub,
+                &dir,
+                hub_eid,
+                Kind::Issue,
+                Lock::Handoff {
+                    code: &code,
+                    params: FAST,
+                    user_id: 2,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let code = pairing::new_code().unwrap();
+    let first = handoff(code.clone()).await;
+    let _second = handoff(code.clone()).await;
+
+    // Tess set up from the first file; the PM clicked again afterwards.
+    let field_dir = TempDir::new("l4-field");
+    let field = empty_instance().await;
+    let done = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&first.file, &code).unwrap(),
+        "tess",
+        false,
+    )
+    .await
+    .unwrap();
+    let ret = make_for(
+        &field,
+        &field_dir.0,
+        done.engagement_id,
+        Kind::Return,
+        Lock::Manager,
+    )
+    .await
+    .unwrap();
+    let opened = open_with(&ret.file, Unlock::Key(&key_of(&hub).await)).unwrap();
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    // The record says the sender was accepted by proof, not by a person.
+    let note = text(
+        &hub,
+        "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'handoff.paired'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert!(
+        note.contains("tess") && note.contains("no fingerprint check"),
+        "{note}"
+    );
+
+    // Unanswered handoffs are kept, but not without limit.
+    for _ in 0..8 {
+        handoff(pairing::new_code().unwrap()).await;
+    }
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM handoff_pairings WHERE engagement_id = ?
+             AND peer_instance_id IS NULL",
+            hub_eid
+        )
+        .await,
+        5
+    );
+
+    // A handoff file for someone else does not rebind this copy.
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('bob', 'Bob', 'x')",
+    )
+    .execute(&hub)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, 3, 'pentester')")
+        .bind(hub_eid)
+        .execute(&hub)
+        .await
+        .unwrap();
+    let bobs_code = pairing::new_code().unwrap();
+    let for_bob = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Handoff {
+            code: &bobs_code,
+            params: FAST,
+            user_id: 3,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        apply(
+            &field,
+            &field_dir.0,
+            &open(&for_bob.file, &bobs_code).unwrap(),
+            false
+        )
+        .await,
+        Err(PackageError::Rejected(_))
+    ));
+}

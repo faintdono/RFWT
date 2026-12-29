@@ -268,6 +268,14 @@ fn package_message(code: &str) -> Option<&'static str> {
         "person" => Some(
             "That person has not sent a return yet. Hand the engagement off to them with a code first.",
         ),
+        "unconfirmed" => Some(
+            "This copy never confirmed that its engagement file came from the PM, so it does not \
+             encrypt returns to that file's key. Open \"Use a passphrase instead\", and compare \
+             fingerprints with the PM.",
+        ),
+        "passphrase-shape" => {
+            Some("That passphrase has the shape of a handoff code. Choose a different one.")
+        }
         "short" => Some("Use a passphrase of at least 12 characters."),
         "mismatch" => Some("The passphrases do not match."),
         "no-pentester" => Some("Add a pentester to the team first: the package is opened as them."),
@@ -434,6 +442,22 @@ fn OfflineHandoff(
                                         "Final return: testing is finished. This copy becomes read-only."
                                     </span>
                                 </label>
+                                <details class="mb-3">
+                                    <summary>"Use a passphrase instead"</summary>
+                                    <p class="muted my-2">
+                                        "Only needed if this copy was created without confirming the PM. Give the passphrase to the PM separately from the file."
+                                    </p>
+                                    <div class="form-grid">
+                                        <div class="field">
+                                            <label for="handoff-pass">"Passphrase"</label>
+                                            <input id="handoff-pass" name="passphrase" type="password" minlength="12" autocomplete="new-password"/>
+                                        </div>
+                                        <div class="field">
+                                            <label for="handoff-repeat">"Repeat passphrase"</label>
+                                            <input id="handoff-repeat" name="repeat" type="password" minlength="12" autocomplete="new-password"/>
+                                        </div>
+                                    </div>
+                                </details>
                                 <div class="form-actions">
                                     <button class="btn primary" type="submit">"Download my return"</button>
                                 </div>

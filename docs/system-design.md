@@ -488,6 +488,17 @@ refusals (wrong person, no secret, made-up proof, secret reused by a second
 copy); the same loop through the web routes; and a run between two real
 instances with nothing typed after the code.
 
+An independent security review of this change found no critical or high
+issue and two medium ones, both fixed before merge: a file opened with a
+chosen passphrase could claim to be a code handoff and skip the fingerprint
+check (now only a generated code counts, and a chosen passphrase may not
+have a code's shape), and a field copy with an unconfirmed PM key encrypted
+its returns to that key (now refused; a passphrase is used instead). Lower
+findings fixed with them: code-shaped passphrases of older packages open as
+typed, acceptance by proof is written to the activity log, a handoff file
+for another person does not rebind a copy, and downloading a handoff file
+twice keeps the first one valid.
+
 Not built yet from section 4.5: sending only new files, streaming large
 packages, the "changes since the last return" page, dropping a file anywhere
 on the page, and handoff buttons on the engagement overview.

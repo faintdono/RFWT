@@ -136,7 +136,18 @@ afterwards:
 
 ## Passphrases and fingerprints
 
-The one-code handoff replaces both, but they still work:
+The one-code handoff replaces both, but they still work. Only a code that
+RFWT generated stands in for a fingerprint check: a file opened with a chosen
+passphrase is never trusted that way, whatever it contains, and RFWT refuses
+to lock a file with a passphrase that has the shape of a code.
+
+- A field copy created without confirming the PM (for example with
+  `init --from` and no terminal) does not encrypt returns to the PM's key.
+  Its Team page says so; use *Use a passphrase instead* and compare
+  fingerprints with the PM.
+- When the PM's RFWT accepts a field copy by its handoff proof, the
+  activity log records it, and records when a person's field copy is
+  replaced by a new one.
 
 - A file from an RFWT this one has not seen, with no handoff behind it, is
   not imported until you confirm its fingerprint. The Team page shows the
@@ -191,8 +202,13 @@ What packages do not protect against:
   pentester's return arrives first. Give the code by voice or in person,
   never in the same message as the file.
 - A stolen workspace. Files sent to an RFWT are only as safe as its
-  workspace folder, which holds the key that opens them. Keep it on an
+  workspace folder, which holds the key that opens them, including every
+  file sent to it earlier (there is no forward secrecy). Keep it on an
   encrypted disk.
+- Who sends a key-encrypted file. Encryption to a key hides the content and
+  nothing more: anyone who knows an RFWT's public key can make a file that
+  opens there. Who made it is proved by its signature, the pinned key and
+  the handoff proof, which are checked after opening.
 - A compromised machine on either side, or someone with the PM's database
   and signing key, which live in the workspace folder.
 - Deleted data recovered from disk. Use full-disk encryption; `wipe` is a

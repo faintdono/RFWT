@@ -1877,7 +1877,9 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     .await;
     let html = body_string(page).await;
     assert!(html.contains("Download my return"));
-    assert!(!html.contains("Repeat passphrase"));
+    // A passphrase is offered only as a folded-away alternative.
+    assert!(html.contains("Use a passphrase instead"));
+    assert!(!html.contains("name=\"passphrase\" type=\"password\" required"));
     let r = send(
         &field,
         Request::post(format!("/engagements/{field_engagement}/package"))

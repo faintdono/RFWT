@@ -738,6 +738,14 @@ async fn make_package(
     }
     let built = match package::collect::make_for(&app.pool, &app.files_dir, id, kind, lock).await {
         Ok(b) => b,
+        Err(PackageError::Invalid(msg)) if msg == package::collect::MSG_UNCONFIRMED_PM => {
+            return back("unconfirmed");
+        }
+        // A chosen passphrase must not look like a handoff code.
+        Err(PackageError::Invalid(msg)) if !for_person && !field_copy => {
+            eprintln!("{} package for engagement {id}: {msg}", kind.key());
+            return back("passphrase-shape");
+        }
         // For example: an update asked for a person who has not answered yet.
         Err(PackageError::Invalid(msg)) if for_person => {
             eprintln!("{} package for engagement {id}: {msg}", kind.key());
@@ -898,8 +906,7 @@ async fn import_package(
                 return back("needs-passphrase");
             }
             // A handoff code is accepted however it was typed.
-            let passphrase = package::pairing::canonical_code(&passphrase).unwrap_or(passphrase);
-            package::open(&bytes, &passphrase)
+            package::open_typed(&bytes, &passphrase)
         }
         Err(e) => Err(e),
     };
