@@ -25,6 +25,11 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # Size budgets (docs/system-design.md, section 6). Measured on 2026-12-29:
+  # WASM 6.4 MB, server 63 MB, image 140 MB. Raise one only on purpose.
+  WASM_BUDGET_BYTES: "7000000"
+  BINARY_BUDGET_BYTES: "75000000"
+  IMAGE_BUDGET_BYTES: "160000000"
 
 # Third-party actions are pinned to commit SHAs (tag in the comment); Dependabot
 # keeps them current. A tool that holds client evidence should not run CI code
@@ -56,6 +61,14 @@ jobs:
         env:
           # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
           RUSTFLAGS: ""
+      - name: Size budgets
+        run: |
+          wasm="$(stat -c %s target/site/pkg/rfwt.wasm)"
+          bin="$(stat -c %s target/release/rfwt-server)"
+          echo "rfwt.wasm: $wasm bytes (budget $WASM_BUDGET_BYTES)"
+          echo "rfwt-server: $bin bytes (budget $BINARY_BUDGET_BYTES)"
+          test "$wasm" -le "$WASM_BUDGET_BYTES"
+          test "$bin" -le "$BINARY_BUDGET_BYTES"
 
   # Windows: tests on a Windows runner, then a standalone rfwt-server.exe (site
   # embedded, C runtime linked in) smoke-tested like the Linux binaries. Runs
@@ -82,7 +95,8 @@ jobs:
         run: "! git ls-files --eol | grep -E '^i/lf +w/crlf'"
       - run: cargo test -p rfwt-app --features ssr --locked
       - run: cargo test -p rfwt-server --locked
-      - run: cargo leptos build --release
+      # Site files only: the next step builds the server with them embedded.
+      - run: cargo leptos build --release --frontend-only
         env:
           # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
           RUSTFLAGS: ""
@@ -135,7 +149,8 @@ jobs:
         with:
           tool: cargo-leptos@0.3.14
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo leptos build --release
+      # Site files only: the next step builds the server with them embedded.
+      - run: cargo leptos build --release --frontend-only
         env:
           # Empty on purpose: overrides the dev-only flags in .cargo/config.toml.
           RUSTFLAGS: ""
@@ -220,8 +235,21 @@ jobs:
           for file in rfwt.js rfwt.wasm rfwt.css; do
             curl --fail --silent --show-error --output /dev/null "http://127.0.0.1:3000/pkg/$file"
           done
-          test "$(docker exec rfwt id -u)" = 10001
-          docker exec rfwt test -s /data/rfwt.db
+          # Compressed for browsers that accept it, and not sent again once cached.
+          curl --fail --silent --show-error --output /dev/null --dump-header headers.txt \
+            --header 'Accept-Encoding: br' http://127.0.0.1:3000/pkg/rfwt.wasm
+          grep -qi '^content-encoding: br' headers.txt
+          etag="$(grep -i '^etag:' headers.txt | cut -d' ' -f2 | tr -d '\r')"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            --header 'Accept-Encoding: br' --header "If-None-Match: $etag" \
+            http://127.0.0.1:3000/pkg/rfwt.wasm)" = 304
+          # The image has no shell: check the user and the database from outside.
+          test "$(docker inspect --format '{{.Config.User}}' rfwt)" = 10001:10001
+          docker cp rfwt:/data/rfwt.db rfwt.db && test -s rfwt.db && rm rfwt.db
+          # Size budget (docs/system-design.md): fail when the image grows past it.
+          size="$(docker image inspect rfwt:ci --format '{{.Size}}')"
+          echo "image size: $size bytes"
+          test "$size" -le "$IMAGE_BUDGET_BYTES"
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

@@ -25,16 +25,21 @@ COPY . .
 # same machine, so a rebuild only compiles what changed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo leptos build --release \
+    cargo leptos build --release --frontend-only \
     && LEPTOS_OUTPUT_NAME=rfwt RFWT_EMBED_SITE=target/site \
        cargo build -p rfwt-server --release --locked \
     && cp target/release/rfwt-server /usr/local/bin/rfwt-server
+# The data folder is made here because the final image has no shell.
+RUN install -d -o 10001 -g 10001 -m 700 /out/data
 
-FROM debian:trixie-slim
-RUN useradd --system --uid 10001 rfwt && install -d -o rfwt -g rfwt -m 700 /data
+# Final image: the C library and nothing else (no shell, no package manager),
+# so it weighs little more than the binary and has less to attack.
+FROM gcr.io/distroless/cc-debian13
+COPY --from=build --chown=10001:10001 /out/data /data
 COPY --from=build /usr/local/bin/rfwt-server /usr/local/bin/rfwt-server
 COPY --from=build /src/LICENSE /usr/share/doc/rfwt/LICENSE
-USER rfwt
+# Not root, and the same id as earlier images so existing volumes stay readable.
+USER 10001:10001
 WORKDIR /data
 ENV RFWT_DATABASE_URL=sqlite:///data/rfwt.db \
     RFWT_FILES_DIR=/data/files \

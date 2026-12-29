@@ -8,8 +8,17 @@ logins, and backups that are as protected as the live copy.
 ## Build
 
 ```sh
-cargo leptos build --release
+cargo leptos build --release --precompress
 ```
+
+`--precompress` writes a brotli and a gzip copy next to each static file. The
+server sends the compressed copy to browsers that accept it: `rfwt.wasm` is
+about 6.4 MB as built and about 1.5 MB compressed.
+
+The release profile optimises across crates and leaves out the symbol table
+(`lto = "thin"` and `strip` in `Cargo.toml`). The server is about 63 MB, less
+than half its earlier size; building it takes about 6 minutes on an 8-core
+laptop and needs about 3.5 GB of memory.
 
 This produces:
 
@@ -39,6 +48,11 @@ This pulls the image published for the latest release
 release tag such as `v0.1.0` to pin a version. To build the image from this
 checkout instead, add `--build`; the first build compiles everything and takes
 a long time, later builds on the same machine reuse the compiled dependencies.
+
+The image holds the server, the C library and nothing else: no shell and no
+package manager, so `docker exec … sh` does not work. Copy files out with
+`docker cp`, for example `docker cp <container>:/data/rfwt.db .` (stop the
+container first, or copy `rfwt.db-wal` as well, so the copy is complete).
 
 The database and screenshots live in the `rfwt-data` volume; back it up as
 described under Backups. The port is published on loopback only, so the TLS
