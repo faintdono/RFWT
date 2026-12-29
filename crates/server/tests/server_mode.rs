@@ -2023,3 +2023,237 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         "a daily return from a locked copy"
     );
 }
+
+// Finding preview and the sections of the finding page -------------------
+
+/// Calls the preview server function the way the browser does.
+async fn finding_preview(
+    router: &Router,
+    cookie: Option<&str>,
+    engagement: i64,
+    finding: i64,
+) -> (StatusCode, String) {
+    let mut request = Request::post(rfwt_app::finding_preview_api::GetFindingPreview::PATH)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ACCEPT, "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = send(
+        router,
+        request
+            .body(Body::from(format!("id={engagement}&finding_id={finding}")))
+            .unwrap(),
+    )
+    .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The preview beside the findings list is read by members only, and only
+/// for a finding of the engagement it is asked on.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn finding_preview_needs_membership_and_the_right_engagement() {
+    let _serial = serial();
+    let dir = TempDir::new("preview");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // A finding with a long description and one piece of text evidence that
+    // has a redacted copy.
+    let long = format!("zzfirst line\n{}zzlast line", "filler line\n".repeat(200));
+    let (own,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, target, description, created_by)
+         VALUES (?, 'zzpreview-own', 'high', 'host.example', ?, ?) RETURNING id",
+    )
+    .bind(engagement)
+    .bind(&long)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (evidence,): (i64,) = sqlx::query_as(
+        "INSERT INTO evidence (engagement_id, kind, title, body, body2, sha256, created_by)
+         VALUES (?, 'output', 'zzevidence', 'password=zzsecret', '', 'aa', ?) RETURNING id",
+    )
+    .bind(engagement)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence_links (evidence_id, finding_id, created_by) VALUES (?, ?, ?)",
+    )
+    .bind(evidence)
+    .bind(own)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence_redactions
+             (evidence_id, body, body2, original_sha256, redacted_sha256, spans, created_by)
+         VALUES (?, 'password=[redacted]', '', 'aa', 'bb', '[]', ?)",
+    )
+    .bind(evidence)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (foreign,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'zzpreview-other', 'high', ?) RETURNING id",
+    )
+    .bind(other)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Not signed in: nothing.
+    let (status, text) = finding_preview(&router, None, engagement, own).await;
+    assert!(!status.is_success(), "{status}");
+    assert!(!text.contains("zzpreview-own"), "{text}");
+
+    let cookie = sign_in(&router).await;
+    let (status, text) = finding_preview(&router, Some(&cookie), engagement, own).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(preview["title"], "zzpreview-own");
+    assert_eq!(preview["target"], "host.example");
+    assert_eq!(preview["evidence_count"], 1);
+    // Only the first lines of the description are sent.
+    assert!(text.contains("zzfirst line") && !text.contains("zzlast line"));
+    assert_eq!(preview["description_cut"], true);
+    // The evidence text is the redacted copy.
+    assert_eq!(preview["first_evidence"]["text"], "password=[redacted]");
+    assert!(!text.contains("zzsecret"), "{text}");
+
+    // A finding of another engagement is not found, whichever engagement is
+    // named: the one the user is on, or the one the finding is on.
+    for e in [engagement, other] {
+        let (status, text) = finding_preview(&router, Some(&cookie), e, foreign).await;
+        assert!(!status.is_success(), "{status}");
+        assert!(!text.contains("zzpreview-other"), "{text}");
+    }
+
+    // The list page opened with `?preview=` arrives with the preview in it,
+    // and without it has no preview pane.
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/findings?preview={own}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(
+        html.contains(r#"aria-label="Finding preview""#),
+        "preview pane"
+    );
+    assert!(html.contains("Open finding") && html.contains("password=[redacted]"));
+    assert!(!html.contains("zzsecret") && !html.contains("zzlast line"));
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/findings"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("zzpreview-own"));
+    assert!(!html.contains(r#"aria-label="Finding preview""#));
+}
+
+/// The opening tag that carries `attribute`, whatever order its attributes
+/// are written in.
+fn opening_tag<'a>(html: &'a str, attribute: &str) -> &'a str {
+    let at = html
+        .find(attribute)
+        .unwrap_or_else(|| panic!("no element with {attribute}"));
+    let start = html[..at].rfind('<').unwrap();
+    let end = at + html[at..].find('>').unwrap();
+    &html[start..=end]
+}
+
+/// The finding page has four sections; the address says which one shows, and
+/// every section is in the page whichever one that is.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn every_section_of_the_finding_page_renders() {
+    let _serial = serial();
+    let dir = TempDir::new("sections");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let (finding, title): (i64, String) = sqlx::query_as(
+        "SELECT f.id, f.title FROM findings f
+         WHERE f.engagement_id = ? AND EXISTS (SELECT 1 FROM evidence_links l WHERE l.finding_id = f.id)
+         ORDER BY f.id LIMIT 1",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let sections = ["writeup", "evidence", "review", "history"];
+    let page = format!("/engagements/{engagement}/findings/{finding}");
+    for (address, shown) in [
+        (page.clone(), "writeup"),
+        (format!("{page}?tab=writeup"), "writeup"),
+        (format!("{page}?tab=evidence"), "evidence"),
+        (format!("{page}?tab=review"), "review"),
+        (format!("{page}?tab=history"), "history"),
+        // An unknown section is the write-up; back from an upload it is the evidence.
+        (format!("{page}?tab=nonsense"), "writeup"),
+        (format!("{page}?upload=ok"), "evidence"),
+    ] {
+        let response = send(&router, get(&address, Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::OK, "{address}");
+        let html = body_string(response).await;
+        assert!(html.contains(&title), "{address}: title");
+        assert!(
+            html.contains(r#"aria-label="Finding sections""#),
+            "{address}: section bar"
+        );
+        for section in sections {
+            let tag = opening_tag(&html, &format!(r#"id="section-{section}""#));
+            assert_eq!(
+                tag.contains(" hidden"),
+                section != shown,
+                "{address}: {section} is {tag}"
+            );
+        }
+        // The links of the bar, and what each section holds.
+        for href in [
+            format!(r#"href="{page}""#),
+            format!(r#"href="{page}?tab=evidence""#),
+            format!(r#"href="{page}?tab=review""#),
+            format!(r#"href="{page}?tab=history""#),
+        ] {
+            assert!(html.contains(&href), "{address}: {href}");
+        }
+        for text in [
+            "Description",
+            "Risk score",
+            "Add evidence",
+            "Save fix status",
+            "Reported by",
+            "Delete finding",
+        ] {
+            assert!(html.contains(text), "{address}: {text}");
+        }
+    }
+}
