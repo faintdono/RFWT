@@ -7,6 +7,7 @@ use leptos_router::components::{A, Outlet};
 
 use super::{
     Avatar, RoleTag,
+    capture::CaptureTools,
     engagement_menu::{EngagementDialogs, EngagementMenu, EngagementModals},
     use_id, with_id,
 };
@@ -154,6 +155,7 @@ pub fn EngagementLayout() -> impl IntoView {
                     })
             })}
         </Transition>
+        <CaptureTools/>
         <Outlet/>
     }
 }

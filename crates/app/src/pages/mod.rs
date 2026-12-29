@@ -3,6 +3,7 @@ mod activity;
 mod admin;
 mod api_access;
 mod assets;
+mod capture;
 mod checklist;
 mod cleanup;
 mod customization;
@@ -23,6 +24,7 @@ mod oplog;
 mod picker;
 mod redaction;
 mod templates;
+mod unsorted;
 
 pub use account::AccountPage;
 pub use activity::ActivityPage;
@@ -49,6 +51,7 @@ pub use oplog::OplogPage;
 pub use scope::ScopePage;
 pub use search::SearchPage;
 pub use templates::ChecklistsPage;
+pub use unsorted::UnsortedPage;
 
 use leptos::prelude::*;
 use leptos_meta::Title;

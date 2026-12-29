@@ -1748,6 +1748,8 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
         auth::ensure_local(&state.pool, auth::Owned::Finding, finding_id).await?;
         let label = backend::activity::finding_title(&state.pool, finding_id).await?;
         let mut tx = state.pool.begin().await?;
+        let linked =
+            backend::evidence::linked_to(&mut *tx, EvidenceOwner::Finding(finding_id)).await?;
         let done = sqlx::query("DELETE FROM findings WHERE id = ? AND engagement_id = ?")
             .bind(finding_id)
             .bind(id)
@@ -1757,7 +1759,7 @@ pub async fn delete_finding(id: i64, finding_id: i64) -> Result<(), ServerFnErro
             return Err(AppError::NotFound);
         }
         // Evidence also linked elsewhere stays; the rest goes with the finding.
-        let files = backend::evidence::prune(&mut *tx, id).await?;
+        let files = backend::evidence::prune(&mut *tx, id, &linked).await?;
         tx.commit().await?;
         backend::trash::remove_unkept(&state.pool, &state.files_dir, files).await?;
         leptos_axum::redirect(&format!("/engagements/{id}/findings"));
@@ -2344,6 +2346,7 @@ pub async fn remove_checklist_from_engagement(
         .bind(&source)
         .execute(&mut *tx)
         .await?;
+        let linked = backend::evidence::linked_to_checklist(&mut *tx, id, &source).await?;
         // Comments and evidence links go with the items (ON DELETE CASCADE).
         let removed =
             sqlx::query("DELETE FROM checklist_items WHERE engagement_id = ? AND source = ?")
@@ -2356,7 +2359,7 @@ pub async fn remove_checklist_from_engagement(
             return Err(AppError::NotFound);
         }
         // Evidence also linked to a finding stays; the rest goes with the items.
-        let files = backend::evidence::prune(&mut *tx, id).await?;
+        let files = backend::evidence::prune(&mut *tx, id, &linked).await?;
         tx.commit().await?;
         backend::trash::remove_unkept(&state.pool, &state.files_dir, files).await?;
         backend::activity::record(&state.pool, id, &user, "checklist.removed", format!("Removed the checklist {source} ({removed} items, with their notes, comments and the evidence linked only to them)")).await?;
