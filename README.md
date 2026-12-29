@@ -48,7 +48,7 @@ During a web pentest or red team operation, evidence ends up scattered: screensh
 
 RFWT holds sensitive client data, so the application has to be at least as careful as the engagements it supports.
 
-- **Dependency hygiene:** `cargo audit` (RustSec) and `cargo deny` run in CI on every PR and daily. Dependencies are kept to a minimum and pinned through `Cargo.lock`.
+- **Dependency hygiene:** `cargo deny` runs in CI on every PR and daily; it checks RustSec advisories, licenses, banned crates and sources. Dependencies are kept to a minimum and pinned through `Cargo.lock`.
 - **Memory safety:** `unsafe_code` is forbidden across the workspace.
 - **Authentication:** Argon2id password hashing; optional two-step sign-in with authenticator app codes and recovery codes; session and API tokens are stored only as SHA-256 hashes; cookies are `HttpOnly`, `Secure` and `SameSite=Strict`; repeated failed sign-ins are locked out without revealing which accounts exist.
 - **Authorization:** checked on the server for every request and scoped to the engagement. Users never see engagements they are not assigned to.
@@ -65,6 +65,7 @@ Please report security issues privately to the maintainer rather than opening a 
 | Language | Rust (stable, MSRV 1.99, edition 2024) |
 | Web framework | Axum + Tokio |
 | UI | Leptos 0.8 (server-side rendering + WASM hydration) |
+| Styling | Tailwind CSS v4, built by `cargo-leptos` with its standalone binary (no Node toolchain); the theme is the project's own design tokens |
 | Database | SQLite via SQLx, migrations run on start |
 | File storage | Local filesystem |
 
@@ -87,6 +88,10 @@ cargo leptos watch          # dev server on http://127.0.0.1:3000 with live relo
 cargo leptos build --release
 ```
 
+The first build needs network access beyond crates.io: `cargo-leptos` downloads three tools, about 120 MB in total, and keeps them in its cache folder (`~/.cache/cargo-leptos` on Linux, `~/Library/Caches/cargo-leptos` on macOS): the Tailwind CSS binary (4.2.1), `wasm-bindgen` and `wasm-opt`. Later builds reuse them. A first build with no network fails.
+
+Styles come from two files. `style/tailwind.css` holds the theme tokens and the shared parts (button, field, tag, chip); page layout is written as Tailwind utilities in the Rust view code, which is the only place Tailwind looks for class names, so every class must appear whole in a string literal. `style/main.css` keeps the rules that depend on declaration order, pseudo-elements or state set by script.
+
 The first administrator is created from `RFWT_ADMIN_USERNAME` and `RFWT_ADMIN_PASSWORD` when the database has no users. See [docs/deployment.md](docs/deployment.md) for every setting, TLS and backups.
 
 ### Sample engagement (OSCP-A)
@@ -107,9 +112,10 @@ cargo clippy -p rfwt-frontend --target wasm32-unknown-unknown --locked -- -D war
 cargo test -p rfwt-app --features ssr --locked
 cargo test -p rfwt-server --locked
 cargo leptos build --release
-cargo audit --deny warnings
 cargo deny --locked check
 ```
+
+Run the tests per package, as above. A bare `cargo test` over the whole workspace turns on the browser (`hydrate`) and server (`ssr`) features together and hangs.
 
 ## Documentation
 
