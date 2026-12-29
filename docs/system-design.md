@@ -1,6 +1,6 @@
 # System design: fast, small, online and offline
 
-Status: proposal, 2026-12-29. Phases 1 and 2 and the core of phase 3
+Status: proposal, 2026-12-29. Phases 1, 2 and 3
 (section 8) are built, and phases 4 and 5 were measured and found unnecessary;
 results are in sections 6 and 6.1 to 6.4. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
 what to change, in order.
@@ -500,9 +500,56 @@ typed, acceptance by proof is written to the activity log, a handoff file
 for another person does not rebind a copy, and downloading a handoff file
 twice keeps the first one valid.
 
-Not built yet from section 4.5: sending only new files, streaming large
-packages, the "changes since the last return" page, dropping a file anywhere
-on the page, and handoff buttons on the engagement overview.
+The rest of section 4.5, built afterwards:
+
+- **Only new files travel.** Each RFWT records which evidence files the
+  other one listed in a package it imported; a package can only list
+  evidence whose file its maker has. Files the receiver is known to hold,
+  and files the receiver wrote itself, are left out of what is made for it
+  and named in the signed manifest. The first file for a person, and any
+  passphrase package, still carries everything. Measured between two real
+  instances with two 3 MB evidence files: the second day's return was
+  3.07 MB instead of 6.07 MB, and the PM's update 68 kB.
+- **Nothing on trust.** A left-out file is taken from the receiver's own
+  copy and checked against its hash. If that copy is missing or changed, the
+  whole import is refused with a message naming the evidence, and the
+  sender ticks *Include every file*. A manifest cannot list a file as left
+  out while including it, or leave one out without saying so.
+- **One limit.** A side only learns what the other holds from a file that
+  comes back. Until the PM sends an update, the pentester's own files from
+  earlier returns travel again. Every return can still be imported on its
+  own, so a lost return is still replaced by the next.
+- **What came back.** The handoff box lists findings from field copies that
+  wait for the PM's review, with severity and whose copy they came from; on
+  a field copy it lists findings the PM asked to change, with the note.
+- **Drop to import.** A file dropped anywhere on the handoff box is chosen
+  and imported. The overview has a button to the handoff box: *Send to the
+  PM* on a field copy, *Import a return* for the PM.
+- **Not holding up other requests.** Deriving a key and building or opening
+  a package run without stalling the server's other requests.
+
+An independent security review of this part found no critical or high
+issue and two medium ones, both fixed before merge: a file dropped on the
+box could confirm a new sender's fingerprint without the click that says so
+(a drop now never submits while a fingerprint waits), and the sender no
+longer read the files it left out, so a lost file could go unnoticed until
+the field copy was wiped (every evidence file is again read and checked
+against its hash when a package is made; only the bytes stay out). Lower
+findings fixed with them: a package that leaves files out has its own format
+name (`rfwt-package/2`), so an older RFWT calls it newer instead of
+tampered; a refused final return can be made again from the page; the
+missing-file refusal has its own error.
+
+Two things to know: a package file is no longer a complete copy of the
+evidence, so do not keep `.rfwtpkg` files as an archive; and two points the
+review noted in code from before this change are open follow-ups (a pinned
+sender is trusted across engagements, and a package may name another RFWT
+as the owner of a new row).
+
+Not built: streaming packages in pieces. A package is still held in memory
+(limit 512 MB). With files left out, daily returns are small, and the limit
+now applies to one day's new files instead of the whole engagement, so the
+chunked file format that streaming needs was not worth its risk yet.
 
 Not checked: Windows; a second pentester on the same engagement through the
 web pages (covered only by the per-person design and the database tests).
@@ -624,7 +671,7 @@ Open, for the maintainers:
 |---|---|---|---|
 | 1 (built) | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
 | 2 (built) | 4.4 portable layout, first run in the browser, local Docker, macOS binaries | 1 to 2 weeks | Plug and play |
-| 3 (core built) | 4.5 handoff: one code then keys, import with nothing typed. Not yet: new files only, streaming, changes view, drop anywhere | 1 to 2 weeks | Offline handoff |
+| 3 (built) | 4.5 handoff: one code then keys, nothing typed, only new files, review list, drop to import. Not built: streaming | 1 to 2 weeks | Offline handoff |
 | 4 (not needed) | 4.3 single writer, FTS5 search, live marker: measured, nothing slow (section 6.3) | Done | Speed |
 | 5 (not needed) | 4.6 WASM size: measured, pages interactive in 0.16 s (section 6.4) | Done | Speed |
 

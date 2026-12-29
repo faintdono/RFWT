@@ -51,11 +51,13 @@ Checks:
 
 Packages (encrypted, signed engagement snapshots to carry between machines):
     rfwt-server package make <engagement> --kind issue|return|final
-                             [--for <username>] [--passphrase]
+                             [--for <username>] [--passphrase] [--all-files]
                              [--workspace <dir>] [-o <file>]
         A return is encrypted to the PM's RFWT. An issue --for a person gets a
         generated handoff code the first time, and is encrypted to that
         person's field copy afterwards. --passphrase asks for one instead.
+        Evidence files the receiver already has are left out; --all-files
+        includes them (after the receiver reported one missing).
         <engagement> is its number or UUID. Without --workspace, uses
         RFWT_DATABASE_URL and RFWT_FILES_DIR like the server does.
     rfwt-server package inspect <file> [--workspace <dir>]
@@ -871,7 +873,10 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let built = async {
-                let built = collect::make_for(&pool, &files_dir, engagement_id, kind, lock).await?;
+                let all_files = args.iter().any(|a| a == "--all-files");
+                let built =
+                    collect::make_with(&pool, &files_dir, engagement_id, kind, lock, all_files)
+                        .await?;
                 file.write_all(&built.file)?;
                 file.sync_all()?;
                 Ok::<_, Box<dyn std::error::Error>>(built)

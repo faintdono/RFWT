@@ -1931,6 +1931,25 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         r.headers()[header::LOCATION]
     );
     assert_eq!(findings().await, before + 1);
+    // What came back waits for the PM, on the page the import lands on and
+    // one click from the overview.
+    let page = send(
+        &hub,
+        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Waiting for your review (1)"), "review queue");
+    assert!(html.contains("Stored XSS in search"));
+    assert!(html.contains("drop the file anywhere in this box"));
+    let page = send(&hub, get(&format!("/engagements/{engagement}"), Some(&pm))).await;
+    assert!(body_string(page).await.contains("Import a return"));
+    let page = send(
+        &field,
+        get(&format!("/engagements/{field_engagement}"), Some(&tess)),
+    )
+    .await;
+    assert!(body_string(page).await.contains("Send to the PM"));
     // The return is of no use to the field copy that made it, or as a
     // handoff with a code.
     let r = import(&field, field_engagement, &tess, &ret).await;
@@ -1968,5 +1987,39 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
             .ends_with("import=ok"),
         "{:?}",
         r.headers()[header::LOCATION]
+    );
+
+    // 6. Last day: the final return locks the copy, but can be made again
+    //    with every file if the PM's RFWT reports one missing. Nothing else
+    //    can be sent from a locked copy.
+    let field_post = |body: &'static str| {
+        Request::post(format!("/engagements/{field_engagement}/package"))
+            .header(header::COOKIE, &tess)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let r = send(&field, field_post("kind=final")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let page = send(
+        &field,
+        get(
+            &format!("/engagements/{field_engagement}/members"),
+            Some(&tess),
+        ),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Download the final return again"));
+    assert!(!html.contains("Download my return"));
+    let r = send(&field, field_post("kind=final&all_files=yes")).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let again = body_bytes(r).await;
+    assert_eq!(package::crypto::mode(&again).unwrap(), Mode::Key);
+    let r = send(&field, field_post("")).await;
+    assert_ne!(
+        r.status(),
+        StatusCode::OK,
+        "a daily return from a locked copy"
     );
 }

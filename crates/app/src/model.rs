@@ -360,6 +360,19 @@ pub struct PackageRecord {
     pub note: String,
 }
 
+/// A finding that waits for someone after a handoff file came in: on the
+/// PM's RFWT, one from a field copy that the PM has not reviewed; on a
+/// field copy, one of its own that the PM asked to change.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ReviewItem {
+    pub finding_id: i64,
+    pub title: String,
+    pub severity: String,
+    /// PM's RFWT: whose field copy it came from. Field copy: the PM's note.
+    pub detail: String,
+    pub updated_at: String,
+}
+
 /// A pentester an engagement can be handed to, on the PM's RFWT.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct HandoffPerson {

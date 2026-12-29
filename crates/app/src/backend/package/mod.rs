@@ -36,6 +36,10 @@ pub use crypto::{KdfParams, Randomness};
 
 /// Value of [`Manifest::format`]; bumped when entries change meaning.
 pub const FORMAT: &str = "rfwt-package/1";
+/// The format of a package that leaves evidence files out. An RFWT from
+/// before that existed reads only [`FORMAT`] and says so, instead of
+/// calling the file tampered because files are missing.
+pub const FORMAT_LEFT_OUT: &str = "rfwt-package/2";
 /// Conventional file extension.
 pub const EXTENSION: &str = "rfwtpkg";
 
@@ -52,6 +56,10 @@ pub enum PackageError {
     Tampered(String),
     /// Valid, but conflicts with what this instance already holds.
     Rejected(String),
+    /// Valid, but it leaves out an evidence file (named here by its
+    /// evidence title) that this RFWT turned out not to have, or no longer
+    /// has intact. The sender must send again with every file included.
+    MissingFile(String),
     /// A problem with the request (passphrase too short, unknown engagement).
     Invalid(String),
     /// Valid, but signed by an RFWT seen for the first time: a person must
@@ -79,6 +87,12 @@ impl std::fmt::Display for PackageError {
             }
             Self::Tampered(m) => write!(f, "Package content does not match its signature: {m}"),
             Self::Rejected(m) => write!(f, "Package refused: {m}"),
+            Self::MissingFile(title) => write!(
+                f,
+                "Package refused: the sender left out the file of \"{title}\" because this RFWT \
+                 should already have it, but it does not. Ask them to send again with every \
+                 file included"
+            ),
             Self::Invalid(m) => f.write_str(m),
             Self::Unconfirmed(id) => write!(
                 f,
@@ -168,6 +182,12 @@ pub struct Manifest {
     /// it, so those keep their exact bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<Pairing>,
+    /// SHA-256 of evidence files left out because the receiver already has
+    /// them (sorted). The evidence itself is still listed; only the file's
+    /// bytes are missing. Empty, and absent, in a package that carries
+    /// every file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
 }
 
 /// What a one-code handoff adds to a manifest.
@@ -624,8 +644,9 @@ fn chain_heads(
     Ok(heads)
 }
 
-/// Checks that every screenshot has exactly its blob, and nothing else does.
-fn check_blobs(contents: &Contents) -> Result<(), PackageError> {
+/// Checks that every evidence file is either in the package exactly once
+/// or named in `omitted`, and that nothing else is.
+fn check_blobs(contents: &Contents, omitted: &[String]) -> Result<(), PackageError> {
     let needed: BTreeSet<&str> = contents
         .evidence
         .iter()
@@ -644,7 +665,28 @@ fn check_blobs(contents: &Contents) -> Result<(), PackageError> {
             )));
         }
     }
-    if let Some(missing) = needed.iter().find(|s| !contents.blobs.contains_key(**s)) {
+    let mut left_out = BTreeSet::new();
+    for sha in omitted {
+        if !needed.contains(sha.as_str()) {
+            return Err(PackageError::tampered(format!(
+                "left-out file {sha} belongs to no evidence"
+            )));
+        }
+        if contents.blobs.contains_key(sha) {
+            return Err(PackageError::tampered(format!(
+                "file {sha} is both included and listed as left out"
+            )));
+        }
+        if !left_out.insert(sha.as_str()) {
+            return Err(PackageError::tampered(format!(
+                "left-out file {sha} is listed twice"
+            )));
+        }
+    }
+    if let Some(missing) = needed
+        .iter()
+        .find(|s| !contents.blobs.contains_key(**s) && !left_out.contains(**s))
+    {
         return Err(PackageError::tampered(format!(
             "screenshot {missing} is missing"
         )));
@@ -667,6 +709,18 @@ pub struct Built {
     pub id: String,
     pub file: Vec<u8>,
     pub manifest: Manifest,
+}
+
+/// Runs work that keeps a processor busy for a while (deriving a key from a
+/// code or passphrase, hashing and encrypting a whole package) so that it
+/// does not hold up other requests: the server's worker thread hands its
+/// other tasks to the rest of the pool first. On a single-threaded runtime
+/// (tests) it simply runs.
+pub fn heavy<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 /// How a package being made is locked.
@@ -708,6 +762,7 @@ pub fn build(
             random,
         },
         None,
+        &BTreeSet::new(),
     )
 }
 
@@ -718,9 +773,22 @@ pub fn build_sealed(
     key: &SigningKey,
     seal: Seal<'_>,
     pairing: Option<Pairing>,
+    // Evidence files the receiver already has; those `contents` references
+    // are left out and named in the manifest.
+    receiver_has: &BTreeSet<String>,
 ) -> Result<Built, PackageError> {
     let engagement = contents.engagement()?;
-    check_blobs(contents)?;
+    let omitted: Vec<String> = contents
+        .evidence
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "screenshot" | "file"))
+        .map(|e| &e.sha256)
+        .filter(|sha| receiver_has.contains(*sha) && !contents.blobs.contains_key(*sha))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect();
+    check_blobs(contents, &omitted)?;
     let chains = chain_heads(&engagement.uuid, &contents.activity)?;
 
     let mut entries: Vec<(String, Vec<u8>)> = vec![
@@ -756,7 +824,12 @@ pub fn build_sealed(
 
     let public = key.verifying_key().to_bytes();
     let manifest = Manifest {
-        format: FORMAT.into(),
+        format: if omitted.is_empty() {
+            FORMAT
+        } else {
+            FORMAT_LEFT_OUT
+        }
+        .into(),
         kind: header.kind,
         engagement_uuid: engagement.uuid.clone(),
         engagement_name: engagement.name.clone(),
@@ -775,6 +848,7 @@ pub fn build_sealed(
             .collect(),
         chains,
         pairing,
+        omitted,
     };
     let manifest_bytes = to_json(&manifest)?;
     let signature = key.sign(&manifest_bytes);
@@ -829,6 +903,10 @@ impl Opened {
 /// Opens a file with what a person typed: a handoff code in any spelling
 /// (case, spaces, dashes), or a passphrase exactly as typed.
 pub fn open_typed(file: &[u8], typed: &str) -> Result<Opened, PackageError> {
+    heavy(|| open_typed_now(file, typed))
+}
+
+fn open_typed_now(file: &[u8], typed: &str) -> Result<Opened, PackageError> {
     match pairing::canonical_code(typed) {
         Some(code) if code != typed => match open(file, &code) {
             // Shaped like a code but not one: it may be a passphrase.
@@ -864,7 +942,15 @@ pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError
         .remove("manifest.sig")
         .ok_or_else(|| PackageError::format("no signature"))?;
     let manifest: Manifest = from_json("manifest.json", &manifest_bytes)?;
-    if manifest.format != FORMAT {
+    // Files may be left out only in the format that says so.
+    let known = manifest.format == FORMAT && manifest.omitted.is_empty()
+        || manifest.format == FORMAT_LEFT_OUT && !manifest.omitted.is_empty();
+    if manifest.format == FORMAT && !manifest.omitted.is_empty() {
+        return Err(PackageError::tampered(
+            "files are left out of a package whose format does not allow it",
+        ));
+    }
+    if !known {
         return Err(PackageError::format(format!(
             "format {} is not supported by this version of RFWT",
             manifest.format
@@ -969,7 +1055,7 @@ pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError
         engagement: Some(engagement),
         blobs,
     };
-    check_blobs(&contents)?;
+    check_blobs(&contents, &manifest.omitted)?;
     let heads = chain_heads(&manifest.engagement_uuid, &contents.activity)?;
     if heads != manifest.chains {
         return Err(PackageError::tampered(

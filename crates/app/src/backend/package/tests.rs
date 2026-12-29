@@ -2569,6 +2569,7 @@ async fn only_a_generated_code_stands_in_for_a_fingerprint() {
             for_user: Some("tess".into()),
             proof: None,
         }),
+        &Default::default(),
     );
     // The file builds and opens: its content is the attacker's to sign.
     let forged = forged.unwrap();
@@ -2809,4 +2810,286 @@ async fn a_second_download_keeps_the_first_file_valid_and_pairing_is_recorded() 
         .await,
         Err(PackageError::Rejected(_))
     ));
+}
+
+async fn field_finding(pool: &SqlitePool, eid: i64, by: i64, title: &str) -> i64 {
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, ?, 'high', ?) RETURNING id",
+    )
+    .bind(eid)
+    .bind(title)
+    .bind(by)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
+    use collect::{Lock, make_for, make_with};
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("files-hub");
+    let field_dir = TempDir::new("files-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let hub_key = key_of(&hub).await;
+    let field = empty_instance().await;
+    let pm_file = sha256_hex(&png(1));
+
+    // The handoff file goes to someone not known yet: it carries everything.
+    let code = pairing::new_code().unwrap();
+    let handoff = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Handoff {
+            code: &code,
+            params: FAST,
+            user_id: 2,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(handoff.manifest.omitted.is_empty());
+    assert_eq!(handoff.manifest.format, FORMAT);
+    let opened = open(&handoff.file, &code).unwrap();
+    assert!(opened.contents.blobs.contains_key(&pm_file));
+    let done = import_issue(&field, &field_dir.0, &opened, "tess", false)
+        .await
+        .unwrap();
+    let (eid, tess) = (done.engagement_id, done.user_id);
+    let field_key = key_of(&field).await;
+
+    // Day one: tess adds a screenshot. Her return carries it, and leaves out
+    // the PM's own file, which the PM's handoff showed the PM has.
+    let finding = field_finding(&field, eid, tess, "Stored XSS").await;
+    let day_one = sha256_hex(&png(7));
+    files::store_screenshot(
+        &field,
+        &field_dir.0,
+        eid,
+        EvidenceOwner::Finding(finding),
+        tess,
+        "Payload fires",
+        "xss.png",
+        &png(7),
+    )
+    .await
+    .unwrap();
+    let ret = make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager)
+        .await
+        .unwrap();
+    assert_eq!(ret.manifest.omitted, vec![pm_file.clone()]);
+    // A file that leaves evidence out says so in its format, so an RFWT
+    // from before this existed refuses it as "newer", not as "tampered".
+    assert_eq!(ret.manifest.format, FORMAT_LEFT_OUT);
+    let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
+    assert_eq!(
+        opened.contents.blobs.keys().collect::<Vec<_>>(),
+        vec![&day_one]
+    );
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    // The PM's RFWT has the new screenshot on disk, intact.
+    let stored = text(
+        &hub,
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Payload fires'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(hub_dir.0.join(stored)).unwrap(), png(7));
+
+    // The PM's update leaves out both files: tess's copy listed them.
+    let update = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Person { user_id: 2 },
+    )
+    .await
+    .unwrap();
+    let mut both = vec![pm_file.clone(), day_one.clone()];
+    both.sort();
+    assert_eq!(update.manifest.omitted, both);
+    let opened = open_with(&update.file, Unlock::Key(&field_key)).unwrap();
+    assert!(opened.contents.blobs.is_empty());
+    apply(&field, &field_dir.0, &opened, false).await.unwrap();
+
+    // Day two: only the new screenshot travels, and the file is smaller for it.
+    let day_two = sha256_hex(&png(8));
+    files::store_screenshot(
+        &field,
+        &field_dir.0,
+        eid,
+        EvidenceOwner::Finding(finding),
+        tess,
+        "Cookie stolen",
+        "cookie.png",
+        &png(8),
+    )
+    .await
+    .unwrap();
+    let ret = make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager)
+        .await
+        .unwrap();
+    assert_eq!(ret.manifest.omitted, both);
+    let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
+    assert_eq!(
+        opened.contents.blobs.keys().collect::<Vec<_>>(),
+        vec![&day_two]
+    );
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+
+    // The PM's RFWT loses a file it was assumed to have (a restored backup,
+    // a damaged disk). The next return that needs it is refused whole...
+    let lost = text(
+        &hub,
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Payload fires'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM evidence WHERE engagement_id = ? AND title = 'Payload fires'")
+        .bind(hub_eid)
+        .execute(&hub)
+        .await
+        .unwrap();
+    std::fs::remove_file(hub_dir.0.join(lost)).unwrap();
+    let ret = make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager)
+        .await
+        .unwrap();
+    let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
+    match apply(&hub, &hub_dir.0, &opened, false).await {
+        Err(PackageError::MissingFile(title)) => assert_eq!(title, "Payload fires"),
+        other => panic!("expected a refusal, got {:?}", other.map(|a| a.seq)),
+    }
+    // ...and a changed local copy is no better than a missing one.
+    let kept = text(
+        &hub,
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Cookie stolen'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(hub_dir.0.join(&kept)).unwrap(), png(8));
+
+    // The sender, too, must still have what it leaves out: a file tess's
+    // copy lost stops her return, although the PM is known to hold it.
+    let (name,): (String,) = sqlx::query_as(
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Cookie stolen'",
+    )
+    .bind(eid)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let saved = std::fs::read(field_dir.0.join(&name)).unwrap();
+    std::fs::write(field_dir.0.join(&name), b"damaged").unwrap();
+    match make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager).await {
+        Err(PackageError::Invalid(msg)) => assert!(
+            msg.contains("Cookie stolen") && msg.contains("no longer matches"),
+            "{msg}"
+        ),
+        other => panic!("expected a refusal, got {:?}", other.map(|b| b.id)),
+    }
+    std::fs::remove_file(field_dir.0.join(&name)).unwrap();
+    assert!(matches!(
+        make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager).await,
+        Err(PackageError::Invalid(_))
+    ));
+    std::fs::write(field_dir.0.join(&name), saved).unwrap();
+
+    // A return with every file puts it right.
+    let full = make_with(&field, &field_dir.0, eid, Kind::Return, Lock::Manager, true)
+        .await
+        .unwrap();
+    assert!(full.manifest.omitted.is_empty());
+    assert_eq!(full.manifest.format, FORMAT);
+    let opened = open_with(&full.file, Unlock::Key(&hub_key)).unwrap();
+    assert_eq!(opened.contents.blobs.len(), 3);
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    let back = text(
+        &hub,
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Payload fires'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(hub_dir.0.join(back)).unwrap(), png(7));
+}
+
+#[tokio::test]
+async fn a_manifest_cannot_wish_files_away() {
+    let dir = TempDir::new("omit-tamper");
+    let pool = instance().await;
+    let eid = engagement(&pool, &dir.0).await;
+    let made = make(&pool, &dir.0, eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let attacker = SigningKey::from_bytes(&[4u8; 32]);
+    let file = sha256_hex(&png(1));
+    let with_omitted = |entries: &mut BTreeMap<String, Vec<u8>>, omitted: Vec<&str>| {
+        edit_json(entries, "manifest.json", |m| {
+            m["omitted"] = serde_json::json!(omitted);
+            m["format"] = serde_json::json!(FORMAT_LEFT_OUT);
+        });
+    };
+
+    // Listed as left out while the file is in the package.
+    let mut e = entries_of(&made.file);
+    with_omitted(&mut e, vec![&file]);
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Tampered(_))
+    ));
+    // A left-out file that no evidence refers to.
+    let mut e = entries_of(&made.file);
+    with_omitted(&mut e, vec![&"0".repeat(64)]);
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Tampered(_))
+    ));
+    // The file removed without saying so.
+    let mut e = entries_of(&made.file);
+    e.remove(&format!("blobs/{file}"));
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Tampered(_))
+    ));
+    // Files left out under the old format name, or the new name with
+    // nothing left out: neither is a package this RFWT would make.
+    let mut e = entries_of(&made.file);
+    e.remove(&format!("blobs/{file}"));
+    edit_json(&mut e, "manifest.json", |m| {
+        m["omitted"] = serde_json::json!([file]);
+    });
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Tampered(_))
+    ));
+    let mut e = entries_of(&made.file);
+    edit_json(&mut e, "manifest.json", |m| {
+        m["format"] = serde_json::json!(FORMAT_LEFT_OUT);
+    });
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Format(_))
+    ));
+    // Removed and declared: the package opens, and the receiver then decides
+    // from its own files (see the test above).
+    let mut e = entries_of(&made.file);
+    e.remove(&format!("blobs/{file}"));
+    with_omitted(&mut e, vec![&file]);
+    resign(&mut e, &attacker);
+    let opened = open(&repack(&e), PASS).unwrap();
+    assert_eq!(opened.manifest.omitted, vec![file]);
+    assert!(opened.contents.blobs.is_empty());
 }
