@@ -651,7 +651,7 @@ struct PackageForm {
 /// `POST /engagements/{id}/package`: on the PM's RFWT, a PM downloads an
 /// issue package for a pentester who works offline; on a field copy, the
 /// pentester downloads a return (or the final return) for the PM. Problems
-/// redirect back to the Team page with `?package=<code>`.
+/// redirect back to the Handoff page with `?package=<code>`.
 async fn make_package(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -668,7 +668,7 @@ async fn make_package(
         _ => return Redirect::to("/login").into_response(),
     };
     let back = |code: &str| {
-        Redirect::to(&format!("/engagements/{id}/members?package={code}")).into_response()
+        Redirect::to(&format!("/engagements/{id}/handoff?package={code}")).into_response()
     };
     let field_copy: Result<Option<(bool,)>, _> =
         sqlx::query_as("SELECT managed_by IS NOT NULL FROM engagements WHERE id = ?")
@@ -859,7 +859,7 @@ async fn make_package(
 /// `POST /engagements/{id}/package/import`: a return from a field copy (PMs,
 /// on the PM's RFWT) or a newer issue package from the PM (the pentester, on
 /// a field copy). Multipart: `file`, `passphrase`, and `fingerprint` once the
-/// user confirmed a new sender's fingerprint. Redirects back to the Team
+/// user confirmed a new sender's fingerprint. Redirects back to the Handoff
 /// page with `?import=<code>` (and `&fp=<fingerprint>` to confirm one).
 async fn import_package(
     State(state): State<ServerState>,
@@ -875,7 +875,7 @@ async fn import_package(
         _ => return Redirect::to("/login").into_response(),
     };
     let back = |code: &str| {
-        Redirect::to(&format!("/engagements/{id}/members?import={code}")).into_response()
+        Redirect::to(&format!("/engagements/{id}/handoff?import={code}")).into_response()
     };
     let local: Result<Option<(String, bool)>, _> = sqlx::query_as(
         "SELECT uuid, managed_by IS NOT NULL FROM engagements WHERE id = ? AND deleted_at IS NULL",
@@ -978,7 +978,7 @@ async fn import_package(
             back("ok")
         }
         Err(PackageError::Unconfirmed(fp)) => {
-            Redirect::to(&format!("/engagements/{id}/members?import=confirm&fp={fp}"))
+            Redirect::to(&format!("/engagements/{id}/handoff?import=confirm&fp={fp}"))
                 .into_response()
         }
         Err(e) => {

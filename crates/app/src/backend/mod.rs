@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod assets;
 pub mod assignee;
+pub mod attention;
 pub mod auth;
 pub mod checklists;
 pub mod cleanup;

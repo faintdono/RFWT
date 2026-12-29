@@ -528,7 +528,7 @@ async fn closed_engagement_is_read_only_over_http() {
 }
 
 /// A PM on a shared server can hand an engagement to a pentester who works
-/// offline: the Team page form downloads a signed, encrypted issue package.
+/// offline: the Handoff page form downloads a signed, encrypted issue package.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn server_issues_packages_for_offline_pentesters() {
@@ -1775,10 +1775,10 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
             .unwrap()
     };
 
-    // The Team page offers tess a handoff with a generated code.
+    // The Handoff page offers tess a handoff with a generated code.
     let page = send(
         &hub,
-        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
     )
     .await;
     let html = body_string(page).await;
@@ -1870,7 +1870,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     let page = send(
         &field,
         get(
-            &format!("/engagements/{field_engagement}/members"),
+            &format!("/engagements/{field_engagement}/handoff"),
             Some(&tess),
         ),
     )
@@ -1935,7 +1935,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     // one click from the overview.
     let page = send(
         &hub,
-        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
     )
     .await;
     let html = body_string(page).await;
@@ -1971,7 +1971,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     // 5. PM: an update for tess, with nothing to type on either side.
     let page = send(
         &hub,
-        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
     )
     .await;
     assert!(body_string(page).await.contains("Download update for them"));
@@ -2004,7 +2004,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     let page = send(
         &field,
         get(
-            &format!("/engagements/{field_engagement}/members"),
+            &format!("/engagements/{field_engagement}/handoff"),
             Some(&tess),
         ),
     )
@@ -2022,4 +2022,187 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         StatusCode::OK,
         "a daily return from a locked copy"
     );
+}
+
+// Engagement menu and Handoff page ---------------------------------------
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn the_menu_counts_what_waits_and_handoff_has_its_own_page() {
+    use rfwt_app::attention_api::AttentionCounts;
+
+    let _serial = serial();
+    let dir = TempDir::new("attention");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let pm = sign_in(&router).await;
+    // Vera reads the engagement; Olga is not on it. Both sign in with the
+    // administrator's password.
+    for (name, member) in [("vera", true), ("olga", false)] {
+        sqlx::query(
+            "INSERT INTO users (username, display_name, password_hash)
+             SELECT ?, ?, password_hash FROM users WHERE username = ?",
+        )
+        .bind(name)
+        .bind(name)
+        .bind(ADMIN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if member {
+            sqlx::query(
+                "INSERT INTO members (engagement_id, user_id, role)
+                 SELECT ?, id, 'viewer' FROM users WHERE username = ?",
+            )
+            .bind(engagement)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    let vera = sign_in_as(&router, "vera").await;
+    let olga = sign_in_as(&router, "olga").await;
+    let counts = |cookie: Option<String>, id: i64| {
+        let mut request = Request::post(AttentionCounts::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let request = request.body(Body::from(format!("id={id}"))).unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+    let json = |r: Response<Body>| async {
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_str::<serde_json::Value>(&body_string(r).await).unwrap()
+    };
+
+    // Nothing waits on a fresh engagement, and the menu shows no count.
+    let none = json(counts(Some(pm.clone()), engagement).await).await;
+    assert_eq!(
+        none,
+        serde_json::json!({"findings": 0, "unsorted": 0, "handoff": 0})
+    );
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("Offline handoff") && html.contains("Import a return"));
+    assert!(!html.contains(" waiting<"), "no count while nothing waits");
+    // The menu has the four areas, with the pages that are being built.
+    for area in ["Work", "Context", "Deliver", "Record"] {
+        assert!(html.contains(&format!(">{area}<")), "{area}");
+    }
+    for entry in [
+        "findings",
+        "unsorted",
+        "checklist",
+        "oplog",
+        "scope",
+        "assets",
+        "members",
+        "handoff",
+        "checks",
+        "export",
+        "cleanup",
+        "activity",
+        "timeline",
+    ] {
+        assert!(
+            html.contains(&format!("href=\"/engagements/{engagement}/{entry}\"")),
+            "{entry}"
+        );
+    }
+
+    // A finding came back from a field copy, and one piece of evidence has
+    // no finding or checklist item.
+    sqlx::query("UPDATE engagements SET handoff_state = 'issued' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, created_by, origin_instance)
+         SELECT ?, 'Came back from the field', 'high', id, 'peer' FROM users WHERE username = ?",
+    )
+    .bind(engagement)
+    .bind(ADMIN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence (engagement_id, kind, title, sha256, created_by)
+         SELECT ?, 'output', 'loose', 'x', id FROM users WHERE username = ?",
+    )
+    .bind(engagement)
+    .bind(ADMIN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let some = json(counts(Some(pm.clone()), engagement).await).await;
+    assert_eq!(
+        some,
+        serde_json::json!({"findings": 1, "unsorted": 1, "handoff": 1})
+    );
+    // The count beside Handoff is the length of the list on its page.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Waiting for your review (1)"));
+    assert_eq!(html.matches(", 1 waiting<").count(), 3, "{html}");
+
+    // The Team page no longer holds the handoff box; it links to the page.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(!html.contains("Offline handoff"));
+    assert!(html.contains("Handoff page<"));
+
+    // A viewer has nothing waiting, sees no handoff forms and no link.
+    let viewer = json(counts(Some(vera.clone()), engagement).await).await;
+    assert_eq!(
+        viewer,
+        serde_json::json!({"findings": 0, "unsorted": 0, "handoff": 0})
+    );
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&vera)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("Only a PM hands this engagement off"));
+    assert!(!html.contains("Offline handoff") && !html.contains("name=\"file\""));
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/members"), Some(&vera)),
+    )
+    .await;
+    assert!(!body_string(page).await.contains("Handoff page<"));
+
+    // Membership decides: no session, not a member, no such engagement.
+    assert_ne!(counts(None, engagement).await.status(), StatusCode::OK);
+    let outsider = counts(Some(olga.clone()), engagement).await;
+    assert_eq!(outsider.status(), StatusCode::NOT_FOUND);
+    assert!(!body_string(outsider).await.contains("findings"));
+    assert_eq!(
+        counts(Some(pm.clone()), 9_999).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&olga)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::NOT_FOUND);
 }
