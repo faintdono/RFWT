@@ -1,6 +1,6 @@
 # ADR-0004: Restructure the interface around the working loop
 
-**Status:** Proposed
+**Status:** Accepted; steps 1 to 6 built (see "As built" at the end)
 **Date:** 2026-12-30
 **Deciders:** project maintainers
 
@@ -274,3 +274,60 @@ measurement, and screenshots at laptop width in both themes.
    work and adjust steps 3 to 5 to what is seen.
 8. [ ] Update DESIGN.md with the new components (area menu, preview pane,
    capture box, command box) as each ships.
+
+## As built
+
+Steps 1 to 6 were built together, each by its own agent on its own files,
+then merged and checked as a whole. Action item 7 (watching people use RFWT
+before step 3) was skipped by decision; the time line, capture box and keys
+are therefore unconfirmed with real users.
+
+What exists:
+
+- **Menu** in four areas with thirteen entries; counts beside Findings,
+  Unsorted and Handoff only when something waits for the person signed in.
+- **Handoff page** at `/engagements/:id/handoff`, moved out of the Team page,
+  with a **preview** of what a file would change before it is imported.
+- **Today** at the top of the Overview, by role.
+- **Capture box** (`c`), **command box** (`/` or Ctrl/Cmd+K), **key sheet**
+  (`?`), `g` then a letter to go to a page; **Unsorted** evidence with a page
+  to attach or delete it; `POST /capture`.
+- **Preview pane** beside the Findings list (`?preview=<id>`); the finding
+  page in four sections (`?tab=`).
+- **Filter bar with saved views** on Findings, Operation log, Activity and
+  the Time line; **Checks**; **Time line**.
+- **Help** at `/help`; **Export** page with a short summary and a list for
+  the client's defenders; a preview of a checklist template before adding it;
+  messages no longer point to a server log.
+
+Differences from the plan, and things to know:
+
+- Deleting a finding used to delete every piece of evidence with no link on
+  the engagement. With Unsorted that would have emptied it, so pruning now
+  removes only what was linked to the deleted item. Restoring deleted
+  evidence whose finding is gone brings it back as unsorted.
+- "Since the last visit" for viewers is not possible: nothing records a
+  visit. Today shows the latest changes instead.
+- The Today lists for review state, missing evidence and creator link to the
+  plain Findings page: it has no filter for those yet.
+- Time line entries for finding changes are matched to findings by title,
+  because the activity log holds no finding id.
+- Saved views are personal and local to one RFWT (migration 0030); they do
+  not travel in handoff files.
+- Not built, as planned: threads on findings, presence, the proxy extension.
+- **Size:** the WASM grew from 6.40 MB to 7.87 MB (1.52 MB to 1.82 MB on the
+  wire), above the 7 MB budget set in phase 1. Measured load cost on the
+  release build: pages paint at about 0.1 s and settle within 0.14 to 0.18 s
+  (0.12 to 0.16 s before), 0.55 s with the CPU slowed four times (0.47 to
+  0.49 s before). The budget has to be raised or the size brought down; that
+  decision is open.
+
+Checked on the merged result: formatting; clippy for server and browser
+builds; 201 application tests, 16 server unit tests and 26 server integration
+tests; a release build; no hydration error in three loads of each of twenty
+pages; the capture box, command box, key sheet and go-to keys driven with
+real key presses in Chrome, which found and fixed one fault (a box closed the
+moment it was first opened); screenshots of the main pages.
+
+Not checked: Firefox and Safari; phone widths; drag and drop of files; the
+saved-views menu by keyboard; every new page in the light theme; Windows.

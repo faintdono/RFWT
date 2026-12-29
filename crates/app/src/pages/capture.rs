@@ -395,13 +395,19 @@ pub fn CaptureTools() -> impl IntoView {
             }
         });
     });
-    // Moving to another engagement closes the dialogs and forgets its findings.
-    Effect::new(move |_| {
-        id.track();
-        findings.set(Vec::new());
-        capture_open.set(false);
-        command_open.set(false);
-        keys_open.set(false);
+    // Moving to another engagement closes the dialogs and forgets its
+    // findings. Only on a real change of engagement: this effect also runs
+    // again when nothing it reads changed, and closing then shut a box the
+    // moment it was first opened.
+    Effect::new(move |before: Option<Option<i64>>| {
+        let now = id.get();
+        if before.is_some_and(|before| before != now) {
+            findings.set(Vec::new());
+            capture_open.set(false);
+            command_open.set(false);
+            keys_open.set(false);
+        }
+        now
     });
 
     // Keys (browser only). `g` waits a moment for its second key.

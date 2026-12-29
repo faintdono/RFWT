@@ -30,7 +30,7 @@ use crate::{
 /// The target cell of the findings table: one line cut short with an
 /// ellipsis, wider on large screens; once rows become cards it takes the
 /// card's full width and wraps.
-const TARGET_CELL: &str = "mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem] sm:@max-[46rem]/list:hidden";
+const TARGET_CELL: &str = "mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem] sm:@max-[60rem]/list:hidden";
 /// The findings list with the preview open: one column on narrow screens
 /// (filters, then the preview, then the list), and the preview beside the
 /// filters and the list from 1280px.
@@ -978,9 +978,9 @@ pub fn FindingsPage() -> impl IntoView {
                                                         </th>
                                                         <th scope="col" class="col-title">"Finding"</th>
                                                         <th scope="col" class="col-fix">"Status"</th>
-                                                        <th scope="col" class="col-target sm:@max-[46rem]/list:hidden">"Target"</th>
+                                                        <th scope="col" class="col-target sm:@max-[60rem]/list:hidden">"Target"</th>
                                                         <th scope="col" class="num col-evidence">"Evidence"</th>
-                                                        <th scope="col" class="col-updated sm:@max-[46rem]/list:hidden" aria-sort=move || aria_sort(SortKey::Updated)>
+                                                        <th scope="col" class="col-updated sm:@max-[60rem]/list:hidden" aria-sort=move || aria_sort(SortKey::Updated)>
                                                             <button type="button" on:click=move |_| toggle_sort(SortKey::Updated)>
                                                                 "Updated"
                                                             </button>
@@ -1032,7 +1032,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                             {f.target}
                                                                         </td>
                                                                         <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
-                                                                        <td class="mono muted cell-updated sm:@max-[46rem]/list:hidden" data-label="Updated">{f.updated_at}</td>
+                                                                        <td class="mono muted cell-updated sm:@max-[60rem]/list:hidden" data-label="Updated">{f.updated_at}</td>
                                                                     </tr>
                                                                 }
                                                             })
