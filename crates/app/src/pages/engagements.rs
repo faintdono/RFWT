@@ -937,6 +937,15 @@ pub fn OverviewPage() -> impl IntoView {
 
                     let can_manage = e.role.can_manage();
                     let id = e.id;
+                    // The end-of-day step, one click from the overview: a field
+                    // copy sends to the PM; the PM's RFWT takes returns in.
+                    let handoff_link = if e.managed_by.is_some() && e.role.can_contribute() {
+                        Some("Send to the PM")
+                    } else if e.handoff.is_some() && can_manage {
+                        Some("Import a return")
+                    } else {
+                        None
+                    };
                     view! {
                         <Title text=format!("{} | RFWT", e.name)/>
                         <header class=PAGE_HEADER>
@@ -955,6 +964,14 @@ pub fn OverviewPage() -> impl IntoView {
                                 </p>
                             </div>
                             <div class=PAGE_ACTIONS>
+                                {handoff_link
+                                    .map(|label| {
+                                        view! {
+                                            <a class="btn" href=format!("/engagements/{id}/members#handoff-heading")>
+                                                {label}
+                                            </a>
+                                        }
+                                    })}
                                 <a class="btn primary" href=format!("/engagements/{id}/findings")>
                                     "View findings"
                                 </a>

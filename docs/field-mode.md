@@ -134,6 +134,35 @@ afterwards:
 `rfwt-server package import <file> --workspace <dir>`, and
 `rfwt-server package inspect <file>` to check a file without importing it.
 
+## Smaller files
+
+Evidence files (screenshots, attachments) that the other side already has
+are left out of the files you exchange, so a daily return carries about that
+day's new evidence, not the whole engagement.
+
+- RFWT knows what the other side has from the files that came back from it.
+  Before the PM has sent a first update, the pentester's own earlier files
+  travel again; after it, only new ones do.
+- Nothing is taken on trust: on import, a left-out file is read from this
+  RFWT's own copy and checked against its hash.
+- If an import says an evidence file is missing (for example after
+  restoring an older backup), nothing was imported. Ask the sender to tick
+  **Include every file** and send again.
+- The first file for a person, and any file locked with a passphrase,
+  always carries everything.
+- Every evidence file is still read and checked against its hash each time
+  a file is made, also the ones left out: a lost or damaged evidence file
+  stops the handoff with a message instead of going unnoticed.
+- A handoff file is therefore not a complete copy of the evidence. Do not
+  keep `.rfwtpkg` files as a backup; back up the workspace folder.
+- If the PM's RFWT reports a missing file for a final return, the locked
+  copy offers **Download the final return again**, with every file.
+
+After an import, the handoff box lists what needs attention: for the PM,
+findings from field copies waiting for review; for the pentester, findings
+the PM asked to change, with the note. Dropping a file anywhere on the
+handoff box imports it.
+
 ## Passphrases and fingerprints
 
 The one-code handoff replaces both, but they still work. Only a code that
@@ -244,4 +273,8 @@ pentester holds it. Use it only for a single pentester and a fresh workspace:
 
 ## Versions
 
-The PM and the field copies must run the same RFWT version once files are attached as evidence or anything is on the cleanup list: an older version cannot import them. All evidence files together must fit in one package (about 480 MB).
+The PM and the field copies must run the same RFWT version: an older version
+cannot import files made by a newer one (attached evidence files, the cleanup
+list, files encrypted to a key, files that leave evidence out). The evidence
+files carried by one package must fit in memory together (about 480 MB); with
+files left out, that is one day's new evidence, not the whole engagement.
