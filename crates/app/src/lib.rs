@@ -15,6 +15,7 @@ pub mod redaction_api;
 pub mod scope_api;
 pub mod taxonomy_api;
 pub mod taxonomy_data;
+pub mod today_api;
 
 use leptos::prelude::*;
 use leptos_meta::{Meta, MetaTags, Stylesheet, Title, provide_meta_context};
