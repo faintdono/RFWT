@@ -78,9 +78,7 @@ fn item_link(engagement: i64, e: &TimelineEntry) -> (String, &'static str) {
             "Log entry",
         ),
         (_, Some(finding)) => (format!("{base}/findings/{finding}"), "Finding"),
-        (TimelineKind::Evidence, None) if e.loose => {
-            (format!("{base}/checks#check-evidence"), "Not linked yet")
-        }
+        (TimelineKind::Evidence, None) if e.loose => (format!("{base}/unsorted"), "Unsorted"),
         (TimelineKind::Evidence, None) => (format!("{base}/checklist"), "Checklist"),
         // The finding was deleted or renamed since; the list is the nearest place.
         (TimelineKind::Finding, None) => (format!("{base}/findings"), "Findings"),

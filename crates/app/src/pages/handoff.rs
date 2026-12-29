@@ -114,7 +114,9 @@ fn package_message(code: &str) -> Option<&'static str> {
         "short" => Some("Use a passphrase of at least 12 characters."),
         "mismatch" => Some("The passphrases do not match."),
         "no-pentester" => Some("Add a pentester to the team first: the package is opened as them."),
-        "error" => Some("Could not make the package. The server log has details."),
+        "error" => Some(
+            "The file could not be made, and nothing was sent. Try again. If it fails again, an evidence file may be missing or unreadable: tell whoever runs this RFWT.",
+        ),
         _ => None,
     }
 }
@@ -145,10 +147,14 @@ fn import_message(code: &str) -> Option<Result<&'static str, &'static str>> {
                            one imported before, comes from an RFWT this engagement does not \
                            take packages from, or the handoff has finished.",
         ),
-        "invalid" => Err("The package contents are not valid. The server log has details."),
+        "invalid" => Err(
+            "This file opened, but its contents are not what RFWT expects, so nothing was imported. Ask the sender to make the file again with the same or a newer RFWT release.",
+        ),
         "too-large" => Err("The file is too large to import here."),
         "no-file" => Err("Choose a package file."),
-        "error" => Err("Could not import the package. The server log has details."),
+        "error" => Err(
+            "The file could not be imported, and nothing was changed. Try again. If it fails again, ask the sender for a new file with Include every file ticked.",
+        ),
         _ => return None,
     })
 }
@@ -189,6 +195,14 @@ fn OfflineHandoff(
                     .and_then(|c| package_message(&c))
             })
             .flatten()
+    };
+    // After "Preview": what the file would change, as the server worked it
+    // out. Shown as text; nothing was imported.
+    let preview_result = move || {
+        query.with(|q| {
+            (q.get("import").as_deref() == Some("preview"))
+                .then(|| q.get("what").unwrap_or_default())
+        })
     };
     let import_status = move || {
         query
@@ -440,6 +454,20 @@ fn OfflineHandoff(
                     {import_hint.map(|h| view! { <p class="muted">{h}</p> })}
                     {import_status}
                     {move || {
+                        preview_result()
+                            .map(|what| {
+                                view! {
+                                    <div class="form-ok" role="status">
+                                        <p class="m-0">
+                                            "Nothing was imported. This file would change: "
+                                            <span class="mono">{what}</span>
+                                        </p>
+                                        <p class="m-0 mt-1">"To import it, choose the file again and press Import."</p>
+                                    </div>
+                                }
+                            })
+                    }}
+                    {move || {
                         confirm()
                             .map(|fp| {
                                 view! {
@@ -471,6 +499,9 @@ fn OfflineHandoff(
                         <div class="form-actions">
                             <button class="btn" type="submit">
                                 {move || if confirm().is_some() { "Confirm fingerprint and import" } else { "Import" }}
+                            </button>
+                            <button class="btn" type="submit" name="preview" value="yes">
+                                "Preview what it changes"
                             </button>
                         </div>
                     </form>

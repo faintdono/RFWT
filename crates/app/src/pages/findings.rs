@@ -578,6 +578,20 @@ pub fn FindingsPage() -> impl IntoView {
         },
         move |v| fix_filter.set(FixStatus::from_key(&v)),
     );
+    // Saved views of this page's filters. Created here, at the top of the
+    // page, so the server and the browser make its resource in the same order.
+    let saved_views = super::filter_bar::SavedViews::new("findings");
+    let current_filters = Signal::derive(move || {
+        crate::views_api::build_query([
+            ("q", query.get().trim()),
+            ("tax", tax_filter.get().trim()),
+            ("severity", severity_filter.get().map_or("", Severity::key)),
+            ("fix", fix_filter.get().map_or("", FixStatus::key)),
+            ("assignee", assignee_filter.get().trim()),
+        ])
+    });
+    let findings_path =
+        Signal::derive(move || format!("/engagements/{}/findings", id.get().unwrap_or_default()));
     // The finding shown in the preview pane beside the list, kept in the
     // address as `?preview=<id>`. `url_filter` applies it before the first
     // render on the server and in the browser, and the resource is made here,
@@ -839,7 +853,13 @@ pub fn FindingsPage() -> impl IntoView {
                             // Erased to AnyView, like the parts of the finding page:
                             // it keeps the type of this page shallow for rustc.
                             {view! {
-                            <div class="toolbar" role="search" aria-label="Filter findings">
+                            <super::filter_bar::FilterBar
+                                views=saved_views
+                                path=findings_path
+                                current=current_filters
+                                label="Filter findings"
+                                count=Signal::derive(move || format!("Showing {} of {total}", shown.with(Vec::len)))
+                            >
                                 <input
                                     class="toolbar-search"
                                     type="search"
@@ -902,10 +922,7 @@ pub fn FindingsPage() -> impl IntoView {
                                         .map(|k| view! { <option value=k.key()>{k.label()}</option> })
                                         .collect_view()}
                                 </select>
-                                <span class="toolbar-count" role="status">
-                                    {move || format!("Showing {} of {total}", shown.with(Vec::len))}
-                                </span>
-                            </div>
+                            </super::filter_bar::FilterBar>
                             }.into_any()}
                             {move || {
                                 if shown.with(Vec::is_empty) {
@@ -3709,7 +3726,10 @@ const UPLOAD_MESSAGES: &[(&str, &str)] = &[
         "closed",
         "This engagement is closed. A PM can reopen it to make changes.",
     ),
-    ("error", "Upload failed. The server log has details."),
+    (
+        "error",
+        "The file was not saved. Try the upload again. If it fails again, RFWT could not write to its files folder: tell whoever runs this RFWT.",
+    ),
 ];
 
 #[component]

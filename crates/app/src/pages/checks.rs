@@ -302,7 +302,13 @@ pub fn ChecksPage() -> impl IntoView {
                         c.unlinked_evidence.count,
                         c.unlinked_evidence.items.len(),
                         "Captured, but not attached to a finding or a checklist item. Attach each one or delete it, so nothing captured is lost.",
-                        evidence_table(c.unlinked_evidence.items),
+                        view! {
+                            <p class="mb-3">
+                                <a href=format!("/engagements/{eid}/unsorted")>"Attach or delete them on the Unsorted page"</a>
+                            </p>
+                            {evidence_table(c.unlinked_evidence.items)}
+                        }
+                            .into_any(),
                     )}
                     {check_section(
                         "no-evidence",

@@ -187,7 +187,10 @@ impl fmt::Display for AppError {
             Self::NotFound => f.write_str(crate::model::MSG_NOT_FOUND),
             Self::Forbidden => f.write_str("Your role on this engagement does not allow that."),
             Self::Invalid(msg) => f.write_str(msg),
-            Self::Internal => f.write_str("Something went wrong. The server log has details."),
+            Self::Internal => f.write_str(
+                "RFWT could not finish that because of an internal error. Try again; if it keeps \
+                 failing, tell whoever runs this RFWT what you were doing and when.",
+            ),
         }
     }
 }

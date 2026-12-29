@@ -1050,6 +1050,8 @@ async fn import_package(
     }
 
     let (mut bytes, mut passphrase, mut fingerprint) = (None, String::new(), String::new());
+    // Set by the "Preview" button: report what the file would change, import nothing.
+    let mut preview_only = false;
     loop {
         match form.next_field().await {
             Ok(Some(field)) => match field.name() {
@@ -1059,6 +1061,9 @@ async fn import_package(
                 },
                 Some("passphrase") => passphrase = field.text().await.unwrap_or_default(),
                 Some("fingerprint") => fingerprint = field.text().await.unwrap_or_default(),
+                Some("preview") => {
+                    preview_only = !field.text().await.unwrap_or_default().is_empty()
+                }
                 _ => {}
             },
             Ok(None) => break,
@@ -1105,6 +1110,42 @@ async fn import_package(
         return back("other-engagement");
     }
     let confirmed = fingerprint.trim() == opened.manifest.signer.instance_id;
+    if preview_only {
+        // The same checks as an import, in a transaction that is rolled back.
+        return match import::preview(&app.pool, &app.files_dir, &opened, confirmed).await {
+            Ok(preview) => {
+                let mut what = preview.changes.to_string();
+                for finding in &preview.findings {
+                    what.push_str(if finding.added {
+                        "; new: "
+                    } else {
+                        "; changed: "
+                    });
+                    what.push_str(&finding.title);
+                }
+                // Kept short enough for an address; the page shows it as text.
+                let what: String = what.chars().take(1_200).collect();
+                let query = rfwt_app::views_api::build_query([
+                    ("import", "preview"),
+                    ("what", what.as_str()),
+                ]);
+                Redirect::to(&format!("/engagements/{id}/handoff?{query}")).into_response()
+            }
+            Err(PackageError::Unconfirmed(fp)) => {
+                Redirect::to(&format!("/engagements/{id}/handoff?import=confirm&fp={fp}"))
+                    .into_response()
+            }
+            Err(e) => {
+                eprintln!("preview for engagement {id}: {e}");
+                back(match e {
+                    PackageError::MissingFile(_) => "missing-file",
+                    PackageError::Rejected(_) => "rejected",
+                    PackageError::Invalid(_) => "invalid",
+                    _ => "error",
+                })
+            }
+        };
+    }
     match import::apply(&app.pool, &app.files_dir, &opened, confirmed).await {
         Ok(applied) => {
             let _ = activity::record(

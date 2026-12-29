@@ -2182,7 +2182,7 @@ async fn the_menu_counts_what_waits_and_handoff_has_its_own_page() {
     assert_eq!(page.status(), StatusCode::OK);
     let html = body_string(page).await;
     assert!(html.contains("Only a PM hands this engagement off"));
-    assert!(!html.contains("Offline handoff") && !html.contains("name=\"file\""));
+    assert!(!html.contains("Offline handoff") && !html.contains("id=\"import-file\""));
     let page = send(
         &router,
         get(&format!("/engagements/{engagement}/members"), Some(&vera)),
@@ -3335,4 +3335,130 @@ async fn saved_views_belong_to_the_person_signed_in() {
         )),
         "the saved view is not a link to its own page"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_handoff_file_can_be_previewed_before_it_is_imported() {
+    use rfwt_app::backend::package::{KdfParams, Kind, collect, import};
+
+    const PASS: &str = "offline handoff 1";
+    const FAST: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let _serial = serial();
+    let hub_dir = TempDir::new("pv-hub");
+    let field_dir = TempDir::new("pv-field");
+    let (router, pool, engagement) = start(hub_dir.path()).await;
+    let cookie = sign_in(&router).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess'",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let issue = collect::make(
+        &pool,
+        &hub_dir.path().join("files"),
+        engagement,
+        Kind::Issue,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+    let field = connect(&db_url(field_dir.path())).await.unwrap();
+    let field_files = field_dir.path().join("files");
+    let opened = rfwt_app::backend::package::open(&issue.file, PASS).unwrap();
+    let copy = import::import_issue(&field, &field_files, &opened, "tess", true)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Stored XSS in search', 'high', ?)",
+    )
+    .bind(copy.engagement_id)
+    .bind(copy.user_id)
+    .execute(&field)
+    .await
+    .unwrap();
+    let ret = collect::make(
+        &field,
+        &field_files,
+        copy.engagement_id,
+        Kind::Return,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+    let field_id = rfwt_app::backend::package::open(&ret.file, PASS)
+        .unwrap()
+        .manifest
+        .signer
+        .instance_id;
+    let findings = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM findings WHERE engagement_id = ?")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        n
+    };
+    let before = findings().await;
+    let upload = |fields: &[(&str, &str)]| {
+        let (content_type, body) = multipart(fields, &ret.file);
+        Request::post(format!("/engagements/{engagement}/package/import"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // A preview needs the same confirmation as an import, and imports nothing.
+    let r = send(&router, upload(&[("passphrase", PASS), ("preview", "yes")])).await;
+    let to = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(to.contains("/handoff?import=confirm&fp="), "{to}");
+    let r = send(
+        &router,
+        upload(&[
+            ("passphrase", PASS),
+            ("fingerprint", field_id.as_str()),
+            ("preview", "yes"),
+        ]),
+    )
+    .await;
+    let to = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(to.contains("/handoff?import=preview&what="), "{to}");
+    assert_eq!(findings().await, before, "a preview imports nothing");
+    // The page says what would change, including the new finding's title.
+    let page = send(&router, get(&to, Some(&cookie))).await;
+    let html = body_string(page).await;
+    assert!(html.contains("Nothing was imported"));
+    assert!(html.contains("findings +1"), "{to}");
+    assert!(html.contains("Stored XSS in search"));
+
+    // The import itself still works afterwards, and changes what was promised.
+    let r = send(
+        &router,
+        upload(&[("passphrase", PASS), ("fingerprint", field_id.as_str())]),
+    )
+    .await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=ok")
+    );
+    assert_eq!(findings().await, before + 1);
 }

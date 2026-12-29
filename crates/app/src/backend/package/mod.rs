@@ -99,7 +99,10 @@ impl std::fmt::Display for PackageError {
                 "First package from the RFWT with fingerprint {id}. Confirm the fingerprint with \
                  the sender, then import again."
             ),
-            Self::Internal => f.write_str("Something went wrong. The log has details."),
+            Self::Internal => f.write_str(
+                "RFWT could not finish that because of an internal error. Try again; if it keeps \
+                 failing, tell whoever runs this RFWT what you were doing and when.",
+            ),
         }
     }
 }
