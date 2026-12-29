@@ -1,8 +1,8 @@
 # System design: fast, small, online and offline
 
 Status: proposal, 2026-12-29. Phases 1 and 2 and the core of phase 3
-(section 8) are built, and phase 4 was measured and found unnecessary;
-results are in sections 6, 6.1, 6.2 and 6.3. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
+(section 8) are built, and phases 4 and 5 were measured and found unnecessary;
+results are in sections 6 and 6.1 to 6.4. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
 what to change, in order.
 
 Related: [PRODUCT.md](../PRODUCT.md), [roadmap.md](roadmap.md),
@@ -544,6 +544,52 @@ The timing check stays in the code so the question can be asked again:
 hand with the command in its comment. Revisit if it shows search above
 200 ms on a real engagement.
 
+### 6.4 Phase 5: measured, not built
+
+Phase 5 proposed shrinking the WASM by splitting it per page or hydrating
+only interactive parts (section 4.6), "if still needed" after phase 1. So the
+question was measured: what does a page load cost now?
+
+Release build with the site embedded, Chrome on the same machine, signed in,
+example engagement. Times in milliseconds from the start of navigation.
+
+| Page | Cache | CPU | First paint | WASM ready | All work done |
+|---|---|---|---|---|---|
+| Overview | cold | normal | 116 | 123 | 155 |
+| Overview | warm | normal | 88 to 92 | 100 to 102 | 120 to 129 |
+| Overview | cold | 4x slower | 144 | 308 | 477 |
+| Overview | warm | 4x slower | 140 to 148 | 307 to 323 | 469 to 486 |
+| Findings | cold | normal | 108 | 113 | 158 |
+| Findings | warm | normal | 84 to 96 | 94 to 110 | 118 to 140 |
+| Findings | cold | 4x slower | 224 | 294 | 471 |
+| Findings | warm | 4x slower | 140 to 228 | 288 to 302 | 469 to 474 |
+
+At normal speed no task on the page ran longer than 50 ms. A cold load
+transfers 1.52 MB of WASM and a warm one 300 bytes (the `304` answer).
+
+Decision: **do not split the WASM.**
+
+- The page is drawn by the server, so it is readable at about 0.1 s whatever
+  the WASM does; the WASM is ready about 10 ms later and everything is
+  settled within 0.16 s. On a machine four times slower it is 0.5 s.
+- On one machine (the offline case) transfer is free. Over a network the
+  cold transfer happens once per release: 1.5 MB is about one second at
+  12 Mbit/s, then nothing.
+- In the binary the WASM is 1.5 MB of 63 MB. It is not what makes RFWT large.
+- Splitting per page or moving to islands touches every page and the
+  hydration rules that already caused faults once, for a gain nobody would
+  see.
+
+Revisit if the WASM passes its CI budget (7 MB) or a real user reports a
+slow first load. The measurement is repeatable: `tools/measure-load.mjs`.
+
+Not measured: Firefox and Safari, a slow network, and what the WASM is made
+of (no size profiler was run, because nothing called for one).
+
+What is still large is the server binary (63 MB against a first target of
+40) and the image (140 MB against 60); section 6 lists the two options not
+tried yet: a static musl binary on an empty base image, and `opt-level = "s"`.
+
 ## 7. Trade-offs and open questions
 
 | Decision | Chosen | Cost |
@@ -580,7 +626,7 @@ Open, for the maintainers:
 | 2 (built) | 4.4 portable layout, first run in the browser, local Docker, macOS binaries | 1 to 2 weeks | Plug and play |
 | 3 (core built) | 4.5 handoff: one code then keys, import with nothing typed. Not yet: new files only, streaming, changes view, drop anywhere | 1 to 2 weeks | Offline handoff |
 | 4 (not needed) | 4.3 single writer, FTS5 search, live marker: measured, nothing slow (section 6.3) | Done | Speed |
-| 5 | 4.6 WASM size, if still needed | Open | Speed |
+| 5 (not needed) | 4.6 WASM size: measured, pages interactive in 0.16 s (section 6.4) | Done | Speed |
 
 Phase 1 changes no behaviour and no data, and gives most of the gain. Each
 later phase follows the roadmap rules: packages, API parity, integrity, air
