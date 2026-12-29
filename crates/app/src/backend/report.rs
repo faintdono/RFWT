@@ -1,12 +1,18 @@
 //! Engagement exports for reporting: a JSON bundle other tools can import, and
 //! a Markdown report draft. Both are read-only views over the stored data;
 //! screenshots are referenced by download path and SHA-256, not embedded.
+//!
+//! Two shorter exports are cut from the same data for other readers: a
+//! summary of the findings ([`summary_markdown`]), and the time line and
+//! targets for the client's defenders ([`defenders_markdown`],
+//! [`defenders_csv`]). Neither carries evidence, so neither can carry the
+//! original of a redacted item.
 
 use serde::Serialize;
 use sqlx::SqlitePool;
 
 use super::AppError;
-use crate::model::{FixStatus, ItemStatus, Severity};
+use crate::model::{FixStatus, ItemStatus, ScopeSection, Severity, csv_row};
 use crate::taxonomy_data::Kind;
 
 #[derive(Serialize)]
@@ -642,7 +648,273 @@ pub fn markdown(export: &Export) -> String {
     md
 }
 
-/// Table cell text: no pipes or line breaks.
+/// The label of a stored fix status, or the key itself if it is not known.
+fn fix_label(key: &str) -> &str {
+    match FixStatus::from_key(key) {
+        Some(s) => s.label(),
+        None => key,
+    }
+}
+
+/// Text on one line with nothing Markdown reads as markup at its start.
+fn inline(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Text as inline code. A backtick inside would end the code span.
+fn code(text: &str) -> String {
+    format!("`{}`", inline(text).replace('`', "'"))
+}
+
+/// A short summary for someone who will not read the write-ups: the
+/// engagement, its dates and scope, the findings counted by severity and by
+/// fix status, then one line per finding. No descriptions, notes or evidence.
+pub fn summary_markdown(export: &Export) -> String {
+    let e = &export.engagement;
+    let mut md = String::new();
+    let mut line = |s: &str| {
+        md.push_str(s);
+        md.push('\n');
+    };
+    line(&format!("# {}: summary of findings", inline(&e.name)));
+    line("");
+    line(&format!(
+        "{} · {} · {} to {} · exported {}",
+        inline(&e.client),
+        inline(&e.kind),
+        e.starts_on,
+        e.ends_on,
+        export.exported_at
+    ));
+    line("");
+
+    line("## Scope");
+    line("");
+    let entries = export
+        .rules_of_engagement
+        .as_ref()
+        .map(|r| r.entries.as_slice())
+        .unwrap_or_default();
+    let listed = |section: ScopeSection| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|x| x.section == section)
+            .map(|x| code(&x.value))
+            .collect()
+    };
+    let (inside, outside) = (listed(ScopeSection::In), listed(ScopeSection::Out));
+    if inside.is_empty() && outside.is_empty() && e.scope.is_empty() {
+        line("No scope was recorded.");
+    }
+    if !inside.is_empty() {
+        line(&format!("- In scope: {}", inside.join(", ")));
+    }
+    if !outside.is_empty() {
+        line(&format!("- Out of scope: {}", outside.join(", ")));
+    }
+    // The engagement's own scope lines, from before the Scope page.
+    for s in &e.scope {
+        line(&format!("- {}", code(s)));
+    }
+    line("");
+
+    line("## Findings");
+    line("");
+    if export.findings.is_empty() {
+        line("No findings were recorded.");
+        return md;
+    }
+    line(&format!("{} in total.", export.findings.len()));
+    line("");
+    line("| Severity | Findings |");
+    line("|---|---|");
+    for s in Severity::ALL {
+        let n = export.findings.iter().filter(|f| f.severity == *s).count();
+        line(&format!("| {} | {n} |", s.label()));
+    }
+    line("");
+    line("| Fix status | Findings |");
+    line("|---|---|");
+    for s in FixStatus::ALL {
+        let n = export
+            .findings
+            .iter()
+            .filter(|f| f.fix_status == s.key())
+            .count();
+        line(&format!("| {} | {n} |", s.label()));
+    }
+    line("");
+    line("| # | Severity | Finding | Target | Fix status |");
+    line("|---|---|---|---|---|");
+    // Most severe first, as `collect` sorted them.
+    for (n, f) in export.findings.iter().enumerate() {
+        line(&format!(
+            "| {} | {} | {} | {} | {} |",
+            n + 1,
+            f.severity.label(),
+            cell(&f.title),
+            if f.target.trim().is_empty() {
+                "–".to_owned()
+            } else {
+                cell(&code(&f.target))
+            },
+            fix_label(&f.fix_status)
+        ));
+    }
+    md
+}
+
+/// One thing testing touched, and where RFWT knows it from.
+struct Touched {
+    target: String,
+    /// "Asset web01 (Host)", "Operation log" and so on, joined by "; ".
+    from: Vec<String>,
+}
+
+/// The targets and addresses testing touched, for the defenders' list: the
+/// assets with their addresses, the destinations in the operation log and the
+/// targets of findings. Each once, in that order, compared without case.
+/// From a finding only its target is used, never its title or text.
+fn touched(export: &Export) -> Vec<Touched> {
+    let mut out: Vec<Touched> = Vec::new();
+    let mut add = |target: &str, from: String| {
+        let target = inline(target);
+        if target.is_empty() {
+            return;
+        }
+        match out
+            .iter_mut()
+            .find(|t| t.target.eq_ignore_ascii_case(&target))
+        {
+            Some(t) if t.from.contains(&from) => {}
+            Some(t) => t.from.push(from),
+            None => out.push(Touched {
+                target,
+                from: vec![from],
+            }),
+        }
+    };
+    for a in &export.assets {
+        let kind = crate::model::AssetKind::from_key(&a.kind).map_or("Asset", |k| k.label());
+        let from = format!("Asset {} ({kind})", inline(&a.name));
+        if a.addresses.is_empty() {
+            add(&a.name, from.clone());
+        }
+        for address in &a.addresses {
+            add(address, from.clone());
+        }
+    }
+    for o in &export.oplog {
+        add(&o.destination, "Operation log".to_owned());
+    }
+    for f in &export.findings {
+        add(&f.target, "Finding target".to_owned());
+    }
+    out
+}
+
+/// For the client's defenders: when the testers did what, from where and
+/// against what, so alerts can be matched to the test, then every target and
+/// address touched. Only the time, source, destination, tool and command of
+/// a log entry are given: not its output or note, who ran it, or anything
+/// written on a finding.
+pub fn defenders_markdown(export: &Export) -> String {
+    let e = &export.engagement;
+    let mut md = String::new();
+    let mut line = |s: &str| {
+        md.push_str(s);
+        md.push('\n');
+    };
+    line(&format!("# {}: testing activity", inline(&e.name)));
+    line("");
+    line(&format!(
+        "{} · {} to {} · exported {} · times in UTC",
+        inline(&e.client),
+        e.starts_on,
+        e.ends_on,
+        export.exported_at
+    ));
+    line("");
+    line("## Time line");
+    line("");
+    if export.oplog.is_empty() {
+        line("No actions were logged.");
+    } else {
+        line("| Time (UTC) | Source | Destination | Tool | Command |");
+        line("|---|---|---|---|---|");
+        for o in &export.oplog {
+            line(&format!(
+                "| {} | {} | {} | {} | {} |",
+                cell(&o.at),
+                cell(&o.source),
+                cell(&o.destination),
+                cell(&o.tool),
+                if o.command.trim().is_empty() {
+                    String::new()
+                } else {
+                    cell(&code(&o.command))
+                }
+            ));
+        }
+    }
+    line("");
+    line("## Targets and addresses touched");
+    line("");
+    let targets = touched(export);
+    if targets.is_empty() {
+        line("None recorded.");
+    } else {
+        line("| Target or address | Known from |");
+        line("|---|---|");
+        for t in &targets {
+            line(&format!(
+                "| {} | {} |",
+                cell(&code(&t.target)),
+                cell(&t.from.join("; "))
+            ));
+        }
+    }
+    md
+}
+
+/// The defenders' list as CSV: one `Action` row per log entry in time order,
+/// then one `Target` row per target or address touched. Cells are written by
+/// [`csv_row`], which keeps a spreadsheet from reading one as a formula.
+pub fn defenders_csv(export: &Export) -> String {
+    let mut out = csv_row([
+        "Record",
+        "Time (UTC)",
+        "Source",
+        "Destination",
+        "Tool",
+        "Command",
+        "Known from",
+    ]);
+    for o in &export.oplog {
+        out.push_str(&csv_row([
+            "Action",
+            o.at.as_str(),
+            &o.source,
+            &o.destination,
+            &o.tool,
+            &o.command,
+            "Operation log",
+        ]));
+    }
+    for t in touched(export) {
+        out.push_str(&csv_row([
+            "Target",
+            "",
+            "",
+            &t.target,
+            "",
+            "",
+            &t.from.join("; "),
+        ]));
+    }
+    out
+}
+
 /// `CWE-79 Improper Neutralization of Input ...`, or just the id.
 fn tag_text(tag: &Tag) -> String {
     if tag.name.is_empty() {
@@ -652,6 +924,7 @@ fn tag_text(tag: &Tag) -> String {
     }
 }
 
+/// Table cell text: no pipes or line breaks.
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
@@ -762,5 +1035,184 @@ mod tests {
         );
         assert!(j.contains("\"id\": \"CWE-79\""), "{j}");
         assert!(!j.contains("\"attack\""), "empty lists are left out: {j}");
+    }
+
+    /// Two findings, two log entries and an asset, with text in every field
+    /// the short exports must leave out.
+    fn sample() -> Export {
+        let finding =
+            |id: i64, title: &str, severity: Severity, fix: FixStatus, target: &str| Finding {
+                id,
+                title: title.into(),
+                severity,
+                fix_status: fix.key().to_owned(),
+                retest_note: "SECRET retest note".into(),
+                retested_on: None,
+                cvss_vector: String::new(),
+                cvss_score: None,
+                target: target.into(),
+                description: "SECRET description".into(),
+                impact: "SECRET impact".into(),
+                remediation: "SECRET remediation".into(),
+                references: vec!["SECRET reference".into()],
+                checklist_ref: None,
+                reported_by: "SECRET reporter".into(),
+                created_at: "2026-12-01 10:00".into(),
+                updated_at: "2026-12-01 10:00".into(),
+                assignee: None,
+                cwe: vec![],
+                attack: vec![],
+                evidence: vec![Evidence {
+                    id: 1,
+                    kind: "tool".into(),
+                    title: "SECRET evidence title".into(),
+                    body: "SECRET evidence body".into(),
+                    body2: String::new(),
+                    file_name: None,
+                    download: None,
+                    sha256: "ab".repeat(32),
+                    added_by: "Tess".into(),
+                    added_at: "2026-12-01 10:00".into(),
+                    redacted: false,
+                    redacted_sha256: None,
+                }],
+            };
+        let entry = |at: &str, destination: &str, command: &str| OplogEntry {
+            at: at.into(),
+            operator: "SECRET operator".into(),
+            source: "10.0.0.5".into(),
+            destination: destination.into(),
+            user_context: "SECRET context".into(),
+            tool: "nmap".into(),
+            command: command.into(),
+            output: "SECRET output".into(),
+            note: "SECRET log note".into(),
+            finding_id: Some(1),
+            attack: vec![],
+        };
+        Export {
+            format: "rfwt-engagement/1",
+            exported_at: "2026-12-05T00:00:00Z".into(),
+            engagement: Engagement {
+                id: 1,
+                name: "Acme web".into(),
+                client: "Acme".into(),
+                kind: "Web".into(),
+                starts_on: "2026-12-01".into(),
+                ends_on: "2026-12-05".into(),
+                status: "active".into(),
+                scope: vec!["*.acme.test".into()],
+            },
+            findings: vec![
+                finding(
+                    1,
+                    "SQL injection",
+                    Severity::High,
+                    FixStatus::PendingFix,
+                    "app.acme.test",
+                ),
+                finding(
+                    2,
+                    "Verbose | errors",
+                    Severity::Low,
+                    FixStatus::Fixed,
+                    "APP.acme.test",
+                ),
+                finding(3, "Old TLS", Severity::Low, FixStatus::PendingFix, ""),
+            ],
+            checklist: vec![],
+            oplog: vec![
+                entry("2026-12-01T09:00:00Z", "10.0.0.9", "=cmd|' /C calc'!A0"),
+                entry(
+                    "2026-12-01T09:30:00Z",
+                    "app.acme.test",
+                    "nmap -sV app.acme.test",
+                ),
+            ],
+            cleanup: vec![],
+            assets: vec![ExportAsset {
+                name: "web01".into(),
+                kind: "host".into(),
+                addresses: vec!["10.0.0.9".into(), "web01.acme.test".into()],
+                notes: "SECRET asset notes".into(),
+                scope: "in".into(),
+                findings: vec![1],
+            }],
+            rules_of_engagement: None,
+        }
+    }
+
+    #[test]
+    fn summary_counts_and_lists_findings_without_their_text() {
+        let md = summary_markdown(&sample());
+        assert!(md.starts_with("# Acme web: summary of findings\n"), "{md}");
+        assert!(md.contains("Acme · Web · 2026-12-01 to 2026-12-05"), "{md}");
+        assert!(md.contains("- `*.acme.test`"), "{md}");
+        assert!(md.contains("3 in total."), "{md}");
+        for row in [
+            "| Critical | 0 |",
+            "| High | 1 |",
+            "| Low | 2 |",
+            "| Pending fix | 2 |",
+            "| Fixed | 1 |",
+            "| Risk accepted | 0 |",
+            "| 1 | High | SQL injection | `app.acme.test` | Pending fix |",
+            "| 2 | Low | Verbose \\| errors | `APP.acme.test` | Fixed |",
+            "| 3 | Low | Old TLS | – | Pending fix |",
+        ] {
+            assert!(md.contains(row), "{row} missing from:\n{md}");
+        }
+        assert!(!md.contains("SECRET"), "{md}");
+
+        let mut none = sample();
+        none.findings.clear();
+        none.engagement.scope.clear();
+        let md = summary_markdown(&none);
+        assert!(md.contains("No scope was recorded."), "{md}");
+        assert!(md.contains("No findings were recorded."), "{md}");
+    }
+
+    #[test]
+    fn defenders_list_has_the_time_line_and_targets_and_nothing_internal() {
+        let export = sample();
+        let md = defenders_markdown(&export);
+        assert!(md.starts_with("# Acme web: testing activity\n"), "{md}");
+        for row in [
+            "| Time (UTC) | Source | Destination | Tool | Command |",
+            "| 2026-12-01T09:30:00Z | 10.0.0.5 | app.acme.test | nmap | `nmap -sV app.acme.test` |",
+            // The asset's address and the log's destination are one target.
+            "| `10.0.0.9` | Asset web01 (Host); Operation log |",
+            "| `web01.acme.test` | Asset web01 (Host) |",
+            // Two findings on the same host, written in different case.
+            "| `app.acme.test` | Operation log; Finding target |",
+        ] {
+            assert!(md.contains(row), "{row} missing from:\n{md}");
+        }
+        assert_eq!(md.matches("app.acme.test` |").count(), 2, "{md}");
+
+        let csv = defenders_csv(&export);
+        let rows: Vec<&str> = csv.split("\r\n").collect();
+        assert_eq!(
+            rows[0],
+            "Record,Time (UTC),Source,Destination,Tool,Command,Known from"
+        );
+        // A command that a spreadsheet would run is kept as text.
+        assert_eq!(
+            rows[1],
+            "Action,2026-12-01T09:00:00Z,10.0.0.5,10.0.0.9,nmap,'=cmd|' /C calc'!A0,Operation log"
+        );
+        assert_eq!(
+            rows[3],
+            "Target,,,10.0.0.9,,,Asset web01 (Host); Operation log"
+        );
+        assert_eq!(rows.len(), 1 + 2 + 3 + 1, "{csv}");
+
+        for text in [&md, &csv] {
+            assert!(!text.contains("SECRET"), "{text}");
+            assert!(
+                !text.contains("SQL injection"),
+                "finding titles stay out: {text}"
+            );
+        }
     }
 }

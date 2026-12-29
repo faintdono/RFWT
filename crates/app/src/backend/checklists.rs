@@ -100,6 +100,47 @@ pub async fn template_items(
         .collect())
 }
 
+/// What [`copy_template`] would add to an engagement: the template's items
+/// whose refs are not on it yet, in template order, and how many it would
+/// skip because their refs are. Reads only.
+pub async fn template_preview(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    template_id: i64,
+) -> Result<(Vec<TemplateItem>, i64), AppError> {
+    let template: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM checklist_templates WHERE id = ?")
+            .bind(template_id)
+            .fetch_optional(pool)
+            .await?;
+    if template.is_none() {
+        return Err(AppError::invalid(
+            "That checklist no longer exists. Close this dialog and open it again to see the current list.",
+        ));
+    }
+    let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT t.ref, t.category, t.title,
+                EXISTS (SELECT 1 FROM checklist_items i
+                        WHERE i.engagement_id = ?1 AND i.ref = t.ref)
+         FROM checklist_template_items t WHERE t.template_id = ?2 ORDER BY t.position",
+    )
+    .bind(engagement_id)
+    .bind(template_id)
+    .fetch_all(pool)
+    .await?;
+    let skipped = rows.iter().filter(|r| r.3).count() as i64;
+    let items = rows
+        .into_iter()
+        .filter(|r| !r.3)
+        .map(|(item_ref, category, title, _)| TemplateItem {
+            item_ref,
+            category,
+            title,
+        })
+        .collect();
+    Ok((items, skipped))
+}
+
 /// Copies a template's items to the end of an engagement's checklist,
 /// skipping refs it already has. Returns how many were added.
 pub async fn copy_template(
@@ -112,7 +153,11 @@ pub async fn copy_template(
             .bind(template_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let (name,) = template.ok_or_else(|| AppError::invalid("That checklist no longer exists."))?;
+    let (name,) = template.ok_or_else(|| {
+        AppError::invalid(
+            "That checklist no longer exists. Close this dialog and open it again to see the current list.",
+        )
+    })?;
     let added = sqlx::query(
         "INSERT OR IGNORE INTO checklist_items (engagement_id, position, source, ref, category, title)
          SELECT ?1, (SELECT COALESCE(MAX(position), 0) FROM checklist_items WHERE engagement_id = ?1) + t.position,
@@ -237,3 +282,39 @@ pub async fn engagement_csv(pool: &SqlitePool, engagement_id: i64) -> Result<Str
 
 /// checklist_item_id, finding's checklist_ref, evidence id, kind, title
 type ProofRow = (Option<i64>, Option<String>, i64, String, String);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_preview_lists_what_copying_then_adds() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for sql in [
+            "INSERT INTO users (username, display_name, password_hash) VALUES ('a', 'Ann', 'x')",
+            "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+             VALUES ('E', 'C', 'K', '2026-01-01', '2026-01-02', 'active')",
+            "INSERT INTO checklist_templates (id, name, engagement_type) VALUES (900, 'Mine', 'Web')",
+            "INSERT INTO checklist_template_items (template_id, position, ref, category, title)
+             VALUES (900, 1, 'M-1', 'Auth', 'Login'), (900, 2, 'M-2', 'Auth', 'Logout'),
+                    (900, 3, 'M-3', 'Input', 'Injection')",
+            "INSERT INTO checklist_items (engagement_id, position, source, ref, category, title)
+             VALUES (1, 1, 'Other', 'M-2', 'Auth', 'Logout')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let (items, skipped) = template_preview(&pool, 1, 900).await.unwrap();
+        let refs: Vec<&str> = items.iter().map(|i| i.item_ref.as_str()).collect();
+        assert_eq!(refs, ["M-1", "M-3"]);
+        assert_eq!(skipped, 1);
+        // The preview wrote nothing, and the copy adds exactly what it listed.
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(copy_template(&mut conn, 1, 900).await.unwrap(), 2);
+        drop(conn);
+        let (items, skipped) = template_preview(&pool, 1, 900).await.unwrap();
+        assert!(items.is_empty());
+        assert_eq!(skipped, 3);
+        assert!(template_preview(&pool, 1, 901).await.is_err());
+    }
+}

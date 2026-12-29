@@ -11,6 +11,7 @@ pub mod cvss;
 pub mod live_api;
 pub mod model;
 mod pages;
+pub mod preview_api;
 pub mod redact;
 pub mod redaction_api;
 pub mod scope_api;
@@ -138,6 +139,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("scope") view=pages::ScopePage/>
                         <Route path=path!("assets") view=pages::AssetsPage/>
                         <Route path=path!("activity") view=ActivityPage/>
+                        <Route path=path!("export") view=pages::ExportPage/>
                     </ParentRoute>
                     // Admin pages render for administrators only (ADR-0001).
                     <ParentRoute path=path!("admin") view=AdminLayout>
@@ -151,6 +153,7 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("ai-access") view=|| view! { <Redirect path="/admin/api"/> }/>
                     <Route path=path!("account") view=AccountPage/>
                     <Route path=path!("search") view=SearchPage/>
+                    <Route path=path!("help") view=pages::HelpPage/>
                 </ParentRoute>
             </Routes>
         </Router>
