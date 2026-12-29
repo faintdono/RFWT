@@ -5,6 +5,7 @@ pub mod assets;
 pub mod assignee;
 pub mod auth;
 pub mod checklists;
+pub mod checks;
 pub mod cleanup;
 pub mod evidence;
 pub mod example;
@@ -24,9 +25,11 @@ pub mod scope_match;
 pub mod search;
 pub mod security;
 pub mod taxonomy;
+pub mod timeline;
 pub mod tokens;
 pub mod totp;
 pub mod trash;
+pub mod views;
 
 use std::{fmt, path::PathBuf, str::FromStr};
 

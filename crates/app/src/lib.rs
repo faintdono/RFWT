@@ -6,6 +6,7 @@ pub mod api;
 pub mod assets_api;
 #[cfg(feature = "ssr")]
 pub mod backend;
+pub mod checks_api;
 pub mod cvss;
 pub mod live_api;
 pub mod model;
@@ -15,6 +16,8 @@ pub mod redaction_api;
 pub mod scope_api;
 pub mod taxonomy_api;
 pub mod taxonomy_data;
+pub mod timeline_api;
+pub mod views_api;
 
 use leptos::prelude::*;
 use leptos_meta::{Meta, MetaTags, Stylesheet, Title, provide_meta_context};
@@ -135,6 +138,8 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("scope") view=pages::ScopePage/>
                         <Route path=path!("assets") view=pages::AssetsPage/>
                         <Route path=path!("activity") view=ActivityPage/>
+                        <Route path=path!("checks") view=pages::ChecksPage/>
+                        <Route path=path!("timeline") view=pages::TimelinePage/>
                     </ParentRoute>
                     // Admin pages render for administrators only (ADR-0001).
                     <ParentRoute path=path!("admin") view=AdminLayout>
