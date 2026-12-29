@@ -310,7 +310,7 @@ pub async fn for_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TokenScope;
+    use crate::{backend::activity, model::TokenScope};
 
     async fn run(pool: &SqlitePool, sql: &str) {
         sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
@@ -535,5 +535,154 @@ mod tests {
         let cleanup = r.hits.iter().filter(|h| h.kind == SearchKind::Cleanup);
         assert_eq!(cleanup.count(), PER_KIND);
         assert_eq!(r.truncated, [SearchKind::Cleanup]);
+    }
+
+    /// Not a test: prints how long search, the live marker and a write take
+    /// on a large engagement. Run it when changing how these read or write:
+    ///
+    /// ```sh
+    /// cargo test -p rfwt-app --features ssr --locked \
+    ///   --config 'profile.dev.package.libsqlite3-sys.opt-level=3' \
+    ///   -- --ignored --nocapture timings_on_a_large_engagement
+    /// ```
+    #[tokio::test]
+    #[ignore = "prints timings; run by hand"]
+    async fn timings_on_a_large_engagement() {
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("rfwt-timings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::backend::connect_file(&dir.join("rfwt.db"))
+            .await
+            .unwrap();
+        run(
+            &pool,
+            "INSERT INTO users (id, username, display_name, password_hash) VALUES (1, 'u', 'U', 'x');
+             INSERT INTO engagements (id, name, client, kind, starts_on, ends_on, status)
+               VALUES (1, 'Big', 'C', 'Web', '2026-01-01', '2026-01-31', 'active');
+             INSERT INTO members (engagement_id, user_id, role) VALUES (1, 1, 'pentester');",
+        )
+        .await;
+        // About 1 kB per finding, 2 kB per evidence body, 300 bytes per log output.
+        let filler = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod ";
+        let seed = Instant::now();
+        run(
+            &pool,
+            &format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                 INSERT INTO findings (engagement_id, title, severity, description, created_by)
+                 SELECT 1, 'Finding ' || i, 'low', replace(hex(zeroblob(7)), '00', '{filler}') || i, 1 FROM n;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+                 INSERT INTO evidence (engagement_id, kind, title, body, sha256, created_by)
+                 SELECT 1, 'output', 'Scan ' || i, replace(hex(zeroblob(14)), '00', '{filler}') || i, 'x', 1 FROM n;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000)
+                 INSERT INTO oplog_entries (engagement_id, at, operator, command, output)
+                 SELECT 1, '2026-01-02T00:00:00Z', 'op', 'cmd ' || i, replace(hex(zeroblob(2)), '00', '{filler}') || i FROM n;
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+                 INSERT INTO checklist_items (engagement_id, position, source, ref, category, title, note)
+                 SELECT 1, i, 'L', 'A-' || i, 'c', 't', '{filler}' || i FROM n;
+                 UPDATE evidence SET body = body || ' needle-in-haystack' WHERE id = 19999;"
+            ),
+        )
+        .await;
+        let mut tx = pool.begin().await.unwrap();
+        for i in 0..2000 {
+            activity::append(
+                &mut tx,
+                1,
+                Some(1),
+                "u",
+                "finding.updated",
+                &format!("Edit {i}"),
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let size = std::fs::metadata(dir.join("rfwt.db")).unwrap().len();
+        println!(
+            "seeded in {:?}: 2000 findings, 20000 evidence, 50000 log entries, 3000 items, \
+             2000 activity entries; database {} MB",
+            seed.elapsed(),
+            size / 1_000_000
+        );
+
+        for query in ["needle-in-haystack", "no-such-text-anywhere", "lorem"] {
+            let mut best = std::time::Duration::MAX;
+            let mut hits = 0;
+            for _ in 0..3 {
+                let t = Instant::now();
+                hits = for_user(&pool, 1, query).await.unwrap().hits.len();
+                best = best.min(t.elapsed());
+            }
+            println!("search {query:24} {hits:3} hits  {best:?}");
+        }
+        let user = crate::model::CurrentUser {
+            id: 1,
+            username: "u".into(),
+            display_name: "U".into(),
+            is_admin: false,
+        };
+        let t = Instant::now();
+        for _ in 0..100 {
+            crate::backend::pulse::pulse(&pool, &user, 1).await.unwrap();
+        }
+        println!(
+            "live marker                              {:?} each",
+            t.elapsed() / 100
+        );
+        let t = Instant::now();
+        for i in 0..50 {
+            run(
+                &pool,
+                &format!(
+                    "INSERT INTO findings (engagement_id, title, severity, created_by)
+                     VALUES (1, 'timed {i}', 'low', 1)"
+                ),
+            )
+            .await;
+        }
+        println!(
+            "one write (insert a finding, FULL sync)  {:?} each",
+            t.elapsed() / 50
+        );
+        // Eight people saving at the same moment, each save a change plus its
+        // activity entry in one write transaction, as the application does.
+        let t = Instant::now();
+        let mut tasks = Vec::new();
+        for worker in 0..8 {
+            let pool = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut failed = 0;
+                for i in 0..50 {
+                    let result: Result<(), AppError> = async {
+                        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                        sqlx::query(
+                            "INSERT INTO findings (engagement_id, title, severity, created_by)
+                             VALUES (1, ?, 'low', 1)",
+                        )
+                        .bind(format!("worker {worker} save {i}"))
+                        .execute(&mut *tx)
+                        .await?;
+                        activity::append(&mut tx, 1, Some(1), "u", "finding.created", "Save")
+                            .await?;
+                        tx.commit().await?;
+                        Ok(())
+                    }
+                    .await;
+                    failed += usize::from(result.is_err());
+                }
+                failed
+            }));
+        }
+        let mut failed = 0;
+        for task in tasks {
+            failed += task.await.unwrap();
+        }
+        println!(
+            "400 saves from 8 writers at once         {:?} each, {failed} failed",
+            t.elapsed() / 400
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

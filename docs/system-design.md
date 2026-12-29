@@ -1,7 +1,8 @@
 # System design: fast, small, online and offline
 
 Status: proposal, 2026-12-29. Phases 1 and 2 and the core of phase 3
-(section 8) are built; results are in sections 6, 6.1 and 6.2. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
+(section 8) are built, and phase 4 was measured and found unnecessary;
+results are in sections 6, 6.1, 6.2 and 6.3. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
 what to change, in order.
 
 Related: [PRODUCT.md](../PRODUCT.md), [roadmap.md](roadmap.md),
@@ -495,6 +496,43 @@ on the page, and handoff buttons on the engagement overview.
 Not checked: Windows; a second pentester on the same engagement through the
 web pages (covered only by the per-person design and the database tests).
 
+### 6.3 Phase 4: measured, not built
+
+Phase 4 proposed a single writer connection, an FTS5 search index and a
+stored counter for the live marker (section 4.3). Before building any of it,
+the three were timed on one engagement far larger than section 5 assumes:
+2,000 findings, 20,000 evidence items of 2 kB, 50,000 log entries, 3,000
+checklist items and 2,000 activity entries, a 48 MB database on disk.
+
+| What | Time |
+|---|---|
+| Search that must read everything (one hit, or none) | 56 to 62 ms |
+| Search with many hits (stops after 25 of each kind) | 4 ms |
+| Live marker | 0.3 ms |
+| One save, synced to disk | 0.2 ms |
+| 400 saves from 8 writers at once, each with its activity entry | 0.6 ms each, none failed |
+
+One laptop (arm64, macOS), one run, SQLite compiled with optimisation.
+
+Decision: **build none of the three.**
+
+- **Search.** 60 ms in the worst case, on ten times a large engagement, is
+  not a wait. An FTS5 index would also change what search finds: today any
+  part of a word matches (a piece of a host name, a path, a hash), and a word
+  index does not do that. The index that keeps it (trigrams) is about three
+  times the size of the text, against the size goal.
+- **Live marker.** A third of a millisecond per poll needs no counter.
+- **Single writer.** Eight people saving at the same moment wait less than a
+  millisecond and nothing fails: SQLite's own queue (`busy_timeout`) is
+  enough. Writing the activity entry in the same transaction as the change
+  it records is still worth doing, but for completeness of the record, not
+  for speed; it is tracked in the field-mode design.
+
+The timing check stays in the code so the question can be asked again:
+`timings_on_a_large_engagement` in `crates/app/src/backend/search.rs`, run by
+hand with the command in its comment. Revisit if it shows search above
+200 ms on a real engagement.
+
 ## 7. Trade-offs and open questions
 
 | Decision | Chosen | Cost |
@@ -530,7 +568,7 @@ Open, for the maintainers:
 | 1 (built) | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
 | 2 (built) | 4.4 portable layout, first run in the browser, local Docker, macOS binaries | 1 to 2 weeks | Plug and play |
 | 3 (core built) | 4.5 handoff: one code then keys, import with nothing typed. Not yet: new files only, streaming, changes view, drop anywhere | 1 to 2 weeks | Offline handoff |
-| 4 | 4.3 single writer, FTS5 search, live marker | 1 week | Speed |
+| 4 (not needed) | 4.3 single writer, FTS5 search, live marker: measured, nothing slow (section 6.3) | Done | Speed |
 | 5 | 4.6 WASM size, if still needed | Open | Speed |
 
 Phase 1 changes no behaviour and no data, and gives most of the gain. Each
