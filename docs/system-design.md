@@ -1,7 +1,7 @@
 # System design: fast, small, online and offline
 
-Status: proposal, 2026-12-29. Nothing in this document is built yet unless it
-says "exists". It reviews the current system against five goals and proposes
+Status: proposal, 2026-12-29. Phase 1 (section 8) is built; its results are
+in section 6. Nothing else in this document is built unless it says "exists". It reviews the current system against five goals and proposes
 what to change, in order.
 
 Related: [PRODUCT.md](../PRODUCT.md), [roadmap.md](roadmap.md),
@@ -374,20 +374,63 @@ is still too slow on a first visit:
 - No telemetry. Add a local `/healthz` answer for Docker health checks and a
   log line for requests slower than 200 ms.
 
-## 6. Budgets
+## 6. Budgets and results
 
-Proposed targets, to be confirmed by measurement after phase 1 and then
-enforced in CI.
+Phase 1 is built. "After" was measured on 2026-12-29 on the same laptop (8
+cores, arm64), one run each. The budget is what CI now enforces
+(`WASM_BUDGET_BYTES`, `BINARY_BUDGET_BYTES`, `IMAGE_BUDGET_BYTES` in
+`.github/workflows/ci.yml`).
 
-| What | Today | Target |
-|---|---|---|
-| Server binary | 136 MB | 40 MB or less |
-| Docker image | 313 MB | 60 MB or less |
-| Cold load, bytes transferred | about 6.5 MB | 2 MB or less |
-| Warm load, bytes transferred | about 6.5 MB (revalidated at best) | Page HTML only |
-| Page render on the server, 95th percentile | not measured | 50 ms |
-| Memory, idle | 14 MiB | 30 MiB or less |
-| Daily return package | all evidence so far | that day's evidence |
+| What | Before | After phase 1 | Budget in CI | First target |
+|---|---|---|---|---|
+| Server binary, Linux, site embedded | 136 MB | 63 MB | 75 MB | 40 MB: not met |
+| Docker image | 313 MB | 140 MB | 160 MB | 60 MB: not met |
+| `rfwt.wasm` as built | 6.33 MB | 6.40 MB | 7 MB | |
+| Cold load, bytes transferred | about 6.5 MB | 1.54 MB | | 2 MB: met |
+| Warm load, bytes transferred | about 6.5 MB | 494 bytes per file (Chrome) | | met |
+| Sign-in page, time to first byte | 9 ms (one sample) | 1.3 ms warm, 4.7 ms first | | |
+| Memory after start | 14 MiB (empty database) | 22 MiB (example engagement loaded) | | 30 MiB: met |
+| Release build of the server | not measured | 6 min, 3.4 GB peak | | |
+
+The two memory figures are not comparable: the second run had the example
+engagement seeded. Server render time under load is still not measured.
+
+What phase 1 did differently from the plan in section 4, and why:
+
+- **`ETag` instead of hashed file names (4.1).** Each embedded file is sent
+  with a tag made from its SHA-256, and `Cache-Control: no-cache`. A browser
+  that has the file asks, gets `304`, and transfers nothing. This needs no
+  change to how pages name their files and old tabs never point at a file
+  that is gone. Cost: one small request per file on each page load.
+- **Brotli works on plain `http://localhost`.** Checked in Chrome. A client
+  that does not offer brotli gets the original bytes, decompressed once.
+- **Thin LTO instead of fat (4.2).** Fat LTO with one codegen unit gave a
+  42 MB binary but its link step needs more than 8 GB of memory and was
+  killed inside a default-size Docker VM. Thin LTO gives 63 MB, builds in
+  6 minutes and peaks at 3.4 GB, so `docker compose up --build` works on an
+  ordinary laptop. The 40 MB target needs fat LTO on a machine with more
+  memory, or `opt-level = "s"`; neither is done.
+- **Distroless base with the C library (4.2).** The image is the 63 MB
+  binary plus about 43 MB of base, which includes libraries the server does
+  not use. A static musl binary on an empty base would bring the image to
+  about the size of the binary; it is not done because the speed of musl's
+  allocator has not been compared yet. The image has no shell.
+- **`synchronous` stays at `FULL` (4.3).** Packages sign the activity chain
+  heads. With `NORMAL`, a power cut can lose the last commits; if a package
+  had already left the machine, the next one would contradict it and the
+  coordinator would refuse it. Writes here are typed by people, so the
+  saving would not be noticed.
+- **No memory-mapped reads (4.3).** If the file goes away under a mapping
+  (a pulled USB stick), the process is killed instead of getting an error.
+  `cache_size` (16 MiB) and `temp_store` (memory) are set.
+- **Release jobs build the site only before the embedding build**
+  (`cargo leptos build --release --frontend-only`), so the server is linked
+  once, not twice.
+
+Not checked: Firefox and Safari; the Windows and musl release jobs and the
+image job on GitHub (they run on tags only); the on-disk site path with
+`cargo leptos build --precompress` (the server side of it was checked with
+hand-made `.br` files).
 
 ## 7. Trade-offs and open questions
 
@@ -421,7 +464,7 @@ Open, for the maintainers:
 
 | Phase | Content | Effort | Goal served |
 |---|---|---|---|
-| 1 | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
+| 1 (built) | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
 | 2 | 4.4 portable layout, first run in the browser, macOS binaries | 1 to 2 weeks | Plug and play |
 | 3 | 4.5 handoff: one code then keys, drop to import, new files only, streaming, changes view | 1 to 2 weeks | Offline handoff |
 | 4 | 4.3 single writer, FTS5 search, live marker | 1 week | Speed |

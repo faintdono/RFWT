@@ -62,7 +62,16 @@ async fn connect_with(
     let options = options
         .create_if_missing(true)
         .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Wal)
+        // 16 MiB of pages kept in memory per connection (the default is 2 MiB),
+        // so large engagements are read from disk less often.
+        .pragma("cache_size", "-16384")
+        // Sorting and search use memory, not temporary files.
+        .pragma("temp_store", "memory");
+    // `synchronous` stays at FULL on purpose: every commit reaches the disk
+    // before it is reported as done. Packages sign the activity chain heads,
+    // so a commit lost in a power cut after a package left this machine would
+    // make the next package contradict the previous one.
     let db_file = options.get_filename().to_path_buf();
     let pool = SqlitePoolOptions::new()
         .max_connections(8)

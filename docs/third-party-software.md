@@ -4,6 +4,8 @@ Generated from `Cargo.lock` with `cargo metadata --locked --all-features` at com
 
 `cargo deny --locked check licenses bans sources` passes: every crate is under a license allowed by `deny.toml` (MIT, Apache-2.0, BSD-2/3-Clause, BSL-1.0, CC0-1.0, Unicode-3.0, Zlib) and comes from crates.io.
 
+Updated by hand on 2026-12-29: four crates added for compressing the embedded site files (`brotli` at build time, `brotli-decompressor` in the server, and their two allocator helper crates). The counts below are from the original generation and do not include them.
+
 ## Summary
 
 - Third-party Rust crates (normal and build dependencies): **324**
@@ -64,6 +66,8 @@ Licenses of the CI actions and `cargo-leptos` are as GitHub reports them for eac
 | `allocator-api2` | 0.2.22 | `MIT OR Apache-2.0` | https://github.com/zakarumych/allocator-api2 |
 | `any_spawner` | 0.3.0 | `MIT` | https://github.com/leptos-rs/leptos |
 | `anyhow` | 1.0.105 | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
+| `alloc-no-stdlib` | 3.0.0 | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
+| `alloc-stdlib` | 0.3.0 | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
 | `argon2` | 0.6.0 | `MIT OR Apache-2.0` | https://github.com/RustCrypto/password-hashes |
 | `async-lock` | 3.5.0 | `Apache-2.0 OR MIT` | https://github.com/smol-rs/async-lock |
 | `async-once-cell` | 0.5.4 | `MIT OR Apache-2.0` | https://github.com/danieldg/async-once-cell |
@@ -82,6 +86,8 @@ Licenses of the CI actions and `cargo-leptos` are as GitHub reports them for eac
 | `blake2` | 0.11.0 | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `block-buffer` | 0.10.4 | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `block-buffer` | 0.12.1 | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
+| `brotli` | 9.1.6 | `BSD-3-Clause AND MIT` | https://github.com/dropbox/rust-brotli |
+| `brotli-decompressor` | 6.4.2 | `BSD-3-Clause/MIT` | https://github.com/dropbox/rust-brotli-decompressor |
 | `bumpalo` | 3.20.4 | `MIT OR Apache-2.0` | https://github.com/fitzgen/bumpalo |
 | `byteorder` | 1.5.1 | `Unlicense OR MIT` | https://github.com/BurntSushi/byteorder |
 | `bytes` | 1.12.2 | `MIT` | https://github.com/tokio-rs/bytes |

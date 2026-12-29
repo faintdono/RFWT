@@ -18,6 +18,9 @@ tokio = { workspace = true, features = ["fs"] }
 sqlx.workspace = true
 # Hidden password and passphrase prompts on Linux, macOS and Windows consoles.
 rpassword = "7.5.5"
+# Embedded site files are stored brotli-compressed; this reads them back for
+# the rare client that does not accept brotli.
+brotli-decompressor = "6.4.2"
 
 [dev-dependencies]
 # Integration tests drive the real router in-process (both already in the tree through axum).
@@ -26,3 +29,8 @@ http-body-util = "0.1.5"
 
 [lints]
 workspace = true
+
+[build-dependencies]
+# build.rs compresses the embedded site files once and names each by its hash.
+brotli = "9.1.6"
+sha2.workspace = true

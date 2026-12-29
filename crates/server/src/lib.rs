@@ -175,9 +175,15 @@ pub fn has_embedded_site() -> bool {
 }
 
 /// `GET /pkg/{file}`: a site file built into the binary.
-async fn embedded_asset(Path(file): Path<String>) -> Response {
+///
+/// Files are stored brotli-compressed and sent that way to every client that
+/// accepts it. Each answer carries an `ETag` made from the file's hash, so a
+/// browser that already has the file gets `304 Not Modified` and no body.
+async fn embedded_asset(Path(file): Path<String>, request_headers: HeaderMap) -> Response {
     let wanted = format!("pkg/{file}");
-    let Some((name, bytes)) = embedded_site::FILES.iter().find(|(n, _)| *n == wanted) else {
+    let Some((name, compressed, digest, raw_len)) =
+        embedded_site::FILES.iter().find(|(n, ..)| *n == wanted)
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let content_type = match name.rsplit('.').next() {
@@ -186,15 +192,98 @@ async fn embedded_asset(Path(file): Path<String>) -> Response {
         Some("css") => "text/css; charset=utf-8",
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    (
-        [
-            (header::CONTENT_TYPE, content_type),
-            // File names are not content-hashed: always revalidate.
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        *bytes,
-    )
-        .into_response()
+    let header_text = |name: header::HeaderName| {
+        request_headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    let brotli = accepts_brotli(header_text(header::ACCEPT_ENCODING));
+    // The two encodings are different bytes, so they get different tags.
+    let etag = if brotli {
+        format!("\"{digest}-br\"")
+    } else {
+        format!("\"{digest}\"")
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    // File names are not content-hashed: the browser asks each time and the
+    // tag answers whether its copy is still current.
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
+    if etag_matches(header_text(header::IF_NONE_MATCH), &etag) {
+        headers.remove(header::CONTENT_TYPE);
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    if brotli {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+        return (headers, *compressed).into_response();
+    }
+    match decompressed(name, compressed, *raw_len) {
+        Some(bytes) => (headers, bytes).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Whether an `Accept-Encoding` header allows brotli (`br` listed and not
+/// refused with `q=0`).
+fn accepts_brotli(accept_encoding: &str) -> bool {
+    accept_encoding.split(',').any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        if !parts
+            .next()
+            .is_some_and(|coding| coding.eq_ignore_ascii_case("br"))
+        {
+            return false;
+        }
+        !parts.any(|param| {
+            param
+                .strip_prefix("q=")
+                .or_else(|| param.strip_prefix("Q="))
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0)
+        })
+    })
+}
+
+/// Whether an `If-None-Match` header names this tag (or any tag, with `*`).
+/// A weak tag (`W/"…"`) counts: this comparison is always the weak one.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
+}
+
+/// The original bytes of an embedded file, for a client that does not accept
+/// brotli. Decompressed on first use and kept for the life of the process.
+fn decompressed(
+    name: &'static str,
+    compressed: &'static [u8],
+    raw_len: usize,
+) -> Option<axum::body::Bytes> {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, axum::body::Bytes>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(bytes) = cache.get(name) {
+        return Some(bytes.clone());
+    }
+    let mut raw = Vec::with_capacity(raw_len);
+    brotli_decompressor::BrotliDecompress(&mut &compressed[..], &mut raw).ok()?;
+    if raw.len() != raw_len {
+        return None;
+    }
+    let bytes = axum::body::Bytes::from(raw);
+    cache.insert(name, bytes.clone());
+    Some(bytes)
 }
 
 /// Baseline security headers on every response. Pages set their own nonce CSP;
@@ -1085,7 +1174,31 @@ pub(crate) async fn token_file_response(
 
 #[cfg(test)]
 mod tests {
-    use super::attachment_header;
+    use super::{accepts_brotli, attachment_header, etag_matches};
+
+    #[test]
+    fn brotli_is_used_only_when_offered() {
+        assert!(accepts_brotli("gzip, deflate, br, zstd"));
+        assert!(accepts_brotli("BR"));
+        assert!(accepts_brotli("br;q=0.5, gzip"));
+        assert!(!accepts_brotli(""));
+        assert!(!accepts_brotli("gzip, deflate"));
+        assert!(!accepts_brotli("br;q=0, gzip"));
+        assert!(!accepts_brotli("br; q=0.0"));
+        // A coding that only starts with the same letters is another coding.
+        assert!(!accepts_brotli("brotli-x, gzip"));
+    }
+
+    #[test]
+    fn a_known_tag_answers_not_modified() {
+        let tag = "\"abc-br\"";
+        assert!(etag_matches("\"abc-br\"", tag));
+        assert!(etag_matches("\"old\", W/\"abc-br\"", tag));
+        assert!(etag_matches("*", tag));
+        assert!(!etag_matches("", tag));
+        // The uncompressed copy has its own tag.
+        assert!(!etag_matches("\"abc\"", tag));
+    }
 
     #[test]
     fn download_names_are_header_safe() {

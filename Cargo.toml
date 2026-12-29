@@ -46,9 +46,23 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# The server binary: optimisation across crates and no symbol table. Speed
+# comes first, so `opt-level` stays at the default 3, and `panic` stays
+# `unwind` so one failing request cannot stop the server.
+#
+# Thin LTO on purpose. Measured on an 8-core laptop: thin gives a 63 MB binary
+# in 6 minutes with a 3.4 GB peak; fat LTO with one codegen unit gives 42 MB in
+# 11 minutes, but its link step needs more than 8 GB and is killed in a
+# default-size Docker VM.
+[profile.release]
+lto = "thin"
+strip = true
+
 # Size-optimised profile for the WASM bundle, used by cargo-leptos in release builds.
 [profile.wasm-release]
 inherits = "release"
+# wasm-bindgen reads sections of the module that stripping could remove.
+strip = false
 opt-level = "z"
 lto = true
 codegen-units = 1
