@@ -2960,3 +2960,379 @@ async fn captured_files_land_unsorted_for_contributors_only() {
     assert!(body_string(r).await.contains("closed"));
     assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 2);
 }
+
+// Checks, time line and saved views ------------------------------------------
+
+/// Posts a server function as a form and returns the status and the body.
+async fn call(
+    router: &Router,
+    path: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
+    let mut request = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ACCEPT, "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = send(router, request.body(Body::from(body.to_owned())).unwrap()).await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The Checks page and the time line render for a member with what the
+/// engagement holds, and are "not found" for someone who is not a member,
+/// as pages and as server functions.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn checks_and_time_line_are_for_members_only() {
+    use rfwt_app::{
+        checks_api::GetChecks,
+        timeline_api::{GetTimeline, GetTimelineOptions, ListActivityFiltered, ListActivityPeople},
+    };
+    let _serial = serial();
+    let dir = TempDir::new("checks-timeline");
+    let (router, pool, engagement) = start(dir.path()).await;
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for e in [engagement, other] {
+        sqlx::query(
+            "INSERT INTO findings (engagement_id, title, severity, target, created_by)
+             VALUES (?1, 'zzcheck no proof ' || ?1, 'high', 'zz.example', 1)",
+        )
+        .bind(e)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO oplog_entries (engagement_id, at, operator, destination, command)
+             VALUES (?1, '2026-01-05T09:00:00Z', 'Zed', 'zz.example', 'zztimeline-cmd-' || ?1)",
+        )
+        .bind(e)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (other_asset,): (i64,) = sqlx::query_as(
+        "INSERT INTO assets (engagement_id, name, kind, addresses, added_by)
+         VALUES (?, 'Elsewhere', 'host', 'zz.example', 'op') RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let cookie = sign_in(&router).await;
+    let own = format!("zzcheck no proof {engagement}");
+    let foreign = format!("zzcheck no proof {other}");
+
+    // The pages, for a member.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/checks"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for text in [
+        "Checks",
+        "Findings without evidence",
+        "Possible duplicates",
+        own.as_str(),
+    ] {
+        assert!(html.contains(text), "the Checks page lacks {text:?}");
+    }
+    assert!(!html.contains(&foreign));
+
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/timeline"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    let own_cmd = format!("zztimeline-cmd-{engagement}");
+    for text in ["Time line", "Saved views", "Load older", own_cmd.as_str()] {
+        // "Load older" only shows past one page, which the example has not.
+        if text == "Load older" {
+            assert!(
+                !html.contains(text),
+                "one page needs no link to older entries"
+            );
+        } else {
+            assert!(html.contains(text), "the time line lacks {text:?}");
+        }
+    }
+    assert!(!html.contains(&format!("zztimeline-cmd-{other}")));
+    // Filters come from the address and are applied on the server.
+    let filtered =
+        format!("/engagements/{engagement}/timeline?kind=evidence&person=Zed&from=2026-01-01");
+    let page = send(&router, get(&filtered, Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(!body_string(page).await.contains(&own_cmd));
+    // The pages that got the filter bar still render, filtered from the address.
+    for path in [
+        "oplog?person=Zed&from=2026-01-05&to=2026-01-05",
+        "activity?show=Findings&from=2026-01-01",
+    ] {
+        let page = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK, "{path}");
+        let html = body_string(page).await;
+        assert!(html.contains("Saved views"), "{path} has no filter bar");
+    }
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/oplog?person=Nobody"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    // The entries travel with the page for the browser, so the filter shows
+    // in what is drawn: nobody's entries are none.
+    let html = body_string(page).await;
+    assert!(
+        html.contains("Showing 0 of ") && html.contains("No entries match"),
+        "the person filter is applied when the page is first drawn"
+    );
+
+    // Not a member, or not signed in: no page.
+    for path in ["checks", "timeline"] {
+        let uri = format!("/engagements/{other}/{path}");
+        let page = send(&router, get(&uri, Some(&cookie))).await;
+        assert_eq!(page.status(), StatusCode::NOT_FOUND, "{uri}");
+        let html = body_string(page).await;
+        assert!(
+            !html.contains(&foreign) && !html.contains("zztimeline-cmd"),
+            "{uri}"
+        );
+        let anonymous = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), None),
+        )
+        .await;
+        assert!(
+            !body_string(anonymous).await.contains("zz"),
+            "{path} leaks without a session"
+        );
+    }
+
+    // The server functions decide for themselves.
+    let functions = [
+        (GetChecks::PATH, String::new()),
+        (GetTimeline::PATH, String::new()),
+        (GetTimelineOptions::PATH, String::new()),
+        (ListActivityPeople::PATH, String::new()),
+        (ListActivityFiltered::PATH, "&show=Findings".to_owned()),
+    ];
+    for (path, extra) in &functions {
+        let (status, text) = call(
+            &router,
+            path,
+            Some(&cookie),
+            &format!("id={engagement}{extra}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        let (status, text) =
+            call(&router, path, Some(&cookie), &format!("id={other}{extra}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(!text.contains("zz"), "{path}: {text}");
+        let (status, _) = call(&router, path, None, &format!("id={engagement}{extra}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (_, text) = call(
+        &router,
+        GetChecks::PATH,
+        Some(&cookie),
+        &format!("id={engagement}"),
+    )
+    .await;
+    assert!(text.contains(&own) && !text.contains(&foreign), "{text}");
+    let (_, text) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&kind=log"),
+    )
+    .await;
+    assert!(text.contains(&own_cmd), "{text}");
+    // An asset of another engagement can't be used to look into it.
+    let (status, text) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&asset={other_asset}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    // What is not a filter is refused.
+    let (status, _) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&kind=nonsense"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&before=x"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Saved views over HTTP: each person has their own, and the stored query
+/// comes back as plain pairs whatever was sent.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn saved_views_belong_to_the_person_signed_in() {
+    use rfwt_app::views_api::{DeleteSavedView, ListSavedViews, SaveView};
+    let _serial = serial();
+    let dir = TempDir::new("saved-views");
+    let (router, pool, _) = start(dir.path()).await;
+    let hash = rfwt_app::backend::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('bob', 'Bob', ?)",
+    )
+    .bind(hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin = sign_in(&router).await;
+    let bob = sign_in_as(&router, "bob").await;
+
+    // Signed out: nothing.
+    for (path, body) in [
+        (ListSavedViews::PATH, "page=oplog"),
+        (SaveView::PATH, "page=oplog&name=x&query=q%3Da"),
+        (DeleteSavedView::PATH, "view_id=1"),
+    ] {
+        let (status, _) = call(&router, path, None, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    let (status, text) = call(
+        &router,
+        SaveView::PATH,
+        Some(&admin),
+        "page=oplog&name=zzview-admin&query=q%3Ddc01%26next%3Dhttps%3A%2F%2Fevil.example%2F%23x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = call(
+        &router,
+        SaveView::PATH,
+        Some(&bob),
+        "page=oplog&name=zzview-bob&query=q%3Dweb",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, mine) = call(&router, ListSavedViews::PATH, Some(&admin), "page=oplog").await;
+    assert!(
+        mine.contains("zzview-admin") && !mine.contains("zzview-bob"),
+        "{mine}"
+    );
+    // Stored as pairs: the address in it is only a value.
+    assert!(
+        mine.contains("q=dc01&next=https%3A%2F%2Fevil.example%2F%23x"),
+        "{mine}"
+    );
+    let (_, theirs) = call(&router, ListSavedViews::PATH, Some(&bob), "page=oplog").await;
+    assert!(
+        theirs.contains("zzview-bob") && !theirs.contains("zzview-admin"),
+        "{theirs}"
+    );
+    // Another page has its own list.
+    let (_, elsewhere) = call(&router, ListSavedViews::PATH, Some(&admin), "page=timeline").await;
+    assert!(!elsewhere.contains("zzview"), "{elsewhere}");
+
+    // Limits and unknown pages are refused.
+    for body in [
+        "page=oplog&name=zzview-admin&query=q%3Dagain".to_owned(),
+        "page=oplog&name=&query=q%3Da".to_owned(),
+        "page=oplog&name=empty&query=".to_owned(),
+        "page=members&name=x&query=q%3Da".to_owned(),
+        format!("page=oplog&name={}&query=q%3Da", "n".repeat(61)),
+        format!("page=oplog&name=long&query=q%3D{}", "a".repeat(1_001)),
+    ] {
+        let (status, text) = call(&router, SaveView::PATH, Some(&admin), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {text}");
+    }
+
+    // Bob can't delete the administrator's view; its owner can.
+    let (view,): (i64,) = sqlx::query_as("SELECT id FROM saved_views WHERE name = 'zzview-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &router,
+        DeleteSavedView::PATH,
+        Some(&bob),
+        &format!("view_id={view}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, mine) = call(&router, ListSavedViews::PATH, Some(&admin), "page=oplog").await;
+    assert!(mine.contains("zzview-admin"));
+    let (status, _) = call(
+        &router,
+        DeleteSavedView::PATH,
+        Some(&admin),
+        &format!("view_id={view}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, mine) = call(&router, ListSavedViews::PATH, Some(&admin), "page=oplog").await;
+    assert!(!mine.contains("zzview-admin"), "{mine}");
+
+    // A saved view shows in the page's menu as a link to that page only.
+    let (engagement,): (i64,) = sqlx::query_as("SELECT engagement_id FROM members LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    call(
+        &router,
+        SaveView::PATH,
+        Some(&admin),
+        "page=timeline&name=zzview-line&query=kind%3Dlog%26x%3D%2F%2Fevil.example",
+    )
+    .await;
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/timeline"), Some(&admin)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(
+        html.contains("zzview-line"),
+        "the saved view is not in the menu"
+    );
+    assert!(
+        html.contains(&format!(
+            "/engagements/{engagement}/timeline?kind=log&amp;x=%2F%2Fevil.example"
+        )) || html.contains(&format!(
+            "/engagements/{engagement}/timeline?kind=log&x=%2F%2Fevil.example"
+        )),
+        "the saved view is not a link to its own page"
+    );
+}
