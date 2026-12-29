@@ -53,14 +53,14 @@ Both sides:
 2. **Set up the engagement** as usual: details, scope, checklists, and the
    team. Every pentester who works offline must be on the team with the
    Pentester role; they will sign in as that account on their machine.
-3. **Hand off.** On the engagement's **Team** page, under *Offline handoff →
+3. **Hand off.** On the engagement's **Handoff** page, under *Offline handoff →
    Hand off to a pentester*, each pentester has a code and a button. Press
    **Download handoff file**, send the file any way you like, and tell the
    person the code by voice or in person. The code is made by RFWT; you do
    not choose it.
 4. **Nothing to read out.** The code tells the pentester's RFWT that the file
    is yours, and their first return proves it comes from the person who
-   opened your file. The fingerprint stays on the Team page for the cases in
+   opened your file. The fingerprint stays on the Handoff page for the cases in
    "Passphrases and fingerprints" below.
 5. **Daily: import the return.** Under *Import a return*, choose the file.
    There is nothing to type. The package history below the forms shows what
@@ -102,7 +102,7 @@ Both sides:
    listens on `127.0.0.1`. Engagement details and the team come from the PM
    and are read-only; everything else works as on a server. Findings the PM
    wrote are read-only for you.
-3. **Daily: send to the PM.** On the **Team** page, under *Send to the PM*,
+3. **Daily: send to the PM.** On the **Handoff** page, under *Send to the PM*,
    press **Download my return** and send the file any way you like. Only the
    PM's RFWT can open it. Each return holds everything so far, so if one is
    lost, the next one replaces it.
@@ -126,7 +126,7 @@ Both sides:
    listed. Delete package files (`.rfwtpkg`) you made or received yourself,
    from the USB stick too.
 
-The command line can do the same as the Team page. A return is encrypted to
+The command line can do the same as the Handoff page. A return is encrypted to
 the PM's RFWT; `package make <engagement> --kind issue --for <username>`
 prints a handoff code the first time and encrypts to that person's RFWT
 afterwards:
@@ -172,14 +172,14 @@ to lock a file with a passphrase that has the shape of a code.
 
 - A field copy created without confirming the PM (for example with
   `init --from` and no terminal) does not encrypt returns to the PM's key.
-  Its Team page says so; use *Use a passphrase instead* and compare
+  Its Handoff page says so; use *Use a passphrase instead* and compare
   fingerprints with the PM.
 - When the PM's RFWT accepts a field copy by its handoff proof, the
   activity log records it, and records when a person's field copy is
   replaced by a new one.
 
 - A file from an RFWT this one has not seen, with no handoff behind it, is
-  not imported until you confirm its fingerprint. The Team page shows the
+  not imported until you confirm its fingerprint. The Handoff page shows the
   sender's fingerprint and asks you to choose the file again.
 - `rfwt-server package make … --passphrase` locks a file with a passphrase
   you choose, for example to hand an engagement to someone outside the team

@@ -311,7 +311,7 @@ rfwt-server open ~/rfwt/acme-2026                # every day; opens the browser
 
 When the PM's RFWT cannot be reached from where the testing happens, the PM
 presses **Download handoff file** for that pentester on the engagement's
-**Team** page ("Offline handoff"), sends the file, and tells them the code
+**Handoff** page ("Offline handoff"), sends the file, and tells them the code
 shown beside the button, by voice or in person. The pentester creates their
 workspace from it on the first-run page (see "Plug and play" above), or on
 the terminal:
@@ -326,7 +326,7 @@ their RFWT that the file comes from the PM, so no fingerprint is compared.
 The field copy has the engagement, team, checklist, findings, evidence and
 finding library; its details and team can only be changed by the PM.
 
-Each day the pentester presses **Download my return** on the same Team page
+Each day the pentester presses **Download my return** on the Handoff page
 and sends the file; it is encrypted to the PM's RFWT, and every return holds
 everything so far, so a lost one is replaced by the next. The PM chooses the
 file under "Import a return" (or runs `rfwt-server package import <file>`);
@@ -422,9 +422,9 @@ Account changes on the Users page are not yet recorded in it.
 
 A package is one engagement in a single encrypted, signed file
 (`.rfwtpkg`), for moving work between machines that cannot reach each
-other. PMs make issue packages from the Team page or the command line, and
+other. PMs make issue packages from the Handoff page or the command line, and
 pentesters open them with `init --from` (see above) and send return packages
-back; either side imports the other's packages on the Team page or with
+back; either side imports the other's packages on the Handoff page or with
 `package import` (see `docs/offline-field-mode-design.md`).
 
 ```sh

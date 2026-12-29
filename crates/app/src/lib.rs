@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod assets_api;
+pub mod attention_api;
 #[cfg(feature = "ssr")]
 pub mod backend;
 pub mod cvss;
@@ -131,6 +132,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("findings/:fid") view=FindingPage/>
                         <Route path=path!("checklist") view=ChecklistPage/>
                         <Route path=path!("members") view=MembersPage/>
+                        <Route path=path!("handoff") view=pages::HandoffPage/>
                         <Route path=path!("oplog") view=OplogPage/>
                         <Route path=path!("cleanup") view=CleanupPage/>
                         <Route path=path!("scope") view=pages::ScopePage/>
@@ -159,6 +161,7 @@ pub fn App() -> impl IntoView {
 #[component]
 fn Workspace() -> impl IntoView {
     let session = expect_context::<Session>();
+    pages::provide_attention();
 
     view! {
         <Suspense>
@@ -274,22 +277,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                 {move || {
                     engagement
                         .get()
-                        .map(|id| {
-                            view! {
-                                <div class=NAV_GROUP>
-                                    <p class=NAV_LABEL>"This engagement"</p>
-                                    <A href=format!("/engagements/{id}") exact=true attr:class=NAV_LINK>"Overview"</A>
-                                    <A href=format!("/engagements/{id}/scope") attr:class=NAV_LINK>"Scope"</A>
-                                    <A href=format!("/engagements/{id}/assets") attr:class=NAV_LINK>"Assets"</A>
-                                    <A href=format!("/engagements/{id}/findings") attr:class=NAV_LINK>"Findings"</A>
-                                    <A href=format!("/engagements/{id}/checklist") attr:class=NAV_LINK>"Checklist"</A>
-                                    <A href=format!("/engagements/{id}/oplog") attr:class=NAV_LINK>"Operation log"</A>
-                                    <A href=format!("/engagements/{id}/cleanup") attr:class=NAV_LINK>"Cleanup"</A>
-                                    <A href=format!("/engagements/{id}/members") attr:class=NAV_LINK>"Team"</A>
-                                    <A href=format!("/engagements/{id}/activity") attr:class=NAV_LINK>"Activity"</A>
-                                </div>
-                            }
-                        })
+                        .map(|id| view! { <pages::EngagementNav id=id/> })
                 }}
                 {user
                     .is_admin

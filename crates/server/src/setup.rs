@@ -429,7 +429,7 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// A fingerprint in groups of four, as the Team page shows it.
+/// A fingerprint in groups of four, as the Handoff page shows it.
 fn group4(text: &str) -> String {
     text.as_bytes()
         .chunks(4)
@@ -573,7 +573,7 @@ fn confirm_page(
          <section class=\"{PANEL}\" aria-labelledby=\"check-title\">\
          <h2 id=\"check-title\">Is it from your PM?</h2>\
          <p class=\"{LEAD}\">Ask your PM to read out the fingerprint of their RFWT (on the \
-         engagement's Team page). It must be exactly:</p>\
+         engagement's Handoff page). It must be exactly:</p>\
          <p class=\"{FINGERPRINT}\">{fingerprint}</p>\
          <form class=\"{FORM}\" method=\"post\" action=\"/setup/handoff/confirm\">\
          <input type=\"hidden\" name=\"code\" value=\"{code}\">\
