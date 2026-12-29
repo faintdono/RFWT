@@ -792,6 +792,11 @@ async fn pentester(
     })
 }
 
+/// Why a return cannot be encrypted to the PM's key on this field copy.
+pub const MSG_UNCONFIRMED_PM: &str = "This copy never confirmed that its engagement file came \
+    from the PM, so it does not encrypt returns to that file's key. Lock the return with a \
+    passphrase instead, and compare fingerprints with the PM.";
+
 /// How [`make_for`] locks the package and who it is for.
 pub enum Lock<'a> {
     /// A passphrase chosen by a person; the package is for whoever has it.
@@ -832,6 +837,21 @@ pub async fn make_for(
             "Use a passphrase of at least {} characters.",
             super::crypto::MIN_PASSPHRASE
         )));
+    }
+    // A chosen passphrase must not look like a generated handoff code: a
+    // file opened with a code is trusted without a fingerprint check, and
+    // only RFWT's own codes may earn that.
+    if let Lock::Passphrase { passphrase, .. } = &lock
+        && pairing::canonical_code(passphrase).is_some()
+    {
+        return Err(PackageError::Invalid(
+            "That passphrase has the shape of a handoff code. Choose a different one.".into(),
+        ));
+    }
+    if let Lock::Handoff { code, .. } = &lock
+        && pairing::canonical_code(code).as_deref() != Some(*code)
+    {
+        return Err(PackageError::Invalid("That is not a handoff code.".into()));
     }
     if matches!(lock, Lock::Handoff { .. } | Lock::Person { .. }) && kind != Kind::Issue {
         return Err(PackageError::Invalid(
@@ -929,16 +949,21 @@ pub async fn make_for(
             (Seal::Recipient(&recipient), None)
         }
         Lock::Manager => {
-            let manager: Option<(Vec<u8>,)> = sqlx::query_as(
-                "SELECT p.public_key FROM engagements e
+            // Only to a key a person or a handoff code vouched for: a field
+            // copy created without that check must not send its work to
+            // whoever made the file it was created from.
+            let manager: Option<(Vec<u8>, bool)> = sqlx::query_as(
+                "SELECT p.public_key, p.confirmed_at IS NOT NULL FROM engagements e
                  JOIN peers p ON p.instance_id = e.managed_by WHERE e.id = ?",
             )
             .bind(engagement_id)
             .fetch_optional(&mut *tx)
             .await?;
-            recipient = manager
-                .and_then(|(k,)| k.try_into().ok())
-                .ok_or(PackageError::Internal)?;
+            recipient = match manager {
+                Some((key, true)) => key.try_into().map_err(|_| PackageError::Internal)?,
+                Some((_, false)) => return Err(PackageError::Invalid(MSG_UNCONFIRMED_PM.into())),
+                None => return Err(PackageError::Internal),
+            };
             let uuid = contents.engagement()?.uuid.clone();
             let pairing = pairing::for_return(&mut tx, engagement_id, &uuid, &public_key).await?;
             (Seal::Recipient(&recipient), pairing)

@@ -244,9 +244,8 @@ async fn open_handoff(State(state): State<SetupState>, mut form: Multipart) -> R
         return fail("Choose the handoff file your PM sent (it ends in .rfwtpkg).");
     };
     // A handoff code is accepted however it was typed; anything else is a
-    // passphrase the PM chose.
-    let passphrase = package::pairing::canonical_code(&passphrase).unwrap_or(passphrase);
-    let opened = match package::open(&bytes, &passphrase) {
+    // passphrase the PM chose, exactly as typed.
+    let opened = match package::open_typed(&bytes, &passphrase) {
         Ok(opened) => opened,
         Err(PackageError::WrongPassphraseOrDamaged) => {
             return fail("Wrong code or passphrase, or the file is damaged.");
@@ -396,12 +395,7 @@ async fn confirm_handoff(
 /// The person a handoff file is for, when it was opened with the PM's
 /// generated code (see `rfwt_app::backend::package::pairing`).
 fn handed_to(opened: &Opened) -> Option<&str> {
-    opened
-        .manifest
-        .pairing
-        .as_ref()
-        .filter(|p| p.secret.is_some() && opened.locked == package::crypto::Mode::Passphrase)
-        .and_then(|p| p.for_user.as_deref())
+    opened.handoff().map(|(_, for_user)| for_user)
 }
 
 fn render(status: StatusCode, html: &str) -> Response {

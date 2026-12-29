@@ -164,14 +164,11 @@ pub async fn import_issue(
         .engagement
         .as_ref()
         .ok_or_else(|| PackageError::format("no engagement"))?;
-    // A one-code handoff is for one person, and opening it with the code is
-    // the proof that it comes from the PM who gave out the code.
-    let handoff = pkg
-        .manifest
-        .pairing
-        .as_ref()
-        .filter(|p| p.secret.is_some() && pkg.locked == super::crypto::Mode::Passphrase);
-    if let Some(for_user) = handoff.and_then(|p| p.for_user.as_deref())
+    // A one-code handoff is for one person, and opening it with RFWT's
+    // generated code is the proof that it comes from the PM who gave out the
+    // code. A chosen passphrase never counts, whatever the manifest says.
+    let handoff = pkg.handoff();
+    if let Some((_, for_user)) = handoff
         && !for_user.eq_ignore_ascii_case(username)
     {
         return Err(PackageError::Invalid(format!(
@@ -362,7 +359,21 @@ pub async fn apply(
         // A return that proves it holds a handoff's secret needs no
         // fingerprint check; a later handoff file renews the field copy's secret.
         let confirmed = if from_manager {
-            if pkg.locked == super::crypto::Mode::Passphrase {
+            // A new handoff file renews this copy's secret, but only if it
+            // is for the person this copy belongs to.
+            if let Some((_, for_user)) = pkg.handoff() {
+                let (here,): (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM users
+                     WHERE username = ? COLLATE NOCASE AND disabled = 0",
+                )
+                .bind(for_user)
+                .fetch_one(&mut *conn)
+                .await?;
+                if here == 0 {
+                    return Err(PackageError::Rejected(format!(
+                        "this handoff file is for {for_user}, not for this copy"
+                    )));
+                }
                 pairing::remember(conn, eid, pkg).await?;
             }
             confirmed

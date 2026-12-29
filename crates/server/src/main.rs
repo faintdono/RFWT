@@ -223,19 +223,12 @@ async fn init_field(
     use rfwt_app::backend::package;
 
     let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-    let typed = read_passphrase(false)?;
     // A handoff code is accepted however it was typed.
-    let passphrase = package::pairing::canonical_code(&typed).unwrap_or(typed);
-    let pkg = package::open(&bytes, &passphrase)?;
+    let pkg = package::open_typed(&bytes, &read_passphrase(false)?)?;
     print_manifest(&pkg.id, &pkg.manifest);
     // Opened with the PM's generated code: the code says who sent the file
     // and who it is for, so there is no fingerprint to compare.
-    let handed_to = pkg
-        .manifest
-        .pairing
-        .as_ref()
-        .filter(|p| p.secret.is_some())
-        .and_then(|p| p.for_user.clone());
+    let handed_to = pkg.handoff().map(|(_, for_user)| for_user.to_owned());
     let choices = package::import::pentesters(&pkg);
     let username = match (username, choices.as_slice()) {
         (Some(u), _) => u.to_owned(),
@@ -1038,10 +1031,8 @@ async fn open_package(
             Ok(package::open_with(bytes, Unlock::Key(&key))?)
         }
         Mode::Passphrase => {
-            let typed = read_passphrase(false)?;
             // A handoff code is accepted however it was typed.
-            let passphrase = package::pairing::canonical_code(&typed).unwrap_or(typed);
-            Ok(package::open(bytes, &passphrase)?)
+            Ok(package::open_typed(bytes, &read_passphrase(false)?)?)
         }
     }
 }
