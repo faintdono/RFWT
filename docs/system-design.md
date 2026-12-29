@@ -1,0 +1,441 @@
+# System design: fast, small, online and offline
+
+Status: proposal, 2026-12-29. Nothing in this document is built yet unless it
+says "exists". It reviews the current system against five goals and proposes
+what to change, in order.
+
+Related: [PRODUCT.md](../PRODUCT.md), [roadmap.md](roadmap.md),
+[offline-field-mode-design.md](offline-field-mode-design.md),
+[field-mode.md](field-mode.md), [deployment.md](deployment.md).
+
+## 1. Goals, in priority order
+
+1. **Speed.** Capturing evidence and moving between pages must feel instant,
+   on a laptop and on a shared server.
+2. **Size.** A small download, a small image, low memory.
+3. **Two states.**
+   - *Online:* the team deploys RFWT on a server and shares one workspace.
+   - *Offline:* the team is not allowed to deploy it on any server. Each
+     person runs their own local RFWT, from the binary or with Docker, on
+     their own machine. "Offline" means "no shared deployment", not "no
+     program running": every local RFWT is still a small server, reached only
+     from that machine. Work moves by handoff: the coordinator (PM) gives the
+     engagement out, and gets it back for review at the end of each day.
+4. **Plug and play.** `docker run`, or one file started from a USB stick. No
+   install step, no internet, no other service.
+5. **Stack.** Rust, Leptos, Tailwind. SQLite unless another database is
+   clearly faster and smaller.
+
+Unchanged from PRODUCT.md: evidence integrity, server-side authorization, no
+external calls, no report rendering, no scanning.
+
+## 2. What exists today
+
+The two states and the handoff are already built. This is the main finding of
+the review: goal 3 needs polish, not a new design.
+
+| Goal | Exists | Gap |
+|---|---|---|
+| Online shared workspace | Server mode: one binary, SQLite, files folder, behind a TLS proxy | None structural |
+| Offline workspace | `rfwt-server init <dir>` / `open <dir>`; loopback only; site embedded in the binary | Setup is command line and terminal prompts only |
+| Handoff and daily review | Encrypted, signed packages (`.rfwtpkg`); issue, daily return, review states, final return, wipe | Every return is a full snapshot held in memory; no "what changed" view |
+| Docker | Dockerfile, compose file, image job | Image is 313 MB |
+| USB | Static Linux (musl) and Windows binaries | No macOS binary; no portable layout; no protection if the stick is lost |
+| Speed | Server-rendered pages, in-process database | Assets are sent uncompressed and never cached |
+| Size | WASM built with `opt-level = "z"` and LTO | Server binary has no release tuning |
+
+### Measurements
+
+Taken on 2026-12-29 from the release image `rfwt:ci` (arm64, built
+2026-12-27, before the last Tailwind commits) on an idle laptop. One run each;
+treat them as orders of magnitude.
+
+| What | Value |
+|---|---|
+| Docker image | 313 MB: 110 MB Debian base + 136 MB binary |
+| Server binary (site embedded) | 136 MB |
+| `rfwt.wasm` as served | 6.33 MB (gzip 2.23 MB, brotli 1.51 MB) |
+| `rfwt.css` as served | 105 kB (gzip 17 kB) |
+| `rfwt.js` as served | 29 kB (gzip 8 kB) |
+| Sign-in page, time to first byte | 9 ms |
+| Memory, idle after start | 14 MiB |
+
+Read from the code, not measured:
+
+- Embedded assets are served with `Cache-Control: no-cache` and no
+  `Content-Encoding` (`crates/server/src/lib.rs`). Every cold load transfers
+  6.3 MB of WASM.
+- There is no `[profile.release]` section in `Cargo.toml`, so the server is
+  built with Cargo's defaults: no LTO, 16 codegen units, symbols kept.
+- SQLite runs in WAL mode with foreign keys on and a pool of 8 connections.
+  No other setting is changed (`backend/mod.rs`).
+- Search uses `LIKE` over several tables (`backend/search.rs`).
+- Other people's changes arrive by polling a marker computed from
+  `MAX(id)` and `COUNT(*)` over the engagement's activity (`backend/pulse.rs`).
+- Package key derivation (Argon2id, 64 MiB) runs on the request task, and a
+  whole package is built in memory (limit 512 MB).
+
+**Conclusion.** The server is already fast (9 ms, 14 MiB). The slow and bulky
+parts are the artefacts: a 136 MB binary, a 313 MB image, and 6.3 MB sent to
+the browser on each cold load. These are build and delivery problems. None of
+them is caused by the database or the framework.
+
+## 3. Decisions
+
+### 3.1 Keep SQLite
+
+| Option | Speed | Size | Plug and play | Verdict |
+|---|---|---|---|---|
+| **SQLite (today)** | In-process; reads take microseconds; one writer at a time | About 1 to 2 MB of the binary | One file; copies to USB; consistent snapshot in one read transaction | **Keep** |
+| PostgreSQL | Better with many concurrent writers | A second service, hundreds of MB | Breaks one-file and USB use | Reject |
+| Pure-Rust key-value store (redb, fjall) | Fast point reads | Removes the C library, saves about 1 MB | Same as SQLite | Reject: no SQL, no full-text search, and 27 migrations, the append-only triggers and the package code would be rewritten |
+| libSQL | Same engine | Larger | Adds replication we do not use | Reject |
+| DuckDB | Built for analytics, not many small writes | Much larger | One file | Reject |
+
+SQLite is not where the time or the size goes. A team of up to about 50
+people writing findings and log entries is far below what one writer handles.
+Changing database would cost months and would put the evidence-integrity code
+(append-only triggers, hash chains, packages, golden fixtures) at risk for no
+measurable gain.
+
+Tune it instead (section 4.3). Revisit only if a shared server shows write
+waits in real use.
+
+### 3.2 Keep one binary and three modes; present two states
+
+Server, hub and field modes stay as they are in the code. In the product and
+the documentation they become two states:
+
+```
+            ONLINE: shared workspace                    OFFLINE: own workspace
+   ┌──────────────────────────────────┐          ┌──────────────────────────────┐
+   │ rfwt-server (Docker or binary)   │          │ binary or Docker, per person │
+   │ team signs in over TLS           │          │ 127.0.0.1 only               │
+   │ SQLite + files folder            │          │ SQLite + files folder        │
+   └──────────────┬───────────────────┘          └──────────────┬───────────────┘
+                  │        issue package (.rfwtpkg)             │
+                  ├────────────────────────────────────────────▶│  work all day
+                  │        daily return package                 │
+   review, approve│◀────────────────────────────────────────────┤
+   request changes│        issue again with feedback            │
+                  ├────────────────────────────────────────────▶│
+                  │        final return, then wipe              │
+                  │◀────────────────────────────────────────────┤
+```
+
+The coordinator can be a shared server or a PM's own laptop; the package flow
+is the same. No live sync between instances is added: ownership per row
+already removes merge conflicts, and a network link between a client's
+network and the team server is what offline engagements forbid.
+
+### 3.3 Keep Leptos with server rendering and hydration
+
+Pages are rendered on the server, so content shows before the WASM arrives.
+The cost is the WASM size. First deliver it properly (section 4.1), then
+measure, and only then consider splitting it (section 4.5).
+
+## 4. Changes
+
+### 4.1 Asset delivery (speed; small effort, largest gain)
+
+1. **Compress at build time.** `build.rs` compresses each embedded file once
+   with brotli and embeds only the compressed bytes. The handler sends them
+   with `Content-Encoding: br` when the browser accepts it. For a browser
+   that does not, the server decompresses once and keeps the result in
+   memory. WASM transfer: 6.33 MB to about 1.5 MB.
+   To check first: which encodings each browser offers over plain
+   `http://127.0.0.1`. If brotli is not offered there, embed gzip instead
+   (2.2 MB), which every browser accepts.
+2. **Cache for good.** Turn on hashed file names in cargo-leptos
+   (`hash-files`) and send `Cache-Control: public, max-age=31536000,
+   immutable` for `/pkg/*`. A second visit then transfers nothing. To check:
+   that the server reads the hashed names in both the embedded and the
+   on-disk path.
+3. **Compile WASM while it downloads.** Confirm the WASM is served as
+   `application/wasm` so the browser uses streaming compilation.
+
+### 4.2 Binary and image size (size; small effort)
+
+1. Add a release profile for the server:
+
+   ```toml
+   [profile.release]
+   lto = "fat"
+   codegen-units = 1
+   strip = true
+   ```
+
+   `opt-level` stays at 3 because speed ranks above size; also build once
+   with `opt-level = "s"` and keep it only if page render time does not get
+   worse. `panic` stays `unwind`, so one failing request cannot stop the
+   server. The result is not predicted here; measure it and write it into the
+   table in section 6.
+2. Embedding compressed assets (4.1) removes about 5 MB more.
+3. Docker: replace `debian:trixie-slim` (110 MB) with a distroless base that
+   has only the C library, or with an empty base and the static musl binary.
+   The image then weighs little more than the binary. Speed check before
+   choosing musl: its memory allocator is slower under many threads, so
+   compare page render times of the two builds.
+4. CI fails when the binary or the WASM grows past a budget (section 6), so
+   size does not creep back.
+
+### 4.3 Database tuning (speed; small effort)
+
+Set on every connection:
+
+| Setting | Value | Why |
+|---|---|---|
+| `synchronous` | `NORMAL` | Safe in WAL mode against application crashes; far fewer disk syncs per write. A power cut can lose the last few transactions but cannot corrupt the file |
+| `busy_timeout` | 5 s | A second writer waits instead of failing |
+| `cache_size` | 16 MiB | Fewer disk reads on large engagements |
+| `mmap_size` | 256 MiB | Reads without copying |
+| `temp_store` | memory | Sorting and search without temporary files |
+
+Exception: when the workspace is on removable media (4.4), keep
+`synchronous = FULL`. A USB stick can be pulled out at any moment.
+
+Further:
+
+- **One writer.** A separate pool with one connection for writes, and the
+  existing pool for reads. Writes queue in the application instead of
+  retrying inside SQLite, and the activity entry can then be written in the
+  same transaction as the change it records (still open from the field-mode
+  design, phase 1).
+- **Search.** Replace `LIKE` scans with an FTS5 index over findings,
+  evidence, checklist notes and log entries. To check: that the SQLite build
+  bundled by SQLx includes FTS5. The index is derived data and stays out of
+  packages.
+- **Live marker.** Keep a per-engagement change counter updated by the
+  activity insert, so the poll reads one row instead of aggregating the log.
+
+### 4.4 Plug and play (USB and first run; medium effort)
+
+1. **Portable layout.** When a folder named `rfwt-data` sits next to the
+   binary, starting the binary with no arguments opens it as a local
+   workspace on loopback. Without that folder and without arguments the
+   binary behaves as a server, as today (rule 1 of the field-mode design).
+
+   ```
+   USB stick/
+     rfwt-server            Linux
+     rfwt-server.exe        Windows
+     rfwt-server-macos      macOS (new release target)
+     rfwt-data/             workspace: settings, database, files
+   ```
+
+   The same workspace folder works with Docker, for people who prefer it to
+   a binary:
+
+   ```sh
+   docker run --rm -p 127.0.0.1:3000:3000 -v "$PWD/rfwt-data:/data" rfwt local
+   ```
+
+   `local` starts the image as a local workspace instead of a team server.
+   Inside a container the program cannot tell who is connecting, so the
+   loopback rule is kept by the port mapping: the documented command and the
+   compose file publish the port on `127.0.0.1` only, and the first-run page
+   warns when a request arrives from another address. A terminal is not
+   available in this case, which is one more reason for the first-run page
+   below.
+
+2. **First run in the browser.** Today a workspace is created with terminal
+   commands and prompts. Add a first-run page, shown only on loopback and
+   only while the workspace is empty: "Start a new workspace" or "Open a
+   handoff file". The fingerprint check and password are entered there.
+3. **macOS binaries** (arm64 and x86-64) in the release job.
+4. **Lost stick.** A workspace on a stick is unencrypted today. Decision
+   needed (section 7): require an encrypted volume and say so on the
+   first-run page, or encrypt the database and files in the application.
+5. `wipe` cannot reliably erase flash storage. The first-run page and the
+   documentation say so; encryption is the real protection.
+
+### 4.5 Handoff: simple on both sides (medium effort)
+
+Rule: **one code, once, per person per engagement. After that a handoff is one
+click to send and one drop to receive.** Nobody chooses a passphrase, reads
+out a fingerprint or types a command.
+
+What makes today's flow heavy: a new passphrase for every package, sent by a
+second channel every day; a fingerprint compared by voice on both sides; the
+first return chosen twice; a terminal command to create the field copy; forms
+on the Team page.
+
+**New flow**
+
+```
+ Coordinator (PM)                                   Pentester
+ ────────────────                                   ─────────
+ 1. "Hand off" → pick person                        
+    gets a file + a one-time code  ── file ───────▶ 2. Start RFWT, drop the file,
+                                   ── code (call) ▶    type the code, set password
+                                                    3. Work
+ 5. Drop the file. Review opens.   ◀── file ──────  4. "Send to PM" (end of day)
+ 6. Approve / request changes
+    "Send feedback"                ── file ───────▶ 7. Drop the file
+                 ... steps 3 to 7 repeat daily, no codes ...
+ 9. Drop the file. Handoff closed. ◀── file ──────  8. "Send final", then wipe
+```
+
+Daily cost: one click and one file on each side.
+
+**How it stays safe for confidential data**
+
+1. **The code is made by RFWT, not chosen.** Six random words (about 77
+   bits), shown once to the coordinator, given to the pentester by voice or
+   in person. It is the only secret a person handles, and it is used once.
+2. **The code does three jobs.** It decrypts the first file (Argon2id, then
+   XChaCha20-Poly1305, as today). It proves the file came from the
+   coordinator, because only the coordinator knew the code; this replaces
+   the fingerprint read-out. And the first file carries a one-time pairing
+   secret inside the encrypted part.
+3. **Pairing happens by itself.** Opening the first file pins the
+   coordinator's key on the field copy. The first return carries the field
+   copy's key together with a proof made from the pairing secret, so the
+   coordinator pins it without asking anyone. This replaces the second
+   fingerprint check and the "choose the file again" step.
+4. **After pairing, files are encrypted to the receiver's key.** Returns are
+   encrypted to the coordinator's public key, feedback to the pentester's.
+   No passphrase exists to choose, send, reuse or leak. A file found on a
+   lost stick or in a mailbox is unreadable without the receiver's
+   workspace.
+5. **Everything else stays as built:** each file is signed, numbered and
+   names the previous one; replays, rollbacks, altered files and rewritten
+   history are refused; each row has one owner, so nothing is overwritten.
+
+Kept for people who want them: the fingerprint is still shown on the Team
+page, a passphrase-protected file can still be made (for a new laptop or a
+lost workspace, which needs a new code), and the command line still works.
+
+**Screens**
+
+- Coordinator, engagement overview: one **Hand off** button, and a line per
+  person: "Dara: last return today 17:42, 2 findings awaiting review".
+- Pentester, engagement overview: one **Send to PM** button, and a line:
+  "Last sent today 17:42. PM has return 3." The second part comes with the
+  next feedback file.
+- Both: a file dropped anywhere on the page is recognised, checked and
+  imported. A refusal says why in one sentence ("This file is older than one
+  already imported").
+- File names say what they are: `acme-return-3-dara.rfwtpkg`.
+- After an import the coordinator lands on **Changes since the last return**:
+  new, changed and deleted findings, new evidence, checklist changes, log
+  entries, clock jumps. Today only a one-line summary exists.
+
+**Speed of the handoff itself**
+
+1. **Send only new files.** Each feedback file lists the evidence hashes the
+   coordinator holds; the next return leaves those out. Returns shrink from
+   "everything so far" to "today". Row data stays a full snapshot, so a lost
+   file is still replaced by the next one.
+2. **Stream packages** instead of holding up to 512 MB in memory, and run key
+   derivation on a blocking thread.
+
+**Cost**
+
+- Package format version 2 (receiver-key encryption, pairing proof, file
+  list). Version 1 files and the golden fixtures keep opening.
+- One new dependency for key agreement (X25519), from the same family as the
+  signing library already used.
+- The receiver's private key now protects incoming files, and it lives in
+  the workspace. A stolen workspace can read files sent to it. This is the
+  same exposure as the workspace itself, and it makes the lost-device
+  question in section 7 matter more.
+- A person who loses their workspace needs a new code from the coordinator.
+
+### 4.6 WASM size (medium to large effort; only after 4.1)
+
+After 4.1 a cold load is about 1.5 MB once per release, then cached. If that
+is still too slow on a first visit:
+
+1. Measure what is in the WASM (`twiggy`), and remove the largest avoidable
+   parts (formatting code, duplicated generic views, unused `web-sys`
+   features).
+2. Split by route so each page loads only its own code. To check: support
+   for lazy routes in the Leptos and cargo-leptos versions in use.
+3. Islands (only interactive components hydrate) cut the most but touch every
+   page. Do this only if steps 1 and 2 are not enough.
+
+## 5. Scale and reliability
+
+| | Assumption |
+|---|---|
+| Team on one server | 3 to 50 people, up to about 20 active at once |
+| One engagement | Hundreds of findings, thousands of evidence items, tens of thousands of log entries |
+| Evidence file | 50 MB by default, 200 MB at most |
+| Database | Below 1 GB; files folder up to tens of GB |
+
+- One node. No horizontal scaling: it would need a network database and
+  shared file storage, against goals 2 and 4. Grow by giving the one node a
+  faster disk.
+- Durability is the backup: the database and the files folder, as
+  `deployment.md` describes. `rfwt-server verify` checks the activity chains
+  after a restore.
+- Offline, each daily return is also a second copy of that day's work.
+- No telemetry. Add a local `/healthz` answer for Docker health checks and a
+  log line for requests slower than 200 ms.
+
+## 6. Budgets
+
+Proposed targets, to be confirmed by measurement after phase 1 and then
+enforced in CI.
+
+| What | Today | Target |
+|---|---|---|
+| Server binary | 136 MB | 40 MB or less |
+| Docker image | 313 MB | 60 MB or less |
+| Cold load, bytes transferred | about 6.5 MB | 2 MB or less |
+| Warm load, bytes transferred | about 6.5 MB (revalidated at best) | Page HTML only |
+| Page render on the server, 95th percentile | not measured | 50 ms |
+| Memory, idle | 14 MiB | 30 MiB or less |
+| Daily return package | all evidence so far | that day's evidence |
+
+## 7. Trade-offs and open questions
+
+| Decision | Chosen | Cost |
+|---|---|---|
+| Keep SQLite | No rewrite, one file, smallest engine | One writer at a time |
+| Fat LTO, one codegen unit | Smaller and faster binary | Release builds take longer; CI already skips them on pull requests |
+| Brotli embedded only | Smallest binary and transfer | A decoder in the binary; first uncompressed request pays once |
+| Hashed, immutable assets | Zero bytes on repeat visits | Old tabs must reload after an upgrade |
+| `synchronous = NORMAL` on fixed disks | Faster writes | Last transactions can be lost in a power cut |
+| Files left out of returns once acknowledged | Small daily packages | New package format version |
+| One code per person, then keys | One click per handoff, no passphrases to leak | Incoming files are only as safe as the receiving workspace |
+| No live sync between instances | No conflicts, no link to the client network | Offline work reaches the team once a day |
+
+Decided, 2026-12-29: **a local RFWT serves its own machine only.** Teammates
+do not connect to each other's local RFWT over a network; work moves between
+people as handoff files. Local mode keeps refusing every address except
+loopback, and no TLS setup is needed on a client's network.
+
+Open, for the maintainers:
+
+1. **Lost USB stick.** Require an encrypted volume (no code, relies on the
+   user), or encrypt in the application (SQLCipher adds a C dependency and
+   size; a new ADR). This is the "Encryption at rest" item on the roadmap.
+2. **musl or glibc for the Docker image.** Decide by measurement.
+3. **Default with no arguments.** The portable rule in 4.4 changes what a
+   bare `rfwt-server` does when `rfwt-data` is present. Confirm this is
+   acceptable for server operators.
+
+## 8. Order of work
+
+| Phase | Content | Effort | Goal served |
+|---|---|---|---|
+| 1 | 4.1 asset delivery, 4.2 release profile and image, 4.3 settings table, budgets in CI | Days | Speed, size |
+| 2 | 4.4 portable layout, first run in the browser, macOS binaries | 1 to 2 weeks | Plug and play |
+| 3 | 4.5 handoff: one code then keys, drop to import, new files only, streaming, changes view | 1 to 2 weeks | Offline handoff |
+| 4 | 4.3 single writer, FTS5 search, live marker | 1 week | Speed |
+| 5 | 4.6 WASM size, if still needed | Open | Speed |
+
+Phase 1 changes no behaviour and no data, and gives most of the gain. Each
+later phase follows the roadmap rules: packages, API parity, integrity, air
+gap.
+
+## 9. Revisit as the system grows
+
+- Write waits on a busy shared server: first the single writer (4.3), then
+  reconsider the database.
+- Engagements with tens of GB of evidence: packages need resumable transfer.
+- Server-sent events instead of polling, if polling shows up in measurements.
+- Per-recipient package keys instead of passphrases (already noted in the
+  field-mode design).
