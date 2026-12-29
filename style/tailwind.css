@@ -16,6 +16,8 @@
 /* Class names are read from the Rust view code. */
 @source "../crates/app/src";
 @source "../crates/frontend/src";
+/* The first-run pages are plain HTML written by the server. */
+@source "../crates/server/src/setup.rs";
 
 /* `with-actions:` applies when the element has a PAGE_ACTIONS block as a
    direct child (pages/mod.rs). */

@@ -215,6 +215,74 @@ Keep at least two administrator accounts, or the recovery codes of the only
 one somewhere safe: there is no other way back in. The database holds the
 shared secrets, so protect it and its backups.
 
+## Plug and play (your own machine, no server)
+
+When the team may not deploy RFWT on a server, each person runs their own
+copy on their own machine. There is nothing to install and no terminal
+questions to answer: start it, and finish the setup in the browser.
+
+**From a folder or a USB stick.** Put the program in a folder and make an
+empty folder named `rfwt-data` next to it:
+
+```
+anywhere/
+  rfwt-server        (rfwt-server.exe on Windows)
+  rfwt-data/         your workspace: settings, database, evidence files
+```
+
+Start the program (double-click it, or run it with no arguments). It opens
+the workspace in `rfwt-data` and your browser. To keep the data somewhere
+else, name the folder: `rfwt-server local ~/rfwt/acme`.
+
+**With Docker.**
+
+```sh
+docker compose -f compose.local.yaml up
+```
+
+or, with the data in a folder you can see (run it as yourself so the folder
+stays yours):
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -p 127.0.0.1:3000:3000 \
+  -v "$PWD/rfwt-data:/data" ghcr.io/faintdono/rfwt local /data --container
+```
+
+Then browse to `http://127.0.0.1:3000`.
+
+**First run.** RFWT prints a one-time setup code where it was started (the
+terminal, or `docker logs`). The first-run page asks for it and offers two
+ways to start:
+
+- *Open a handoff file*: your PM sent you an engagement. Choose the file,
+  enter its passphrase, compare the PM's fingerprint, pick your name and set
+  your password. The workspace becomes your field copy of that engagement.
+- *Start a new workspace*: you run engagements here and hand them to
+  others. Choose a username and password.
+
+After that the first-run page is gone and the code is worth nothing.
+
+Things to know:
+
+- **It serves this machine only.** The program listens on `127.0.0.1`.
+  Inside a container it cannot, so there the port mapping does it: always
+  publish as `127.0.0.1:3000:3000`, never as `3000:3000`. Work moves between
+  people as handoff files, not over the network.
+- **Why a code.** Other users of the same machine, and anyone who can reach
+  a wrongly published container port, could otherwise set up the workspace
+  before you do.
+- **RFWT does not encrypt the folder.** Keep it on an encrypted disk or
+  volume (LUKS, BitLocker, FileVault, or an encrypted container on a USB
+  stick). `wipe` cannot reliably erase flash storage.
+- **Port taken?** `rfwt-server local --port 3001`; the port is remembered.
+- **macOS.** The release binaries are not signed. A copy downloaded with a
+  browser is quarantined: run `xattr -d com.apple.quarantine rfwt-server-*`
+  once, after checking the SHA-256 sum, and `chmod +x` it.
+- Not tried yet: a workspace on a FAT or exFAT stick, and Firefox or Safari
+  for the first-run page.
+
+`init` and `open` below do the same from the terminal and remain available.
+
 ## Local workspace (no server)
 
 Some engagements forbid hosting client data on any server. The same binary

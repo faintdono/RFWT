@@ -80,7 +80,10 @@ Both sides:
 
 ## Pentester runbook
 
-1. **Create the field workspace** from the issue package:
+1. **Create the field workspace** from the issue package. In the browser:
+   start RFWT ([plug and play](deployment.md#plug-and-play-your-own-machine-no-server)),
+   choose *Open a handoff file* on the first-run page, and follow it. Or on
+   the terminal:
 
    ```sh
    rfwt-server init ~/rfwt/acme --from acme-issue-1.rfwtpkg

@@ -125,6 +125,38 @@ impl Workspace {
         })
     }
 
+    /// Records a new mode in the settings file: a workspace started empty
+    /// becomes a field copy when a handoff file is opened in it.
+    pub fn set_mode(&self, mode: Mode) -> Result<(), WorkspaceError> {
+        let changed = Workspace {
+            mode,
+            ..self.clone()
+        };
+        std::fs::write(self.dir.join(CONFIG_FILE), render_config(&changed))
+            .map_err(|e| WorkspaceError(format!("Cannot write {CONFIG_FILE}: {e}")))
+    }
+
+    /// Records another port in the settings file and returns the workspace
+    /// with it, for a machine where the first one is taken.
+    pub fn with_port(&self, port: u16) -> Result<Self, WorkspaceError> {
+        if port == 0 {
+            return err("Choose a fixed port (1-65535).");
+        }
+        let changed = Workspace {
+            port,
+            ..self.clone()
+        };
+        std::fs::write(self.dir.join(CONFIG_FILE), render_config(&changed))
+            .map_err(|e| WorkspaceError(format!("Cannot write {CONFIG_FILE}: {e}")))?;
+        Ok(changed)
+    }
+
+    /// The same workspace reachable from outside its network namespace: for a
+    /// container, whose port mapping is what keeps it on the host's loopback.
+    pub fn container_listen_addr(&self) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), self.port)
+    }
+
     /// A warning if other users on this machine can read the workspace.
     pub fn permission_warning(&self) -> Option<String> {
         #[cfg(unix)]
@@ -381,6 +413,23 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_workspace_can_become_a_field_copy() {
+        let dir = std::env::temp_dir().join(format!("rfwt-ws-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = Workspace::init(&dir, Mode::Hub, 3105).unwrap();
+        ws.set_mode(Mode::Field).unwrap();
+        let again = Workspace::load(&dir).unwrap();
+        assert_eq!((again.mode, again.port), (Mode::Field, 3105));
+        let moved = again.with_port(3106).unwrap();
+        assert_eq!(Workspace::load(&dir).unwrap(), moved);
+        assert_eq!((moved.mode, moved.port), (Mode::Field, 3106));
+        assert!(moved.with_port(0).is_err());
+        assert!(again.listen_addr().ip().is_loopback());
+        assert!(!again.container_listen_addr().ip().is_loopback());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

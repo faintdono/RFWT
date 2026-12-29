@@ -22,6 +22,19 @@ see docs/deployment.md):
     rfwt-server restore <backup-dir> [--workspace <dir>]
                                    put a backup where no database exists yet
 
+Plug and play (one machine, everything in one folder, set up in the browser):
+    rfwt-server local [<dir>] [--port N] [--no-browser]
+                                   open the workspace in <dir>, creating it
+                                   first if needed. Without <dir>: the folder
+                                   rfwt-data next to this program. Shows a
+                                   one-time setup code for the first-run page.
+                                   --port is remembered for the next start.
+    rfwt-server local /data --container
+                                   the same inside a container; publish the
+                                   port on 127.0.0.1 only (docs/deployment.md)
+    rfwt-server                    with a folder rfwt-data next to this
+                                   program: the same as `local`
+
 Local workspace (one machine, loopback only, everything in one folder):
     rfwt-server init <dir> [--port N]     create a workspace (PM hub)
     rfwt-server init <dir> --from <issue.rfwtpkg> [--as <username>] [--port N]
@@ -65,6 +78,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print!("{USAGE}");
             Ok(())
         }
+        Some("local") => exit_on_error(local(&args[1..]).await),
+        // A portable copy: the program with its data folder beside it.
+        None if portable_dir().is_some_and(|dir| dir.is_dir()) => exit_on_error(local(&[]).await),
         Some("init") => exit_on_error(init(&args[1..]).await),
         Some("open") => exit_on_error(open(&args[1..]).await),
         Some("verify") => exit_on_error(verify(&args[1..]).await),
@@ -296,16 +312,92 @@ async fn set_field_password(
     }
 }
 
+/// The data folder of a portable copy: `rfwt-data` next to the program.
+fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    Some(exe.parent()?.join("rfwt-data"))
+}
+
+/// `local [<dir>] [--port N] [--container] [--no-browser]`: opens a
+/// workspace, creating it first if the folder is new or empty. A workspace
+/// with no account yet is set up in the browser (see `rfwt_server::setup`).
+async fn local(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let container = args.iter().any(|a| a == "--container");
+    let dir = match dir_arg(args) {
+        Ok(dir) => dir.to_path_buf(),
+        Err(_) => portable_dir().ok_or("cannot tell which folder this program is in")?,
+    };
+    let port: Option<u16> = match flag_value(args, "--port") {
+        Some(p) => Some(p.parse().map_err(|_| format!("invalid port {p}"))?),
+        None => None,
+    };
+    let ws = if dir.join(workspace::CONFIG_FILE).is_file() {
+        let ws = Workspace::load(&dir)?;
+        // `--port` on an existing workspace moves it, and it stays moved.
+        match port {
+            Some(port) if port != ws.port => ws.with_port(port)?,
+            _ => ws,
+        }
+    } else {
+        let ws = Workspace::init(&dir, Mode::Hub, port.unwrap_or(DEFAULT_PORT))?;
+        println!("created a workspace in {}", ws.dir.display());
+        ws
+    };
+    run_workspace(
+        ws,
+        Run {
+            browser: !container && !args.iter().any(|a| a == "--no-browser"),
+            container,
+            setup_in_browser: true,
+        },
+    )
+    .await
+}
+
 /// `open <dir> [--no-browser]`
 async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let ws = Workspace::load(dir_arg(args)?)?;
-    workspace::check_listen_override(std::env::var("LEPTOS_SITE_ADDR").ok().as_deref())?;
+    run_workspace(
+        ws,
+        Run {
+            browser: !args.iter().any(|a| a == "--no-browser"),
+            container: false,
+            setup_in_browser: false,
+        },
+    )
+    .await
+}
+
+/// How a local workspace is started.
+struct Run {
+    /// Open the default browser on the workspace.
+    browser: bool,
+    /// Inside a container: listen on every address of the container, because
+    /// its loopback is not reachable from the host. The port mapping keeps
+    /// the workspace on the host's loopback.
+    container: bool,
+    /// A workspace with no account is set up on a page, not on the terminal.
+    setup_in_browser: bool,
+}
+
+async fn run_workspace(ws: Workspace, run: Run) -> Result<(), Box<dyn std::error::Error>> {
+    // The server image sets LEPTOS_SITE_ADDR for server mode; a local
+    // workspace in a container ignores it and uses its own port.
+    if !run.container {
+        workspace::check_listen_override(std::env::var("LEPTOS_SITE_ADDR").ok().as_deref())?;
+    }
     if let Some(warning) = ws.permission_warning() {
         eprintln!("{warning}");
     }
 
     let mut leptos_options = get_configuration(None)?.leptos_options;
-    leptos_options.site_addr = ws.listen_addr();
+    let listen = if run.container {
+        ws.container_listen_addr()
+    } else {
+        ws.listen_addr()
+    };
+    leptos_options.site_addr = listen;
     let pkg = Path::new(&*leptos_options.site_root).join(&*leptos_options.site_pkg_dir);
     if !pkg.is_dir() && !rfwt_server::has_embedded_site() {
         return Err(format!(
@@ -320,8 +412,13 @@ async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
         .await?;
+    let mut setup = None;
     if users == 0 {
-        create_first_user(&pool).await?;
+        if run.setup_in_browser {
+            setup = Some(rfwt_server::setup::Setup::new(ws.clone())?);
+        } else {
+            create_first_user(&pool).await?;
+        }
     } else if let Some((id, username)) = rfwt_app::backend::auth::account_without_password(&pool)
         .await
         .map_err(|e| e.to_string())?
@@ -339,21 +436,48 @@ async fn open(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         pool,
         files_dir: ws.files_dir(),
     };
-    let router = rfwt_server::router(leptos_options, app);
-    let listener = tokio::net::TcpListener::bind(ws.listen_addr()).await?;
+    let router = rfwt_server::router_with_setup(leptos_options, app, setup.clone());
+    let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!(
+                "port {} is in use by another program. Stop it, or use another port: \
+                 rfwt-server local {} --port {}",
+                ws.port,
+                ws.dir.display(),
+                ws.port.saturating_add(1)
+            )
+        } else {
+            format!("cannot listen on {listen}: {e}")
+        }
+    })?;
     let addr = listener.local_addr()?;
-    // Belt and braces: never serve a local workspace off loopback.
-    if !addr.ip().is_loopback() {
+    // Belt and braces: never serve a local workspace off loopback, except
+    // inside a container, where only the port mapping can keep it there.
+    if !run.container && !addr.ip().is_loopback() {
         return Err(format!("refusing to serve a local workspace on {addr}").into());
     }
-    let url = format!("http://{addr}/");
-    println!(
-        "{} workspace {}\nlistening on {url} (this machine only); stop with Ctrl-C",
-        ws.mode.key(),
-        ws.dir.display()
-    );
-    if !args.iter().any(|a| a == "--no-browser") {
-        open_browser(&url);
+    // In a container the address inside it is not the one to browse to.
+    let url = format!("http://127.0.0.1:{}/", addr.port());
+    println!("{} workspace {}", ws.mode.key(), ws.dir.display());
+    if run.container {
+        println!(
+            "listening inside the container on {addr}. Publish the port on this machine only \
+             (-p 127.0.0.1:{port}:{port}), then browse to {url}",
+            port = addr.port()
+        );
+    } else {
+        println!("listening on {url} (this machine only); stop with Ctrl-C");
+    }
+    let first_page = match &setup {
+        Some(setup) => {
+            let code = setup.code();
+            println!("\nFirst run. Setup code: {code}\nOpen {url}setup and enter it.\n");
+            format!("{url}setup?code={code}")
+        }
+        None => url,
+    };
+    if run.browser {
+        open_browser(&first_page);
     }
     axum::serve(listener, router.into_make_service()).await?;
     Ok(())

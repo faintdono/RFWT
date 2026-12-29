@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 mod api_routes;
+pub mod setup;
 pub mod workspace;
 
 /// Site files built into the binary (see `build.rs`); empty unless the build
@@ -87,6 +88,17 @@ async fn allow_scan_upload(
 
 /// by the integration tests, so tests exercise the exact production router.
 pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
+    router_with_setup(leptos_options, app, None)
+}
+
+/// [`router`], plus the first-run pages while a local workspace has no
+/// account yet (see [`setup`]).
+pub fn router_with_setup(
+    leptos_options: LeptosOptions,
+    app: AppState,
+    setup: Option<std::sync::Arc<setup::Setup>>,
+) -> Router {
+    let setup_app = app.clone();
     let routes = generate_route_list(App);
     let state = ServerState {
         leptos: leptos_options.clone(),
@@ -105,7 +117,7 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
     }
 
     let fallback_app = app.clone();
-    base
+    let main = base
         // Headroom over the file limit for the other form fields and multipart framing.
         .route(
             "/upload",
@@ -166,7 +178,13 @@ pub fn router(leptos_options: LeptosOptions, app: AppState) -> Router {
         ))
         .layer(axum::middleware::from_fn(allow_scan_upload))
         .layer(axum::middleware::from_fn(security_headers))
-        .with_state(state)
+        .with_state(state);
+    match setup {
+        None => main,
+        Some(setup) => main
+            .merge(setup::routes(setup.clone(), setup_app))
+            .layer(axum::middleware::from_fn_with_state(setup, setup::gate)),
+    }
 }
 
 /// Whether this binary carries the site files itself.
