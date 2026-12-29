@@ -2854,6 +2854,7 @@ async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
     .await
     .unwrap();
     assert!(handoff.manifest.omitted.is_empty());
+    assert_eq!(handoff.manifest.format, FORMAT);
     let opened = open(&handoff.file, &code).unwrap();
     assert!(opened.contents.blobs.contains_key(&pm_file));
     let done = import_issue(&field, &field_dir.0, &opened, "tess", false)
@@ -2882,6 +2883,9 @@ async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
         .await
         .unwrap();
     assert_eq!(ret.manifest.omitted, vec![pm_file.clone()]);
+    // A file that leaves evidence out says so in its format, so an RFWT
+    // from before this existed refuses it as "newer", not as "tampered".
+    assert_eq!(ret.manifest.format, FORMAT_LEFT_OUT);
     let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
     assert_eq!(
         opened.contents.blobs.keys().collect::<Vec<_>>(),
@@ -2960,12 +2964,7 @@ async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
         .unwrap();
     let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
     match apply(&hub, &hub_dir.0, &opened, false).await {
-        Err(PackageError::Rejected(msg)) => {
-            assert!(
-                msg.contains("Payload fires") && msg.contains("every file"),
-                "{msg}"
-            )
-        }
+        Err(PackageError::MissingFile(title)) => assert_eq!(title, "Payload fires"),
         other => panic!("expected a refusal, got {:?}", other.map(|a| a.seq)),
     }
     // ...and a changed local copy is no better than a missing one.
@@ -2978,11 +2977,37 @@ async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
     .unwrap();
     assert_eq!(std::fs::read(hub_dir.0.join(&kept)).unwrap(), png(8));
 
+    // The sender, too, must still have what it leaves out: a file tess's
+    // copy lost stops her return, although the PM is known to hold it.
+    let (name,): (String,) = sqlx::query_as(
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Cookie stolen'",
+    )
+    .bind(eid)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let saved = std::fs::read(field_dir.0.join(&name)).unwrap();
+    std::fs::write(field_dir.0.join(&name), b"damaged").unwrap();
+    match make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager).await {
+        Err(PackageError::Invalid(msg)) => assert!(
+            msg.contains("Cookie stolen") && msg.contains("no longer matches"),
+            "{msg}"
+        ),
+        other => panic!("expected a refusal, got {:?}", other.map(|b| b.id)),
+    }
+    std::fs::remove_file(field_dir.0.join(&name)).unwrap();
+    assert!(matches!(
+        make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager).await,
+        Err(PackageError::Invalid(_))
+    ));
+    std::fs::write(field_dir.0.join(&name), saved).unwrap();
+
     // A return with every file puts it right.
     let full = make_with(&field, &field_dir.0, eid, Kind::Return, Lock::Manager, true)
         .await
         .unwrap();
     assert!(full.manifest.omitted.is_empty());
+    assert_eq!(full.manifest.format, FORMAT);
     let opened = open_with(&full.file, Unlock::Key(&hub_key)).unwrap();
     assert_eq!(opened.contents.blobs.len(), 3);
     apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
@@ -3009,6 +3034,7 @@ async fn a_manifest_cannot_wish_files_away() {
     let with_omitted = |entries: &mut BTreeMap<String, Vec<u8>>, omitted: Vec<&str>| {
         edit_json(entries, "manifest.json", |m| {
             m["omitted"] = serde_json::json!(omitted);
+            m["format"] = serde_json::json!(FORMAT_LEFT_OUT);
         });
     };
 
@@ -3035,6 +3061,27 @@ async fn a_manifest_cannot_wish_files_away() {
     assert!(matches!(
         open(&repack(&e), PASS),
         Err(PackageError::Tampered(_))
+    ));
+    // Files left out under the old format name, or the new name with
+    // nothing left out: neither is a package this RFWT would make.
+    let mut e = entries_of(&made.file);
+    e.remove(&format!("blobs/{file}"));
+    edit_json(&mut e, "manifest.json", |m| {
+        m["omitted"] = serde_json::json!([file]);
+    });
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Tampered(_))
+    ));
+    let mut e = entries_of(&made.file);
+    edit_json(&mut e, "manifest.json", |m| {
+        m["format"] = serde_json::json!(FORMAT_LEFT_OUT);
+    });
+    resign(&mut e, &attacker);
+    assert!(matches!(
+        open(&repack(&e), PASS),
+        Err(PackageError::Format(_))
     ));
     // Removed and declared: the package opens, and the receiver then decides
     // from its own files (see the test above).

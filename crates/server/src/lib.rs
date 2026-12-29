@@ -688,8 +688,31 @@ async fn make_package(
         (true, "final") => (Kind::Final, Need::Contribute),
         (true, _) => (Kind::Return, Need::Contribute),
     };
-    if let Err(e) = authorize(&app.pool, &user, id, need).await {
-        return (e.status(), e.to_string()).into_response();
+    // A field copy is read-only after its final return, but that return may
+    // have to be made again (the PM's RFWT reported a missing file): a
+    // contributor may repeat it, and nothing else.
+    let resend_final = field_copy
+        && kind == Kind::Final
+        && matches!(
+            sqlx::query_as::<_, (Option<String>,)>(
+                "SELECT handoff_state FROM engagements WHERE id = ?"
+            )
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await,
+            Ok((Some(state),)) if state == "returned"
+        );
+    let allowed = if resend_final {
+        authorize(&app.pool, &user, id, Need::Read)
+            .await
+            .map(|role| role.can_contribute())
+    } else {
+        authorize(&app.pool, &user, id, need).await.map(|_| true)
+    };
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::FORBIDDEN, "Forbidden").into_response(),
+        Err(e) => return (e.status(), e.to_string()).into_response(),
     }
     // How the file is locked. A field copy encrypts returns to the PM's key.
     // The PM's RFWT hands off to one person with a generated code, and later
@@ -962,9 +985,7 @@ async fn import_package(
             eprintln!("import into engagement {id}: {e}");
             back(match e {
                 // The sender left out a file this RFWT turned out not to have.
-                PackageError::Rejected(msg) if msg.contains("every file included") => {
-                    "missing-file"
-                }
+                PackageError::MissingFile(_) => "missing-file",
                 PackageError::Rejected(_) => "rejected",
                 PackageError::Invalid(_) => "invalid",
                 _ => "error",

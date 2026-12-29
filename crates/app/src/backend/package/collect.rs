@@ -116,8 +116,8 @@ pub async fn collect(
     collect_without(pool, files_dir, engagement_id, kind, &BTreeSet::new()).await
 }
 
-/// [`collect`], without reading the evidence files named in `receiver_has`:
-/// the package will list them as left out.
+/// [`collect`], without carrying the evidence files named in `receiver_has`:
+/// the package will list them as left out. They are still read and checked.
 pub async fn collect_without(
     pool: &SqlitePool,
     files_dir: &Path,
@@ -398,10 +398,15 @@ pub async fn collect_without(
     }
     let mut evidence = Vec::new();
     let mut blobs = BTreeMap::new();
+    let mut checked: BTreeSet<String> = BTreeSet::new();
     for r in evidence_rows {
+        // Every evidence file is read and checked against the hash recorded
+        // at upload, also one that will be left out: listing evidence in a
+        // package is a statement that its file is here and intact, and a
+        // lost or changed file must stop the package, not travel as a claim.
         if matches!(r.2.as_str(), "screenshot" | "file")
             && !blobs.contains_key(&r.9)
-            && !receiver_has.contains(&r.9)
+            && !checked.contains(&r.9)
         {
             let file_name = r.6.as_deref().ok_or(PackageError::Internal)?;
             if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -422,16 +427,21 @@ pub async fn collect_without(
                     r.3
                 )));
             }
-            blobs.insert(r.9.clone(), bytes);
-            // Leave room for the rest of the content, so the PM can import it.
-            let total: usize = blobs.values().map(Vec::len).sum();
-            if total > super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM {
-                return Err(PackageError::Invalid(format!(
-                    "Evidence files are too large for one package (limit about {} MB). \
-                     \"{}\" is the file that crossed it.",
-                    (super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM) / (1024 * 1024),
-                    r.3
-                )));
+            if receiver_has.contains(&r.9) {
+                // Checked, and left out of the package.
+                checked.insert(r.9.clone());
+            } else {
+                blobs.insert(r.9.clone(), bytes);
+                // Leave room for the rest of the content, so the PM can import it.
+                let total: usize = blobs.values().map(Vec::len).sum();
+                if total > super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM {
+                    return Err(PackageError::Invalid(format!(
+                        "Evidence files are too large for one package (limit about {} MB). \
+                         \"{}\" is the file that crossed it.",
+                        (super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM) / (1024 * 1024),
+                        r.3
+                    )));
+                }
             }
         }
         evidence.push(EvidenceData {

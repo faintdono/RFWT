@@ -528,6 +528,24 @@ The rest of section 4.5, built afterwards:
 - **Not holding up other requests.** Deriving a key and building or opening
   a package run without stalling the server's other requests.
 
+An independent security review of this part found no critical or high
+issue and two medium ones, both fixed before merge: a file dropped on the
+box could confirm a new sender's fingerprint without the click that says so
+(a drop now never submits while a fingerprint waits), and the sender no
+longer read the files it left out, so a lost file could go unnoticed until
+the field copy was wiped (every evidence file is again read and checked
+against its hash when a package is made; only the bytes stay out). Lower
+findings fixed with them: a package that leaves files out has its own format
+name (`rfwt-package/2`), so an older RFWT calls it newer instead of
+tampered; a refused final return can be made again from the page; the
+missing-file refusal has its own error.
+
+Two things to know: a package file is no longer a complete copy of the
+evidence, so do not keep `.rfwtpkg` files as an archive; and two points the
+review noted in code from before this change are open follow-ups (a pinned
+sender is trusted across engagements, and a package may name another RFWT
+as the owner of a new row).
+
 Not built: streaming packages in pieces. A package is still held in memory
 (limit 512 MB). With files left out, daily returns are small, and the limit
 now applies to one day's new files instead of the whole engagement, so the

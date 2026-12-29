@@ -36,6 +36,10 @@ pub use crypto::{KdfParams, Randomness};
 
 /// Value of [`Manifest::format`]; bumped when entries change meaning.
 pub const FORMAT: &str = "rfwt-package/1";
+/// The format of a package that leaves evidence files out. An RFWT from
+/// before that existed reads only [`FORMAT`] and says so, instead of
+/// calling the file tampered because files are missing.
+pub const FORMAT_LEFT_OUT: &str = "rfwt-package/2";
 /// Conventional file extension.
 pub const EXTENSION: &str = "rfwtpkg";
 
@@ -52,6 +56,10 @@ pub enum PackageError {
     Tampered(String),
     /// Valid, but conflicts with what this instance already holds.
     Rejected(String),
+    /// Valid, but it leaves out an evidence file (named here by its
+    /// evidence title) that this RFWT turned out not to have, or no longer
+    /// has intact. The sender must send again with every file included.
+    MissingFile(String),
     /// A problem with the request (passphrase too short, unknown engagement).
     Invalid(String),
     /// Valid, but signed by an RFWT seen for the first time: a person must
@@ -79,6 +87,12 @@ impl std::fmt::Display for PackageError {
             }
             Self::Tampered(m) => write!(f, "Package content does not match its signature: {m}"),
             Self::Rejected(m) => write!(f, "Package refused: {m}"),
+            Self::MissingFile(title) => write!(
+                f,
+                "Package refused: the sender left out the file of \"{title}\" because this RFWT \
+                 should already have it, but it does not. Ask them to send again with every \
+                 file included"
+            ),
             Self::Invalid(m) => f.write_str(m),
             Self::Unconfirmed(id) => write!(
                 f,
@@ -810,7 +824,12 @@ pub fn build_sealed(
 
     let public = key.verifying_key().to_bytes();
     let manifest = Manifest {
-        format: FORMAT.into(),
+        format: if omitted.is_empty() {
+            FORMAT
+        } else {
+            FORMAT_LEFT_OUT
+        }
+        .into(),
         kind: header.kind,
         engagement_uuid: engagement.uuid.clone(),
         engagement_name: engagement.name.clone(),
@@ -923,7 +942,15 @@ pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError
         .remove("manifest.sig")
         .ok_or_else(|| PackageError::format("no signature"))?;
     let manifest: Manifest = from_json("manifest.json", &manifest_bytes)?;
-    if manifest.format != FORMAT {
+    // Files may be left out only in the format that says so.
+    let known = manifest.format == FORMAT && manifest.omitted.is_empty()
+        || manifest.format == FORMAT_LEFT_OUT && !manifest.omitted.is_empty();
+    if manifest.format == FORMAT && !manifest.omitted.is_empty() {
+        return Err(PackageError::tampered(
+            "files are left out of a package whose format does not allow it",
+        ));
+    }
+    if !known {
         return Err(PackageError::format(format!(
             "format {} is not supported by this version of RFWT",
             manifest.format

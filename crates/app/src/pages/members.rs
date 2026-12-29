@@ -390,8 +390,11 @@ fn OfflineHandoff(
         {
             input.set_files(Some(&files));
             // Only an RFWT file is sent off at once; anything else waits for
-            // the person to look at what they dropped.
+            // the person to look at what they dropped. Never while a new
+            // sender's fingerprint waits to be confirmed: that takes a click
+            // on the button that says so.
             if file.name().ends_with(".rfwtpkg")
+                && confirm().is_none()
                 && let Some(form) = input.form()
             {
                 let _ = form.request_submit();
@@ -457,6 +460,16 @@ fn OfflineHandoff(
                              PM confirms they imported it, stop RFWT and remove this copy with \
                              rfwt-server wipe <folder>."
                         </p>
+                        <form method="post" action=format!("/engagements/{engagement}/package")>
+                            <input type="hidden" name="kind" value="final"/>
+                            <input type="hidden" name="all_files" value="yes"/>
+                            <p class="muted my-2">
+                                "If the PM's RFWT reported a missing file, send the final return again with every file in it."
+                            </p>
+                            <div class="form-actions">
+                                <button class="btn" type="submit">"Download the final return again"</button>
+                            </div>
+                        </form>
                     }
                 })}
             {(!field && returned)

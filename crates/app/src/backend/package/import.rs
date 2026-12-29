@@ -1193,12 +1193,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         if !pkg.manifest.omitted.iter().any(|s| s == sha) {
             return Err(PackageError::format(format!("missing file {sha}")));
         }
-        let missing = || {
-            PackageError::Rejected(format!(
-                "the sender left out the file of \"{title}\" because this RFWT should already \
-                 have it, but it does not. Ask them to send again with every file included"
-            ))
-        };
+        let missing = || PackageError::MissingFile(title.to_owned());
         let local: Option<(String,)> = sqlx::query_as(
             "SELECT file_name FROM evidence
              WHERE engagement_id = ? AND sha256 = ? AND file_name IS NOT NULL LIMIT 1",

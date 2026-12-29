@@ -150,6 +150,13 @@ day's new evidence, not the whole engagement.
   **Include every file** and send again.
 - The first file for a person, and any file locked with a passphrase,
   always carries everything.
+- Every evidence file is still read and checked against its hash each time
+  a file is made, also the ones left out: a lost or damaged evidence file
+  stops the handoff with a message instead of going unnoticed.
+- A handoff file is therefore not a complete copy of the evidence. Do not
+  keep `.rfwtpkg` files as a backup; back up the workspace folder.
+- If the PM's RFWT reports a missing file for a final return, the locked
+  copy offers **Download the final return again**, with every file.
 
 After an import, the handoff box lists what needs attention: for the PM,
 findings from field copies waiting for review; for the pentester, findings
