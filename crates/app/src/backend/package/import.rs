@@ -25,7 +25,7 @@ use std::{
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{Kind, Opened, PackageError, history};
+use super::{Kind, Opened, PackageError, history, pairing};
 use crate::backend::{activity, files, identity};
 
 /// Not a password hash: no password ever verifies against it.
@@ -164,6 +164,22 @@ pub async fn import_issue(
         .engagement
         .as_ref()
         .ok_or_else(|| PackageError::format("no engagement"))?;
+    // A one-code handoff is for one person, and opening it with the code is
+    // the proof that it comes from the PM who gave out the code.
+    let handoff = pkg
+        .manifest
+        .pairing
+        .as_ref()
+        .filter(|p| p.secret.is_some() && pkg.locked == super::crypto::Mode::Passphrase);
+    if let Some(for_user) = handoff.and_then(|p| p.for_user.as_deref())
+        && !for_user.eq_ignore_ascii_case(username)
+    {
+        return Err(PackageError::Invalid(format!(
+            "This handoff file is for {for_user}."
+        )));
+    }
+    let by_code = handoff.is_some();
+    let confirmed = confirmed || by_code;
     let tester = engagement
         .people
         .iter()
@@ -239,6 +255,9 @@ pub async fn import_issue(
         let changes = m.changes;
 
         history::pin(conn, pkg, "PM", confirmed).await?;
+        if by_code {
+            pairing::remember(conn, eid, pkg).await?;
+        }
         history::record_incoming(conn, pkg, eid).await?;
         note(conn, pkg, &changes).await?;
         activity::append(
@@ -252,7 +271,9 @@ pub async fn import_issue(
                 pkg.manifest.seq,
                 &pkg.id[..16],
                 pkg.manifest.signer.instance_id,
-                if confirmed {
+                if by_code {
+                    ", confirmed by its handoff code"
+                } else if confirmed {
                     ", fingerprint confirmed"
                 } else {
                     ", fingerprint NOT confirmed"
@@ -338,6 +359,16 @@ pub async fn apply(
         };
 
         let report = history::check(conn, pkg).await?;
+        // A return that proves it holds a handoff's secret needs no
+        // fingerprint check; a later handoff file renews the field copy's secret.
+        let confirmed = if from_manager {
+            if pkg.locked == super::crypto::Mode::Passphrase {
+                pairing::remember(conn, eid, pkg).await?;
+            }
+            confirmed
+        } else {
+            confirmed || pairing::accept(conn, eid, pkg).await?
+        };
         if report.signer == history::SignerStatus::New && !confirmed {
             return Err(PackageError::Unconfirmed(signer.clone()));
         }

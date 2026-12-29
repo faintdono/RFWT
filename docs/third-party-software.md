@@ -4,7 +4,7 @@ Generated from `Cargo.lock` with `cargo metadata --locked --all-features` at com
 
 `cargo deny --locked check licenses bans sources` passes: every crate is under a license allowed by `deny.toml` (MIT, Apache-2.0, BSD-2/3-Clause, BSL-1.0, CC0-1.0, Unicode-3.0, Zlib) and comes from crates.io.
 
-Updated by hand on 2026-12-29: four crates added for compressing the embedded site files (`brotli` at build time, `brotli-decompressor` in the server, and their two allocator helper crates). The counts below are from the original generation and do not include them.
+Updated by hand on 2026-12-29: four crates added for compressing the embedded site files (`brotli` at build time, `brotli-decompressor` in the server, and their two allocator helper crates), and `x25519-dalek` for packages encrypted to the receiving RFWT's key. The counts below are from the original generation and do not include them.
 
 ## Summary
 
@@ -377,6 +377,7 @@ Licenses of the CI actions and `cargo-leptos` are as GitHub reports them for eac
 | `winnow` | 1.0.5 | `MIT` | https://github.com/winnow-rs/winnow |
 | `wit-bindgen` | 0.57.1 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wit-bindgen |
 | `writeable` | 0.6.4 | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
+| `x25519-dalek` | 3.0.0 | `BSD-3-Clause` | https://github.com/dalek-cryptography/curve25519-dalek |
 | `xxhash-rust` | 0.8.21 | `BSL-1.0` | https://github.com/DoumanAsh/xxhash-rust |
 | `yoke` | 0.8.4 | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `yoke-derive` | 0.8.4 | `Unicode-3.0` | https://github.com/unicode-org/icu4x |

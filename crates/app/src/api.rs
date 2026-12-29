@@ -769,6 +769,57 @@ pub async fn list_packages(id: i64) -> Result<Vec<PackageRecord>, ServerFnError>
     .await
 }
 
+/// The pentesters a PM can hand this engagement to, each with a fresh handoff
+/// code. Empty on a field copy, which hands nothing off.
+#[server]
+pub async fn handoff_people(id: i64) -> Result<Vec<HandoffPerson>, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        // Not a PM here: the Team page simply shows no handoff list.
+        if auth::authorize(&state.pool, &user, id, Need::ManageEngagement)
+            .await
+            .is_err()
+        {
+            return Ok(Vec::new());
+        }
+        /// id, name, username, the field copy that answered, last return.
+        type Row = (i64, String, String, Option<String>, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT u.id, u.display_name, u.username,
+                    (SELECT h.peer_instance_id FROM handoff_pairings h
+                     WHERE h.engagement_id = m.engagement_id AND h.user_id = u.id
+                       AND h.peer_instance_id IS NOT NULL
+                     ORDER BY h.id DESC LIMIT 1),
+                    (SELECT MAX(p.at) FROM packages p
+                     JOIN handoff_pairings h ON h.peer_instance_id = p.signer_instance_id
+                     WHERE p.engagement_id = m.engagement_id AND p.direction = 'in'
+                       AND h.engagement_id = m.engagement_id AND h.user_id = u.id)
+             FROM members m
+             JOIN users u ON u.id = m.user_id
+             JOIN engagements e ON e.id = m.engagement_id
+             WHERE m.engagement_id = ? AND m.role = 'pentester' AND e.managed_by IS NULL
+             ORDER BY u.display_name, u.id",
+        )
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(user_id, name, username, peer, last_return)| {
+                Ok(HandoffPerson {
+                    user_id,
+                    name,
+                    username,
+                    paired: peer.is_some(),
+                    last_return,
+                    code: crate::backend::package::pairing::new_code()
+                        .map_err(|_| AppError::Internal)?,
+                })
+            })
+            .collect()
+    })
+    .await
+}
+
 /// This installation's fingerprint, for confirming packages it signs.
 #[server]
 pub async fn instance_fingerprint() -> Result<String, ServerFnError> {

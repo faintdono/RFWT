@@ -12,7 +12,7 @@ use super::{
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
-    model::{CurrentUser, PackageRecord, Role, SearchHit, people_count},
+    model::{CurrentUser, HandoffPerson, PackageRecord, Role, SearchHit, people_count},
 };
 
 /// One role in the legend above the table, with a rule between it and the
@@ -26,6 +26,8 @@ const LEGEND_TEXT: &str = "m-0 mt-1 text-sm leading-[1.45] text-ink-muted";
 const FINGERPRINT: &str = "mono font-semibold tracking-[0.04em]";
 /// The heading of one part of the offline handoff box.
 const HANDOFF_TITLE: &str = "mt-5 mb-2 text-lg";
+/// One person in the handoff list.
+const HANDOFF_PERSON: &str = "mt-3 rounded-base border border-rule p-3";
 
 #[component]
 pub fn MembersPage() -> impl IntoView {
@@ -54,6 +56,7 @@ pub fn MembersPage() -> impl IntoView {
     // already-suspended view do not hydrate, and crashed the page.
     let fingerprint = Resource::new(|| (), |_| instance_fingerprint());
     let packages = Resource::new(move || id.get(), |id| with_id(id, list_packages));
+    let people = Resource::new(move || id.get(), |id| with_id(id, handoff_people));
     // Outside the list's Suspense: adding someone reloads the list but leaves
     // the dialog open, so several people can be added in a row.
     let add_open = RwSignal::new(false);
@@ -76,6 +79,7 @@ pub fn MembersPage() -> impl IntoView {
                     let handoff_panel = if manage || (field && e.role.can_contribute()) {
                         let fingerprint = fingerprint.await.map_err(|e| err_text(&e));
                         let packages = packages.await.unwrap_or_default();
+                        let people = people.await.unwrap_or_default();
                         Some(view! {
                             <OfflineHandoff
                                 engagement=eid
@@ -83,6 +87,7 @@ pub fn MembersPage() -> impl IntoView {
                                 state=e.handoff.clone()
                                 fingerprint=fingerprint
                                 packages=packages
+                                people=people
                             />
                         })
                     } else {
@@ -259,6 +264,10 @@ pub fn MembersPage() -> impl IntoView {
 /// Outcome of `POST /engagements/{id}/package`, from its `?package=` redirect.
 fn package_message(code: &str) -> Option<&'static str> {
     match code {
+        "code" => Some("That is not a handoff code. Reload the page for a new one."),
+        "person" => Some(
+            "That person has not sent a return yet. Hand the engagement off to them with a code first.",
+        ),
         "short" => Some("Use a passphrase of at least 12 characters."),
         "mismatch" => Some("The passphrases do not match."),
         "no-pentester" => Some("Add a pentester to the team first: the package is opened as them."),
@@ -276,7 +285,11 @@ fn import_message(code: &str) -> Option<Result<&'static str, &'static str>> {
             "This is the first package from that RFWT. Check the fingerprint \
                           below with the sender, then choose the file again and import.",
         ),
-        "passphrase" => Err("Wrong passphrase, or the file is damaged."),
+        "passphrase" => Err("Wrong code or passphrase, or the file is damaged."),
+        "needs-passphrase" => Err(
+            "This file is locked with a code or a passphrase. Enter it under \"The file has a code or passphrase\".",
+        ),
+        "not-for-this" => Err("This file was made for another RFWT, not this one."),
         "format" => Err("This is not an RFWT package, or it comes from a newer RFWT."),
         "tampered" => Err("The package failed its signature or integrity check. \
                            Do not use it; ask the sender for a new one."),
@@ -311,6 +324,8 @@ fn OfflineHandoff(
     /// This RFWT's fingerprint, or why it could not be read.
     fingerprint: Result<String, String>,
     packages: Vec<PackageRecord>,
+    /// PM's RFWT: the pentesters the engagement can be handed to.
+    people: Vec<HandoffPerson>,
 ) -> impl IntoView {
     let query = use_query_map();
     let package_dismissed = RwSignal::new(false);
@@ -348,21 +363,19 @@ fn OfflineHandoff(
     let returned = state.as_deref() == Some("returned");
     let (intro, send_title, import_title) = if field {
         (
-            "This is a field copy of an engagement managed on the PM's RFWT. Send your \
-             work back as a return package; each one holds everything so far, so a \
-             missed day is no problem. The PM's updates (review notes, scope, team) \
-             come back as an issue package to import here.",
+            "This is your copy of an engagement your PM manages. At the end of the day, \
+             download your return and send the file to the PM any way you like: only the \
+             PM's RFWT can open it. Each return holds everything so far, so a missed day \
+             is no problem. When the PM sends a file back, import it here.",
             "Send to the PM",
-            "Import an update from the PM",
+            "Import a file from the PM",
         )
     } else {
         (
-            "For engagements where testing happens on a machine that cannot reach this \
-             RFWT. The issue package holds this engagement, its team, checklist, \
-             evidence and the finding library, encrypted with the passphrase. The \
-             pentester opens it with rfwt-server init <folder> --from <file>, and sends \
-             their work back as return packages to import here.",
-            "Issue to a pentester",
+            "For people who work on their own machine, with no shared server. Hand the \
+             engagement to a pentester once, with a code; after that, files go back and \
+             forth with nothing to type. Each file can only be opened by the RFWT it is for.",
+            "Hand off to a pentester",
             "Import a return",
         )
     };
@@ -411,59 +424,93 @@ fn OfflineHandoff(
                 })}
             {can_send
                 .then(|| {
+                    let action = format!("/engagements/{engagement}/package");
+                    let send = if field {
+                        view! {
+                            <form method="post" action=action.clone() on:submit=move |_| package_dismissed.set(true)>
+                                <label class="mb-3 flex items-center gap-2">
+                                    <input id="handoff-final" type="checkbox" name="kind" value="final"/>
+                                    <span>
+                                        "Final return: testing is finished. This copy becomes read-only."
+                                    </span>
+                                </label>
+                                <div class="form-actions">
+                                    <button class="btn primary" type="submit">"Download my return"</button>
+                                </div>
+                            </form>
+                        }
+                            .into_any()
+                    } else if people.is_empty() {
+                        view! {
+                            <p class="muted">
+                                "Add a pentester to the team first: an engagement is handed to one person at a time."
+                            </p>
+                        }
+                            .into_any()
+                    } else {
+                        people
+                            .into_iter()
+                            .map(|p| {
+                                let action = action.clone();
+                                let again = action.clone();
+                                let status = match (&p.last_return, p.paired) {
+                                    (Some(at), _) => {
+                                        format!("Last return {}", at.replace('T', " ").replace('Z', ""))
+                                    }
+                                    (None, true) => "Their copy has answered".to_owned(),
+                                    (None, false) => "Not handed off yet, or no return so far".to_owned(),
+                                };
+                                let code_form = move |action: String, code: String, label: &'static str| {
+                                    view! {
+                                        <form method="post" action=action on:submit=move |_| package_dismissed.set(true)>
+                                            <input type="hidden" name="user_id" value=p.user_id/>
+                                            <input type="hidden" name="code" value=code.clone()/>
+                                            <p class="my-2">
+                                                "Code: " <span class=FINGERPRINT>{code}</span>
+                                            </p>
+                                            <p class="muted my-2">
+                                                "Tell them this code by voice or in person, and send the file any way you like. They type it once."
+                                            </p>
+                                            <div class="form-actions">
+                                                <button class="btn primary" type="submit">{label}</button>
+                                            </div>
+                                        </form>
+                                    }
+                                };
+                                view! {
+                                    <div class=HANDOFF_PERSON>
+                                        <p class="m-0">
+                                            <strong>{p.name.clone()}</strong>
+                                            " "
+                                            <span class="muted">{status}</span>
+                                        </p>
+                                        {if p.paired {
+                                            view! {
+                                                <form method="post" action=action on:submit=move |_| package_dismissed.set(true)>
+                                                    <input type="hidden" name="user_id" value=p.user_id/>
+                                                    <div class="form-actions">
+                                                        <button class="btn primary" type="submit">"Download update for them"</button>
+                                                    </div>
+                                                </form>
+                                                <details class="mt-2">
+                                                    <summary>"They lost their copy or changed machine"</summary>
+                                                    {code_form(again, p.code.clone(), "Download new handoff file")}
+                                                </details>
+                                            }
+                                                .into_any()
+                                        } else {
+                                            code_form(action, p.code.clone(), "Download handoff file").into_any()
+                                        }}
+                                    </div>
+                                }
+                            })
+                            .collect_view()
+                            .into_any()
+                    };
                     view! {
                         <h3 class=HANDOFF_TITLE>{send_title}</h3>
                         {move || message().map(|m| view! { <p class="form-error" role="alert">{m}</p> })}
-                        <form
-                            method="post"
-                            action=format!("/engagements/{engagement}/package")
-                            on:submit=move |_| package_dismissed.set(true)
-                        >
-                            <div class="form-grid">
-                                <div class="field">
-                                    <label for="handoff-pass">"Passphrase"</label>
-                                    <input
-                                        id="handoff-pass"
-                                        name="passphrase"
-                                        type="password"
-                                        required
-                                        minlength="12"
-                                        autocomplete="new-password"
-                                    />
-                                </div>
-                                <div class="field">
-                                    <label for="handoff-repeat">"Repeat passphrase"</label>
-                                    <input
-                                        id="handoff-repeat"
-                                        name="repeat"
-                                        type="password"
-                                        required
-                                        minlength="12"
-                                        autocomplete="new-password"
-                                    />
-                                </div>
-                            </div>
-                            {field
-                                .then(|| {
-                                    view! {
-                                        <div class="field checkbox">
-                                            <input id="handoff-final" type="checkbox" name="kind" value="final"/>
-                                            <label for="handoff-final">
-                                                "Final return: testing is finished. This copy becomes read-only."
-                                            </label>
-                                        </div>
-                                    }
-                                })}
-                            <p class="muted my-2">
-                                "Send the passphrase by a different channel than the file, and read \
-                                 the fingerprint to the other side when they open it."
-                            </p>
-                            <div class="form-actions">
-                                <button class="btn" type="submit">
-                                    {if field { "Download return package" } else { "Download issue package" }}
-                                </button>
-                            </div>
-                        </form>
+                        {send}
                     }
                 })}
             {
@@ -476,7 +523,7 @@ fn OfflineHandoff(
                             .map(|fp| {
                                 view! {
                                     <p>
-                                        "Sender's fingerprint: "
+                                        "This file comes from an RFWT not seen before. Compare its fingerprint with the sender, then choose the file again: "
                                         <span class=FINGERPRINT>{group4(&fp)}</span>
                                     </p>
                                 }
@@ -488,25 +535,20 @@ fn OfflineHandoff(
                         enctype="multipart/form-data"
                     >
                         {move || confirm().map(|fp| view! { <input type="hidden" name="fingerprint" value=fp/> })}
-                        <div class="form-grid">
-                            <div class="field">
-                                <label for="import-file">"Package file"</label>
-                                <input id="import-file" name="file" type="file" accept=".rfwtpkg" required/>
-                            </div>
-                            <div class="field">
-                                <label for="import-pass">"Passphrase"</label>
-                                <input
-                                    id="import-pass"
-                                    name="passphrase"
-                                    type="password"
-                                    required
-                                    autocomplete="off"
-                                />
-                            </div>
+                        <div class="field">
+                            <label for="import-file">"File"</label>
+                            <input id="import-file" name="file" type="file" accept=".rfwtpkg" required/>
                         </div>
+                        <details class="my-2">
+                            <summary>"The file has a code or passphrase"</summary>
+                            <div class="field">
+                                <label for="import-pass">"Code or passphrase"</label>
+                                <input id="import-pass" name="passphrase" type="password" autocomplete="off"/>
+                            </div>
+                        </details>
                         <div class="form-actions">
                             <button class="btn" type="submit">
-                                {move || if confirm().is_some() { "Confirm fingerprint and import" } else { "Import package" }}
+                                {move || if confirm().is_some() { "Confirm fingerprint and import" } else { "Import" }}
                             </button>
                         </div>
                     </form>

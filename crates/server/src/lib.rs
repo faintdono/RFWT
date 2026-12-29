@@ -626,8 +626,18 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
 
 #[derive(serde::Deserialize)]
 struct PackageForm {
+    /// Empty unless the package is locked with a passphrase a person chose.
+    #[serde(default)]
     passphrase: String,
+    #[serde(default)]
     repeat: String,
+    /// PM's RFWT: the pentester the file is for.
+    #[serde(default)]
+    user_id: Option<i64>,
+    /// PM's RFWT: the handoff code shown for that person. Without it the
+    /// file is an update for a person whose field copy has already answered.
+    #[serde(default)]
+    code: String,
     /// "final" on a field copy for the last return; anything else is a
     /// daily return there, and an issue package on the PM's RFWT.
     #[serde(default)]
@@ -644,7 +654,9 @@ async fn make_package(
     Path(id): Path<i64>,
     Form(form): Form<PackageForm>,
 ) -> Response {
-    use rfwt_app::backend::package::{self, KdfParams, Kind, crypto::MIN_PASSPHRASE};
+    use rfwt_app::backend::package::{
+        self, KdfParams, Kind, PackageError, collect::Lock, crypto::MIN_PASSPHRASE, pairing,
+    };
 
     let app = &state.app;
     let user = match user_from_headers(&app.pool, &headers).await {
@@ -675,12 +687,39 @@ async fn make_package(
     if let Err(e) = authorize(&app.pool, &user, id, need).await {
         return (e.status(), e.to_string()).into_response();
     }
-    if form.passphrase.chars().count() < MIN_PASSPHRASE {
-        return back("short");
-    }
-    if form.passphrase != form.repeat {
-        return back("mismatch");
-    }
+    // How the file is locked. A field copy encrypts returns to the PM's key.
+    // The PM's RFWT hands off to one person with a generated code, and later
+    // encrypts to that person's field copy. A chosen passphrase still works.
+    let code;
+    let lock = if field_copy && form.passphrase.is_empty() {
+        Lock::Manager
+    } else if let (false, Some(user_id)) = (field_copy, form.user_id) {
+        if form.code.trim().is_empty() {
+            Lock::Person { user_id }
+        } else {
+            let Some(canonical) = pairing::canonical_code(&form.code) else {
+                return back("code");
+            };
+            code = canonical;
+            Lock::Handoff {
+                code: &code,
+                params: KdfParams::RECOMMENDED,
+                user_id,
+            }
+        }
+    } else {
+        if form.passphrase.chars().count() < MIN_PASSPHRASE {
+            return back("short");
+        }
+        if form.passphrase != form.repeat {
+            return back("mismatch");
+        }
+        Lock::Passphrase {
+            passphrase: &form.passphrase,
+            params: KdfParams::RECOMMENDED,
+        }
+    };
+    let for_person = matches!(lock, Lock::Person { .. } | Lock::Handoff { .. });
     if kind == Kind::Issue {
         let pentesters: Result<(i64,), _> = sqlx::query_as(
             "SELECT COUNT(*) FROM members WHERE engagement_id = ? AND role = 'pentester'",
@@ -697,17 +736,13 @@ async fn make_package(
             }
         }
     }
-    let built = match package::collect::make(
-        &app.pool,
-        &app.files_dir,
-        id,
-        kind,
-        &form.passphrase,
-        KdfParams::RECOMMENDED,
-    )
-    .await
-    {
+    let built = match package::collect::make_for(&app.pool, &app.files_dir, id, kind, lock).await {
         Ok(b) => b,
+        // For example: an update asked for a person who has not answered yet.
+        Err(PackageError::Invalid(msg)) if for_person => {
+            eprintln!("{} package for engagement {id}: {msg}", kind.key());
+            return back("person");
+        }
         Err(e) => {
             eprintln!("{} package for engagement {id}: {e}", kind.key());
             return back("error");
@@ -730,11 +765,30 @@ async fn make_package(
         ),
     )
     .await;
+    // The name says what the file is and who it is for or from.
+    let who = match (kind, form.user_id) {
+        (Kind::Issue, Some(user_id)) if for_person => {
+            sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&app.pool)
+                .await
+                .ok()
+                .flatten()
+                .map(|(username,)| username)
+        }
+        (Kind::Issue, _) => None,
+        _ => Some(user.username.clone()),
+    };
     let name = format!(
-        "{}-{}-{}.{}",
+        "{}-{}-{}{}.{}",
         slug(&built.manifest.engagement_name),
-        kind.key(),
+        match (for_person, form.code.trim().is_empty()) {
+            (true, false) => "handoff",
+            (true, true) => "update",
+            (false, _) => kind.key(),
+        },
         built.manifest.seq,
+        who.map(|w| format!("-{}", slug(&w))).unwrap_or_default(),
         package::EXTENSION
     );
     (
@@ -825,10 +879,35 @@ async fn import_package(
     let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
         return back("no-file");
     };
-    let opened = match package::open(&bytes, &passphrase) {
+    // A file encrypted to this RFWT's key needs nothing typed; one locked
+    // with a code or a passphrase needs that.
+    let opened = match package::crypto::mode(&bytes) {
+        Ok(package::crypto::Mode::Key) => {
+            let key = async {
+                let mut conn = app.pool.acquire().await.ok()?;
+                package::collect::signing_key(&mut conn).await.ok()
+            }
+            .await;
+            let Some(key) = key else {
+                return back("error");
+            };
+            package::open_with(&bytes, package::Unlock::Key(&key))
+        }
+        Ok(package::crypto::Mode::Passphrase) => {
+            if passphrase.trim().is_empty() {
+                return back("needs-passphrase");
+            }
+            // A handoff code is accepted however it was typed.
+            let passphrase = package::pairing::canonical_code(&passphrase).unwrap_or(passphrase);
+            package::open(&bytes, &passphrase)
+        }
+        Err(e) => Err(e),
+    };
+    let opened = match opened {
         Ok(o) => o,
         Err(PackageError::WrongPassphraseOrDamaged) => return back("passphrase"),
         Err(PackageError::Format(_)) => return back("format"),
+        Err(PackageError::Invalid(_)) => return back("not-for-this"),
         Err(e) => {
             eprintln!("import into engagement {id}: {e}");
             return back("tampered");

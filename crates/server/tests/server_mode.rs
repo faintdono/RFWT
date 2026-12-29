@@ -1618,7 +1618,7 @@ async fn a_handoff_file_opened_in_the_browser_becomes_a_field_copy() {
     assert!(body_string(r).await.contains("setup code is not right"));
     let r = send(&router, upload(&code, "not the passphrase", &issue.file)).await;
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(body_string(r).await.contains("Wrong passphrase"));
+    assert!(body_string(r).await.contains("Wrong code or passphrase"));
     let r = send(&router, upload(&code, PASS, b"not a package at all")).await;
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
     // Confirming with nothing opened leads back to the start.
@@ -1718,5 +1718,253 @@ async fn a_handoff_file_opened_in_the_browser_becomes_a_field_copy() {
             .contains("Max-Age=")
             && !c.to_str().unwrap().contains("Max-Age=0")),
         "tess can sign in"
+    );
+}
+
+/// Signs in and returns the session cookie.
+async fn sign_in_as(router: &Router, username: &str) -> String {
+    let r = send(
+        router,
+        form_post(
+            Login::PATH,
+            format!("username={username}&password={PASSWORD}"),
+        ),
+    )
+    .await;
+    r.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .find(|c| c.contains("Max-Age=") && !c.contains("Max-Age=0"))
+        .unwrap_or_else(|| panic!("{username} could not sign in"))
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
+    use rfwt_app::backend::package::{self, crypto::Mode, pairing};
+
+    let _serial = serial();
+    let hub_dir = TempDir::new("code-hub");
+    let field_dir = TempDir::new("code-field");
+    let (hub, hub_pool, engagement) = start(hub_dir.path()).await;
+    let pm = sign_in(&hub).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&hub_pool)
+    .await
+    .unwrap();
+    let (tess_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess' RETURNING user_id",
+    )
+    .bind(engagement)
+    .fetch_one(&hub_pool)
+    .await
+    .unwrap();
+    let hub_post = |body: String| {
+        Request::post(format!("/engagements/{engagement}/package"))
+            .header(header::COOKIE, &pm)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // The Team page offers tess a handoff with a generated code.
+    let page = send(
+        &hub,
+        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Hand off to a pentester"));
+    assert!(html.contains("Download handoff file"));
+
+    // An update before any handoff is refused, and so is a made-up code.
+    let r = send(&hub, hub_post(format!("user_id={tess_id}"))).await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("package=person")
+    );
+    let r = send(
+        &hub,
+        hub_post(format!("user_id={tess_id}&code=password123")),
+    )
+    .await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("package=code")
+    );
+
+    // 1. PM: one click, a file and a code.
+    let code = pairing::new_code().unwrap();
+    let r = send(&hub, hub_post(format!("user_id={tess_id}&code={code}"))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let name = r.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        name.contains("-handoff-") && name.contains("-tess."),
+        "{name}"
+    );
+    let handoff = body_bytes(r).await;
+    assert_eq!(package::crypto::mode(&handoff).unwrap(), Mode::Passphrase);
+
+    // 2. Tess: the file and the code, then only a password. No fingerprint,
+    //    no name to pick.
+    let (field, field_pool, setup) = start_unset(field_dir.path()).await;
+    let setup_code = setup.code();
+    let typed = code.to_lowercase().replace('-', " ");
+    let (content_type, body) =
+        multipart(&[("code", &setup_code), ("passphrase", &typed)], &handoff);
+    let r = send(
+        &field,
+        Request::post("/setup/handoff")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let html = body_string(r).await;
+    assert!(html.contains("The code matched"));
+    assert!(
+        !html.contains("fingerprint") && !html.contains("<select"),
+        "{html}"
+    );
+    let r = send(
+        &field,
+        form_post(
+            "/setup/handoff/confirm",
+            format!("code={setup_code}&password={PASSWORD}&repeat={PASSWORD}"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+    let tess = sign_in_as(&field, "tess").await;
+    let (field_engagement,): (i64,) = sqlx::query_as("SELECT id FROM engagements")
+        .fetch_one(&field_pool)
+        .await
+        .unwrap();
+
+    // 3. Tess, end of day: one click, nothing typed.
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         SELECT ?, 'Stored XSS in search', 'high', id FROM users WHERE username = 'tess'",
+    )
+    .bind(field_engagement)
+    .execute(&field_pool)
+    .await
+    .unwrap();
+    let page = send(
+        &field,
+        get(
+            &format!("/engagements/{field_engagement}/members"),
+            Some(&tess),
+        ),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Download my return"));
+    assert!(!html.contains("Repeat passphrase"));
+    let r = send(
+        &field,
+        Request::post(format!("/engagements/{field_engagement}/package"))
+            .header(header::COOKIE, &tess)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let name = r.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        name.contains("-return-") && name.contains("-tess."),
+        "{name}"
+    );
+    let ret = body_bytes(r).await;
+    assert_eq!(package::crypto::mode(&ret).unwrap(), Mode::Key);
+
+    // 4. PM: drop the file. No passphrase, no fingerprint.
+    let findings = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM findings WHERE engagement_id = ?")
+            .bind(engagement)
+            .fetch_one(&hub_pool)
+            .await
+            .unwrap();
+        n
+    };
+    let before = findings().await;
+    let import = |router: &Router, id: i64, cookie: &str, file: &[u8]| {
+        let (content_type, body) = multipart(&[], file);
+        let request = Request::post(format!("/engagements/{id}/package/import"))
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+    let r = import(&hub, engagement, &pm, &ret).await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=ok"),
+        "{:?}",
+        r.headers()[header::LOCATION]
+    );
+    assert_eq!(findings().await, before + 1);
+    // The return is of no use to the field copy that made it, or as a
+    // handoff with a code.
+    let r = import(&field, field_engagement, &tess, &ret).await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=not-for-this")
+    );
+    // A code-locked file without its code says what is missing.
+    let r = import(&field, field_engagement, &tess, &handoff).await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=needs-passphrase")
+    );
+
+    // 5. PM: an update for tess, with nothing to type on either side.
+    let page = send(
+        &hub,
+        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+    )
+    .await;
+    assert!(body_string(page).await.contains("Download update for them"));
+    let r = send(&hub, hub_post(format!("user_id={tess_id}"))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let update = body_bytes(r).await;
+    assert_eq!(package::crypto::mode(&update).unwrap(), Mode::Key);
+    let r = import(&field, field_engagement, &tess, &update).await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=ok"),
+        "{:?}",
+        r.headers()[header::LOCATION]
     );
 }

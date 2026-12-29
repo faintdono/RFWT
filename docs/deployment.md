@@ -255,8 +255,7 @@ terminal, or `docker logs`). The first-run page asks for it and offers two
 ways to start:
 
 - *Open a handoff file*: your PM sent you an engagement. Choose the file,
-  enter its passphrase, compare the PM's fingerprint, pick your name and set
-  your password. The workspace becomes your field copy of that engagement.
+  type the code the PM told you, and set your password. The workspace becomes your field copy of that engagement.
 - *Start a new workspace*: you run engagements here and hand them to
   others. Choose a username and password.
 
@@ -311,34 +310,35 @@ rfwt-server open ~/rfwt/acme-2026                # every day; opens the browser
 ### Field workspace (pentester)
 
 When the PM's RFWT cannot be reached from where the testing happens, the PM
-downloads an issue package from the engagement's **Team** page ("Offline
-handoff") and sends it, with the passphrase by a different channel. The
-pentester creates their workspace from it:
+presses **Download handoff file** for that pentester on the engagement's
+**Team** page ("Offline handoff"), sends the file, and tells them the code
+shown beside the button, by voice or in person. The pentester creates their
+workspace from it on the first-run page (see "Plug and play" above), or on
+the terminal:
 
 ```sh
-rfwt-server init ~/rfwt/acme-field --from acme-issue-1.rfwtpkg
+rfwt-server init ~/rfwt/acme-field --from acme-handoff-1-dara.rfwtpkg
 rfwt-server open ~/rfwt/acme-field
 ```
 
-`init` asks for the passphrase, shows the fingerprint of the PM's RFWT and
-asks whether it matches what the PM reads out (the PM sees it on the same
-Team page), then asks for the pentester's password. If several pentesters
-are on the team, add `--as <username>`. The field copy has the engagement,
-team, checklist, findings, evidence and finding library; its details and
-team can only be changed by the PM.
+`init` asks for the code, then for the pentester's password. The code tells
+their RFWT that the file comes from the PM, so no fingerprint is compared.
+The field copy has the engagement, team, checklist, findings, evidence and
+finding library; its details and team can only be changed by the PM.
 
-Each day the pentester downloads a **return package** from the same Team
-page ("Send to the PM") and sends it; every return holds everything so far,
-so a lost one is replaced by the next. The PM imports it on the Team page
-("Import a return") or with `rfwt-server package import <file>`; the first
-time, the PM confirms the field copy's fingerprint, which the pentester
-reads from their Team page. The PM reviews each finding on its page
-(approved or changes requested, with a note); the next issue package,
-imported on the field copy the same way, carries the review, scope and team
-changes down without touching the pentester's work. Ticking **Final return**
-makes the field copy read-only and closes the handoff on the PM's side; a new
-issue package reopens it. Findings and evidence stay editable only on the
-RFWT where they were written. When the work is with the PM, the pentester
+Each day the pentester presses **Download my return** on the same Team page
+and sends the file; it is encrypted to the PM's RFWT, and every return holds
+everything so far, so a lost one is replaced by the next. The PM chooses the
+file under "Import a return" (or runs `rfwt-server package import <file>`);
+nothing is typed. The PM reviews each finding on its page (approved or
+changes requested, with a note) and presses **Download update for them**;
+that file, imported on the field copy the same way, carries the review,
+scope and team changes down without touching the pentester's work. Ticking
+**Final return** makes the field copy read-only and closes the handoff on
+the PM's side; a new handoff file reopens it. Findings and evidence stay
+editable only on the RFWT where they were written. Packages locked with a
+chosen passphrase, and fingerprint confirmation for an unknown sender, still
+work (see field-mode.md). When the work is with the PM, the pentester
 stops RFWT and runs `rfwt-server wipe ~/rfwt/acme-field`. Step-by-step
 runbooks for both sides are in [field-mode.md](field-mode.md).
 
@@ -429,24 +429,29 @@ back; either side imports the other's packages on the Team page or with
 
 ```sh
 # Server mode: same RFWT_DATABASE_URL / RFWT_FILES_DIR as the service
-rfwt-server package make 3 --kind issue -o acme-issue.rfwtpkg
+rfwt-server package make 3 --kind issue --for dara -o acme-handoff.rfwtpkg
 # Local workspace
 rfwt-server package make 3 --kind return --workspace ~/rfwt/acme-2026
 # Check a package (signature, contents, activity chains); with --workspace,
 # also whether that workspace could accept it. Nothing is imported.
-rfwt-server package inspect acme-issue.rfwtpkg --workspace ~/rfwt/field
+rfwt-server package inspect acme-handoff.rfwtpkg --workspace ~/rfwt/field
 # Import a return (PM) or an update from the PM (field copy)
 rfwt-server package import acme-return-4.rfwtpkg --workspace ~/rfwt/acme-2026
 ```
 
-The engagement is given by number or UUID. The passphrase (12+ characters)
-is asked on the terminal, or read as one line from standard input when that
-is not a terminal. `import` asks before trusting a new sender's fingerprint,
-so it needs a terminal the first time. Files are created with mode 0600 and never overwritten.
+The engagement is given by number or UUID. A return is encrypted to the
+PM's RFWT. `make --kind issue --for <username>` prints a handoff code the
+first time and encrypts to that person's RFWT afterwards. `--passphrase`
+asks for a passphrase (12+ characters) on the terminal instead, or reads it
+as one line from standard input when that is not a terminal. `import` asks
+before trusting a sender it has not seen and that has no handoff behind it,
+so that case needs a terminal. Files are created with mode 0600 and never
+overwritten.
 
-- Send the passphrase by a different channel than the file.
-- The first time a receiver sees a signer, compare the signer fingerprint
-  printed by `make` and `inspect` by phone or in person.
+- Give a handoff code or a passphrase by a different channel than the file.
+- With a passphrase package, the first time a receiver sees a signer,
+  compare the signer fingerprint printed by `make` and `inspect` by phone or
+  in person.
 - Packages contain findings, evidence including screenshots, checklists, the
   operation log, the activity log and the names of the people involved. They
   never contain password hashes, API tokens or sessions.

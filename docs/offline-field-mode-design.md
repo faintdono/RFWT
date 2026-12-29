@@ -2,6 +2,12 @@
 
 Status: Phases 0–5 implemented (branches `feat/field-mode-phase0` … `feat/field-mode-phase4`) · 2026-12-02. Runbooks: [field-mode.md](field-mode.md)
 
+> Update, 2026-12-29: handoffs now use one generated code per person and are
+> then encrypted to the receiving RFWT's key, with no passphrase or
+> fingerprint step. See [system-design.md](system-design.md), sections 4.5
+> and 6.2, and `backend/package/pairing.rs`. Sections 5.2 and 5.3 below
+> describe the passphrase and fingerprint flow, which still works.
+
 ## 1. Problem
 
 Some engagements forbid hosting RFWT on any server. Each person runs it
