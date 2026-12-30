@@ -32,8 +32,10 @@ const CARD_HEAD: &str = "flex flex-wrap items-center justify-between gap-x-3 gap
 const CARD_TITLE: &str = "m-0 text-lg font-[600]";
 /// A warning chip that is a link; the chip's edge takes its text colour on hover.
 const GAP_LINK: &str = "inline-flex min-h-6 items-center py-[0.1875rem] [text-decoration:none] pointer-coarse:min-h-[44px] [&:hover_.chip]:border-current";
-/// The lists of Today: two columns of boxes, one column when narrow.
-const TODAY_GRID: &str = "grid grid-cols-[repeat(2,minmax(0,1fr))] [align-items:start] gap-6 max-[1081px]:grid-cols-[minmax(0,1fr)]";
+/// The lists of Today: two columns of boxes of equal height per row, one
+/// column when narrow. An odd box at the end takes the whole row, so no row
+/// ends in a hole.
+const TODAY_GRID: &str = "grid grid-cols-[repeat(2,minmax(0,1fr))] gap-6 max-[1081px]:grid-cols-[minmax(0,1fr)] min-[1082px]:[&>*:last-child:nth-child(odd)]:col-span-2";
 /// One row of a list on Today: a pill or a figure, then a link to the thing.
 const TODAY_ROW: &str = "flex min-h-(--row-h) flex-wrap items-center gap-x-3 gap-y-1 py-1 text-sm not-first:border-t not-first:border-t-rule";
 /// The heading of a list on Today, one step under the "Today" heading.
@@ -1154,9 +1156,11 @@ fn today_pm(id: i64, pm: PmToday) -> (Vec<AnyView>, bool) {
             .map(|m| {
                 view! {
                     <li class=TODAY_ROW>
-                        <span class="min-w-0 flex-1 font-[500] wrap-anywhere">{m.name}</span>
-                        <RoleTag role=m.role/>
-                        <span class="muted">
+                        <span class="flex min-w-[8rem] flex-1 items-center gap-2">
+                            <span class="min-w-0 truncate font-[500]">{m.name}</span>
+                            <RoleTag role=m.role/>
+                        </span>
+                        <span class="muted whitespace-nowrap">
                             <span class="num">{m.findings}</span>
                             {if m.findings == 1 { " finding · " } else { " findings · " }}
                             <span class="num">{m.checklist_items}</span>
@@ -1173,18 +1177,7 @@ fn today_pm(id: i64, pm: PmToday) -> (Vec<AnyView>, bool) {
         lists.push(
             view! {
                 <section class=CARD aria-labelledby="today-progress-h">
-                    <div class=CARD_HEAD>
-                        <h3 id="today-progress-h" class=TODAY_TITLE>"Progress by person"</h3>
-                        {pm
-                            .can_import
-                            .then(|| {
-                                view! {
-                                    <a class="btn small" href=format!("/engagements/{id}/handoff")>
-                                        "Import a return"
-                                    </a>
-                                }
-                            })}
-                    </div>
+                    <h3 id="today-progress-h" class=TODAY_TITLE>"Progress by person"</h3>
                     <ul class="plain m-0 flex flex-col">{rows}</ul>
                     <p class="help m-0">"Findings created and checklist items last updated by each person."</p>
                 </section>

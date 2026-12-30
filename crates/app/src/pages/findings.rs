@@ -30,7 +30,7 @@ use crate::{
 /// The target cell of the findings table: one line cut short with an
 /// ellipsis, wider on large screens; once rows become cards it takes the
 /// card's full width and wraps.
-const TARGET_CELL: &str = "mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem] sm:@max-[60rem]/list:hidden";
+const TARGET_CELL: &str = "sm:@max-[60rem]/list:hidden mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem] sm:@max-[60rem]/list:hidden";
 /// The findings list with the preview open: one column on narrow screens
 /// (filters, then the preview, then the list), and the preview beside the
 /// filters and the list from 1280px.
@@ -971,7 +971,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                 "Severity"
                                                             </button>
                                                         </th>
-                                                        <th scope="col" class="num col-cvss" aria-sort=move || aria_sort(SortKey::Cvss)>
+                                                        <th scope="col" class="num col-cvss sm:@max-[44rem]/list:hidden" aria-sort=move || aria_sort(SortKey::Cvss)>
                                                             <button type="button" on:click=move |_| toggle_sort(SortKey::Cvss)>
                                                                 "Score"
                                                             </button>
@@ -1019,7 +1019,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                         <td class="cell-severity" data-label="Severity">
                                                                             <SeverityTag severity=f.severity/>
                                                                         </td>
-                                                                        <td class="mono num cell-cvss" data-label="Score">{score}</td>
+                                                                        <td class="mono num cell-cvss sm:@max-[44rem]/list:hidden" data-label="Score">{score}</td>
                                                                         <th scope="row" class="finding-title-cell">
                                                                             <a class="font-[500] [&:hover]:underline-offset-2" href=href>{f.title}</a>
                                                                             {scope_flags.with_value(|s| super::scope::chip_for(s, f.id))}

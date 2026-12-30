@@ -20,7 +20,7 @@ use crate::{
 // Layout, as Tailwind utilities.
 
 /// The row of buttons above the page: at the right, wrapping on phones.
-const TOOLS: &str = "mb-4 flex flex-wrap items-center justify-end gap-2";
+const TOOLS: &str = "flex flex-wrap items-center gap-2 max-md:[&_kbd]:hidden";
 /// A key cap, in a button or on the key sheet.
 const KEY: &str = "mono inline-block min-w-[1.5em] rounded-[4px] border border-control-edge bg-raised px-1 text-center text-xs leading-[18px] text-ink-muted";
 /// Where a file is dropped or picked in the capture box: a dashed box, lit
@@ -358,17 +358,95 @@ pub(super) fn FindingSelect(
     }
 }
 
-/// The Capture, Go to and Keys buttons, the three dialogs they open, and the
-/// keys. Mounted once in `EngagementLayout`, above the page. The dialogs are
-/// outside the async block, so reloading the engagement does not rebuild them.
+/// Which of the three dialogs is open. Made once in `EngagementLayout` and
+/// shared through context: the buttons sit in the engagement bar, the dialogs
+/// and the keys are in [`CaptureTools`].
+#[derive(Clone, Copy)]
+pub struct CaptureSignals {
+    capture: RwSignal<bool>,
+    command: RwSignal<bool>,
+    keys: RwSignal<bool>,
+}
+
+impl CaptureSignals {
+    pub fn new() -> Self {
+        Self {
+            capture: RwSignal::new(false),
+            command: RwSignal::new(false),
+            keys: RwSignal::new(false),
+        }
+    }
+}
+
+impl Default for CaptureSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The Capture, Go to and Keys buttons, for the engagement bar. Capture is
+/// left out for someone who cannot capture here; the server checks the role
+/// again on every capture.
+pub fn capture_buttons(e: &Engagement) -> impl IntoView + use<> {
+    let CaptureSignals {
+        capture: capture_open,
+        command: command_open,
+        keys: keys_open,
+    } = expect_context();
+    view! {
+        <div class=TOOLS>
+            {can_capture(e)
+                .then(|| {
+                    view! {
+                        <button
+                            type="button"
+                            class="btn small"
+                            aria-haspopup="dialog"
+                            aria-keyshortcuts="c"
+                            on:click=move |_| capture_open.set(true)
+                        >
+                            "Capture "
+                            <kbd class=KEY aria-hidden="true">"c"</kbd>
+                        </button>
+                    }
+                })}
+            <button
+                type="button"
+                class="btn small"
+                aria-haspopup="dialog"
+                aria-keyshortcuts="Control+K Meta+K /"
+                on:click=move |_| command_open.set(true)
+            >
+                "Go to\u{2026} "
+                <kbd class=KEY aria-hidden="true">"/"</kbd>
+            </button>
+            <button
+                type="button"
+                class="btn small"
+                aria-haspopup="dialog"
+                aria-keyshortcuts="?"
+                on:click=move |_| keys_open.set(true)
+            >
+                "Keys "
+                <kbd class=KEY aria-hidden="true">"?"</kbd>
+            </button>
+        </div>
+    }
+}
+
+/// The three dialogs the bar's buttons open, and the keys. Mounted once in
+/// `EngagementLayout`, above the page and outside its async block, so
+/// reloading the engagement does not rebuild them.
 #[component]
 pub fn CaptureTools() -> impl IntoView {
     let id = use_id("id");
     let engagement = use_engagement();
     let navigate = use_navigate();
-    let capture_open = RwSignal::new(false);
-    let command_open = RwSignal::new(false);
-    let keys_open = RwSignal::new(false);
+    let CaptureSignals {
+        capture: capture_open,
+        command: command_open,
+        keys: keys_open,
+    } = expect_context();
     // Whether the engagement loaded, and whether this person can capture on
     // it; both false until it is known. The buttons below read the
     // engagement itself, so the server renders them too.
@@ -469,56 +547,6 @@ pub fn CaptureTools() -> impl IntoView {
     });
 
     view! {
-        // Only on an engagement that loaded; a missing one shows its
-        // not-found page with nothing above it.
-        <Transition>
-            {move || Suspend::new(async move {
-                engagement
-                    .await
-                    .ok()
-                    .map(|e| {
-                        view! {
-                            <div class=TOOLS>
-                                {can_capture(&e)
-                                    .then(|| {
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class="btn small"
-                                                aria-haspopup="dialog"
-                                                aria-keyshortcuts="c"
-                                                on:click=move |_| capture_open.set(true)
-                                            >
-                                                "Capture "
-                                                <kbd class=KEY aria-hidden="true">"c"</kbd>
-                                            </button>
-                                        }
-                                    })}
-                                <button
-                                    type="button"
-                                    class="btn small"
-                                    aria-haspopup="dialog"
-                                    aria-keyshortcuts="Control+K Meta+K /"
-                                    on:click=move |_| command_open.set(true)
-                                >
-                                    "Go to\u{2026} "
-                                    <kbd class=KEY aria-hidden="true">"/"</kbd>
-                                </button>
-                                <button
-                                    type="button"
-                                    class="btn small"
-                                    aria-haspopup="dialog"
-                                    aria-keyshortcuts="?"
-                                    on:click=move |_| keys_open.set(true)
-                                >
-                                    "Keys "
-                                    <kbd class=KEY aria-hidden="true">"?"</kbd>
-                                </button>
-                            </div>
-                        }
-                    })
-            })}
-        </Transition>
         <Modal open=capture_open title="Capture" wide=true>
             <CaptureBox open=capture_open findings=findings/>
         </Modal>

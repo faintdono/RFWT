@@ -178,14 +178,18 @@ fn CleanupRow(
                     <ActionForm action=set attr:class=LINE>
                         <input type="hidden" name="id" value=engagement/>
                         <input type="hidden" name="item_id" value=item.id/>
+                        <div class="field w-[9.5rem]">
                         <select name="status" aria-label=status_label>
                             {CleanupStatus::ALL
                                 .iter()
                                 .map(|s| view! { <option value=s.key() selected=*s == item.status>{s.label()}</option> })
                                 .collect_view()}
                         </select>
+                        </div>
+                        <div class="field min-w-[10rem] flex-1">
                         <input name="note" aria-label="Note on this change" placeholder="Note (optional)…" maxlength="5000" autocomplete="off"/>
-                        <button class="btn small" type="submit">"Save status"</button>
+                        </div>
+                        <button class="btn" type="submit">"Save status"</button>
                     </ActionForm>
                     <ConfirmDelete label="Delete" aria_label=delete_label close_on=ok_version(remove) error=action_error(remove)>
                         <ActionForm action=remove attr:class=LINE>

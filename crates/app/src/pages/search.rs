@@ -52,8 +52,8 @@ pub fn SearchPage() -> impl IntoView {
                 query.set(draft.get().trim().to_owned());
             }
         >
+            <div class="field min-w-0 flex-1">
             <input
-                class="min-w-0 flex-1"
                 type="search"
                 aria-label="Search text"
                 placeholder="Host, account, tool, CVE…"
@@ -65,6 +65,7 @@ pub fn SearchPage() -> impl IntoView {
                 prop:value=move || draft.get()
                 on:input=move |ev| draft.set(event_target_value(&ev))
             />
+            </div>
             <button type="submit" class="btn primary">"Search"</button>
         </form>
         <div aria-live="polite">

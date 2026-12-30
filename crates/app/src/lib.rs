@@ -48,14 +48,15 @@ use pages::{
 /// across the top that opens into the menu. `sidebar` and `menu-open` stay
 /// for main.css, which draws the Menu button's icon from them;
 /// `group/sidebar` lets the parts inside hide while the phone menu is closed.
-const SIDEBAR: &str = "sidebar group/sidebar sticky top-0 flex h-dvh flex-col gap-5 overflow-y-auto bg-panel px-3 pt-5 pb-4 md:border-r md:border-r-rule max-md:z-30 max-md:h-auto max-md:max-h-dvh max-md:gap-3 max-md:overscroll-contain max-md:border-b max-md:border-b-rule max-md:pt-[max(--spacing(3),env(safe-area-inset-top))] max-md:pr-[max(--spacing(4),env(safe-area-inset-right))] max-md:pb-3 max-md:pl-[max(--spacing(4),env(safe-area-inset-left))] max-md:[&.menu-open]:[box-shadow:var(--shadow-float)]";
+const SIDEBAR: &str = "sidebar group/sidebar sticky top-0 flex h-dvh flex-col gap-3 bg-panel max-md:overflow-y-auto px-3 pt-5 pb-4 md:border-r md:border-r-rule max-md:z-30 max-md:h-auto max-md:max-h-dvh max-md:gap-3 max-md:overscroll-contain max-md:border-b max-md:border-b-rule max-md:pt-[max(--spacing(3),env(safe-area-inset-top))] max-md:pr-[max(--spacing(4),env(safe-area-inset-right))] max-md:pb-3 max-md:pl-[max(--spacing(4),env(safe-area-inset-left))] max-md:[&.menu-open]:[box-shadow:var(--shadow-float)]";
 /// A link in the sidebar. The page you are on has the action wash and a thin
 /// edge, and does not change on hover.
-const NAV_LINK: &str = "block rounded-base px-2.5 py-1.5 text-md leading-[20px] text-ink-muted [text-decoration:none] max-md:px-3 max-md:py-2.5 pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease,border-color_120ms_ease,color_120ms_ease,transform_120ms_ease] aria-[current=page]:bg-action-soft aria-[current=page]:text-ink aria-[current=page]:[box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-action)_45%,transparent)] [&:hover]:text-ink [&:hover:not([aria-current=page])]:bg-raised";
+const NAV_LINK: &str = "flex min-w-0 items-center gap-2 rounded-base px-2.5 py-1 text-md leading-[20px] text-ink-muted [text-decoration:none] max-md:px-3 max-md:py-2.5 pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease,border-color_120ms_ease,color_120ms_ease,transform_120ms_ease] aria-[current=page]:bg-action-soft aria-[current=page]:text-ink aria-[current=page]:[box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-action)_45%,transparent)] [&:hover]:text-ink [&:hover:not([aria-current=page])]:bg-raised";
 /// A labelled set of links in the sidebar.
-const NAV_GROUP: &str = "mx-0 my-3 flex flex-col gap-0.5 max-md:my-2 pointer-coarse:gap-2";
+const NAV_GROUP: &str =
+    "mx-0 mt-2 flex flex-col gap-0.5 border-t border-t-rule pt-2 pointer-coarse:gap-2";
 /// The label over a set of links: small, in capitals, cut short with "…".
-const NAV_LABEL: &str = "truncate px-2.5 pt-2 pb-1 text-xs leading-[16px] font-[600] tracking-[0.08em] text-ink-muted uppercase";
+const NAV_LABEL: &str = "truncate px-2.5 pt-2.5 pb-1 text-xs leading-[16px] font-[600] tracking-[0.08em] text-ink-muted uppercase";
 
 /// The HTML document the server renders around [`App`].
 pub fn shell(options: LeptosOptions) -> impl IntoView {
@@ -279,7 +280,9 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
             </div>
             <nav
                 id="workspace-nav"
-                class="flex flex-col gap-0.5 pointer-coarse:gap-2 max-md:group-[:not(.menu-open)]/sidebar:hidden"
+                // The menu takes the space between the brand and the account
+                // block and scrolls inside it, so Sign out never leaves the screen.
+                class="-mx-3 flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain px-3 pb-2 [scrollbar-width:thin] pointer-coarse:gap-2 max-md:mx-0 max-md:flex-none max-md:overflow-visible max-md:px-0 max-md:group-[:not(.menu-open)]/sidebar:hidden"
                 aria-label="Workspace"
                 on:click=move |_| menu_open.set(false)
             >
@@ -293,16 +296,22 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                 {user
                     .is_admin
                     .then(|| {
+                        // Folded away while working in an engagement, where the
+                        // menu is already long; open on the admin pages.
+                        let on_admin = move || location.pathname.with(|p| p.starts_with("/admin"));
                         view! {
-                            <div class=NAV_GROUP>
-                                <p class=NAV_LABEL>"Administration"</p>
+                            <details class=format!("{NAV_GROUP} group/admin") open=on_admin>
+                                <summary class=format!("{NAV_LABEL} flex cursor-pointer list-none items-center justify-between rounded-base [&::-webkit-details-marker]:hidden [&:hover]:text-ink")>
+                                    "Administration"
+                                    <span class="text-ink-muted motion-safe:[transition:transform_120ms_ease] group-open/admin:rotate-90" aria-hidden="true">"\u{203a}"</span>
+                                </summary>
                                 <A href="/admin/users" attr:class=NAV_LINK>"Users"</A>
                                 <A href="/admin/groups" attr:class=NAV_LINK>"Groups"</A>
                                 <A href="/admin/checklists" attr:class=NAV_LINK>"Checklists"</A>
                                 <A href="/admin/library" attr:class=NAV_LINK>"Finding library"</A>
                                 <A href="/admin/api" attr:class=NAV_LINK>"API"</A>
                                 <A href="/admin/customization" attr:class=NAV_LINK>"Customization"</A>
-                            </div>
+                            </details>
                         }
                     })}
             </nav>

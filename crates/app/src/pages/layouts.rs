@@ -33,15 +33,15 @@ const BAR_SEP: &str = "h-4 w-px bg-control-edge opacity-60 max-2xl:hidden";
 /// The role sentence and the role pill, at the far end of the bar. The pill
 /// is the shared `tag`, here uppercase with a neutral edge, dashed for the
 /// read-only role.
-const BAR_ROLE: &str = "ml-auto flex items-center gap-3 text-sm text-ink-muted [&_.tag]:border-control-edge [&_.tag]:px-2 [&_.tag]:py-0.5 [&_.tag]:text-xs [&_.tag]:leading-[16px] [&_.tag]:font-[600] [&_.tag]:tracking-[0.06em] [&_.tag]:text-ink [&_.tag]:uppercase data-[role=viewer]:[&_.tag]:border-dashed";
-/// The role sentence. Below 1500px, where it would push the role onto a
+const BAR_ROLE: &str = "flex items-center gap-3 text-sm text-ink-muted [&_.tag]:border-control-edge [&_.tag]:px-2 [&_.tag]:py-0.5 [&_.tag]:text-xs [&_.tag]:leading-[16px] [&_.tag]:font-[600] [&_.tag]:tracking-[0.06em] [&_.tag]:text-ink [&_.tag]:uppercase data-[role=viewer]:[&_.tag]:border-dashed";
+/// The role sentence. Below 1900px, where it would push the role onto a
 /// second line of the bar, only screen readers get it; the pill carries it
 /// visually.
-const BAR_ROLE_SUMMARY: &str = "max-w-[44ch] text-right max-[1499px]:absolute max-[1499px]:h-px max-[1499px]:w-px max-[1499px]:overflow-hidden max-[1499px]:whitespace-nowrap max-[1499px]:[clip-path:inset(50%)]";
+const BAR_ROLE_SUMMARY: &str = "max-w-[44ch] text-right max-[1899px]:absolute max-[1899px]:h-px max-[1899px]:w-px max-[1899px]:overflow-hidden max-[1899px]:whitespace-nowrap max-[1899px]:[clip-path:inset(50%)]";
 /// The account block at the foot of the sidebar; a row at the end of the
 /// open menu on phones, and hidden there while the menu is closed
 /// (`group/sidebar` is the `<aside>` in lib.rs).
-const USER: &str = "mt-auto flex flex-col gap-0.5 border-t border-t-rule px-2.5 pt-3.5 pb-0 text-base max-md:mt-0 max-md:flex-row max-md:flex-wrap max-md:items-center max-md:justify-between max-md:gap-3 max-md:px-2 max-md:pt-3 max-md:group-[:not(.menu-open)]/sidebar:hidden";
+const USER: &str = "mt-auto flex shrink-0 flex-col gap-0.5 border-t border-t-rule px-2.5 pt-3 pb-0 text-base max-md:mt-0 max-md:flex-row max-md:flex-wrap max-md:items-center max-md:justify-between max-md:gap-3 max-md:px-2 max-md:pt-3 max-md:group-[:not(.menu-open)]/sidebar:hidden";
 /// How Account and Sign out share the block: equal halves in the sidebar,
 /// their own width in the phone menu, equal halves again on a small phone.
 const USER_ACTION: &str = "flex-[1_1_0] max-md:flex-none max-xs:flex-[1_1_0]";
@@ -77,6 +77,8 @@ pub fn EngagementLayout() -> impl IntoView {
         |(id, _)| with_id(id, get_engagement),
     );
     provide_context(EngagementContext { engagement });
+    // Which capture dialog is open: the bar's buttons set it, CaptureTools reads it.
+    provide_context(super::capture::CaptureSignals::new());
     // PM quick actions from the bar's menu. A saved edit reloads the
     // engagement here and on every page, and closes the panel.
     let dialogs = EngagementDialogs::new();
@@ -124,11 +126,16 @@ pub fn EngagementLayout() -> impl IntoView {
                                             </span>
                                         }
                                     })}
-                                <div class=BAR_ROLE data-role=e.role.key()>
-                                    <span class=BAR_ROLE_SUMMARY>{role_summary(e.role)}</span>
-                                    <RoleTag role=e.role/>
+                                // Role, capture buttons and menu stay together at the right;
+                                // on a narrow bar they move to their own line as one group.
+                                <div class="ml-auto flex min-w-0 items-center gap-2 max-md:ml-0 max-md:w-full max-md:flex-wrap">
+                                    <div class=BAR_ROLE data-role=e.role.key()>
+                                        <span class=BAR_ROLE_SUMMARY>{role_summary(e.role)}</span>
+                                        <RoleTag role=e.role/>
+                                    </div>
+                                    {super::capture::capture_buttons(&e)}
+                                    {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementMenu dialogs=dialogs/> })}
                                 </div>
-                                {(e.role.can_manage() && e.managed_by.is_none()).then(|| view! { <EngagementMenu dialogs=dialogs/> })}
                             </div>
                             {e.managed_by
                                 .as_deref()

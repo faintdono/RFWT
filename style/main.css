@@ -313,18 +313,22 @@
     top: 0.5rem;
   }
 
-  ul.plain {
+  ul.plain,
+  ol.plain {
     list-style: none;
     margin: 0;
     padding: 0;
   }
 
   /* Page content scales up to --content-max and centers on ultrawide/4K displays;
-     the context bar spans edge-to-edge while matching the same inner bounds. */
+     the context bar spans edge-to-edge while matching the same inner bounds.
+     The left margin is the centred column's left edge, not `auto`: a block
+     narrower than the column (a `measure` box) then starts at that edge, under
+     the page title, instead of floating in the middle. */
   .content > :where(:not(.context-bar)) {
     width: 100%;
     max-width: var(--content-max);
-    margin-inline: auto;
+    margin-inline: max(0px, calc((100% - var(--content-max)) / 2)) auto;
   }
 }
 
@@ -909,6 +913,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* The swatch stays; the name beside it is what gets cut short. */
+  .meter-legend-label > :not(.meter-key) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .meter-legend-val {

@@ -13,7 +13,9 @@ use crate::{
 /// The links of one area, under its label.
 const AREA: &str = "flex flex-col gap-0.5 pointer-coarse:gap-2";
 /// The count at the right of a link.
-const COUNT: &str = "chip action float-right ml-2 py-0";
+const COUNT: &str = "chip action ml-auto shrink-0 py-0";
+/// The name of a link that also carries a count: cut short before the count is.
+const NAME: &str = "min-w-0 truncate";
 
 /// The counts for the engagement being viewed, loaded by [`provide_attention`].
 #[derive(Clone, Copy)]
@@ -56,13 +58,12 @@ pub fn provide_attention() {
 pub fn EngagementNav(id: i64) -> impl IntoView {
     let to = move |page: &str| format!("/engagements/{id}/{page}");
     view! {
-        <div class=NAV_GROUP>
-            <p class=NAV_LABEL>"This engagement"</p>
+        <div class=NAV_GROUP aria-label="This engagement" role="group">
             <A href=format!("/engagements/{id}") exact=true attr:class=NAV_LINK>"Overview"</A>
             <div class=AREA role="group" aria-labelledby="nav-area-work">
                 <p class=NAV_LABEL id="nav-area-work">"Work"</p>
-                <A href=to("findings") attr:class=NAV_LINK>"Findings" <Waiting count=|a| a.findings/></A>
-                <A href=to("unsorted") attr:class=NAV_LINK>"Unsorted" <Waiting count=|a| a.unsorted/></A>
+                <A href=to("findings") attr:class=NAV_LINK><span class=NAME>"Findings"</span> <Waiting count=|a| a.findings/></A>
+                <A href=to("unsorted") attr:class=NAV_LINK><span class=NAME>"Unsorted"</span> <Waiting count=|a| a.unsorted/></A>
                 <A href=to("checklist") attr:class=NAV_LINK>"Checklist"</A>
                 <A href=to("oplog") attr:class=NAV_LINK>"Operation log"</A>
             </div>
@@ -74,7 +75,7 @@ pub fn EngagementNav(id: i64) -> impl IntoView {
             </div>
             <div class=AREA role="group" aria-labelledby="nav-area-deliver">
                 <p class=NAV_LABEL id="nav-area-deliver">"Deliver"</p>
-                <A href=to("handoff") attr:class=NAV_LINK>"Handoff" <Waiting count=|a| a.handoff/></A>
+                <A href=to("handoff") attr:class=NAV_LINK><span class=NAME>"Handoff"</span> <Waiting count=|a| a.handoff/></A>
                 <A href=to("checks") attr:class=NAV_LINK>"Checks"</A>
                 <A href=to("export") attr:class=NAV_LINK>"Export"</A>
                 <A href=to("cleanup") attr:class=NAV_LINK>"Cleanup"</A>

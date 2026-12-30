@@ -408,10 +408,9 @@ fn OfflineHandoff(
                                 };
                                 view! {
                                     <div class=HANDOFF_PERSON>
-                                        <p class="m-0">
+                                        <p class="mb-3 flex flex-wrap items-baseline gap-x-2 gap-y-1">
                                             <strong>{p.name.clone()}</strong>
-                                            " "
-                                            <span class="muted">{status}</span>
+                                            <span class="muted text-sm">{status}</span>
                                         </p>
                                         {if p.paired {
                                             view! {
@@ -523,7 +522,7 @@ fn OfflineHandoff(
                                 .map(|item| {
                                     view! {
                                         <li class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                                            <span class="sev-pill" data-severity=item.severity.clone()>{item.severity.clone()}</span>
+                                            <span class="sev-pill capitalize" data-severity=item.severity.clone()>{item.severity.clone()}</span>
                                             <a href=format!("/engagements/{engagement}/findings/{}", item.finding_id)>
                                                 {item.title}
                                             </a>
