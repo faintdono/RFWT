@@ -63,6 +63,7 @@ pub fn clean<S: AsRef<str>>(kind: Kind, ids: &[S]) -> Result<Vec<String>, AppErr
     let label = match kind {
         Kind::Cwe => "CWE",
         Kind::Attack => "ATT&CK technique",
+        Kind::Owasp => "OWASP category",
     };
     let mut out: Vec<String> = Vec::new();
     for raw in ids {
@@ -86,11 +87,12 @@ pub fn clean<S: AsRef<str>>(kind: Kind, ids: &[S]) -> Result<Vec<String>, AppErr
     Ok(out)
 }
 
-/// Both lists from form text (see [`split`]).
-pub fn parse(cwe: &str, attack: &str) -> Result<Taxonomy, AppError> {
+/// The three lists from form text (see [`split`]).
+pub fn parse(cwe: &str, attack: &str, owasp: &str) -> Result<Taxonomy, AppError> {
     Ok(Taxonomy {
         cwe: clean(Kind::Cwe, &split(cwe))?,
         attack: clean(Kind::Attack, &split(attack))?,
+        owasp: clean(Kind::Owasp, &split(owasp))?,
     })
 }
 
@@ -100,7 +102,8 @@ fn pairs(tags: &Taxonomy) -> BTreeSet<(&'static str, String)> {
         .attack
         .iter()
         .map(|id| (Kind::Attack.key(), id.clone()));
-    cwe.chain(attack).collect()
+    let owasp = tags.owasp.iter().map(|id| (Kind::Owasp.key(), id.clone()));
+    cwe.chain(attack).chain(owasp).collect()
 }
 
 fn describe(tags: &Taxonomy) -> String {
@@ -108,6 +111,7 @@ fn describe(tags: &Taxonomy) -> String {
         .cwe
         .iter()
         .chain(&tags.attack)
+        .chain(&tags.owasp)
         .map(String::as_str)
         .collect();
     if all.is_empty() {
@@ -123,6 +127,7 @@ fn collect(rows: impl IntoIterator<Item = (String, String)>) -> Taxonomy {
         match Kind::from_key(&kind) {
             Some(Kind::Cwe) => tags.cwe.push(id),
             Some(Kind::Attack) => tags.attack.push(id),
+            Some(Kind::Owasp) => tags.owasp.push(id),
             None => {}
         }
     }
@@ -159,6 +164,7 @@ pub async fn finding_map(
         match Kind::from_key(&kind) {
             Some(Kind::Cwe) => tags.cwe.push(ref_id),
             Some(Kind::Attack) => tags.attack.push(ref_id),
+            Some(Kind::Owasp) => tags.owasp.push(ref_id),
             None => {}
         }
     }
@@ -268,7 +274,7 @@ pub async fn set_finding(
             &user.display_name,
             "taxonomy.finding",
             &format!(
-                "Set the CWE and ATT&CK ids of finding \"{title}\": {} (was {})",
+                "Set the CWE, ATT&CK and OWASP ids of finding \"{title}\": {} (was {})",
                 describe(&after),
                 describe(&before)
             ),
@@ -303,8 +309,8 @@ pub async fn set_oplog(
     .fetch_all(&mut *tx)
     .await?;
     let before = Taxonomy {
-        cwe: Vec::new(),
         attack: rows.iter().map(|(t, _)| t.clone()).collect(),
+        ..Taxonomy::default()
     };
     let mut changed = false;
     for (technique, mine) in &rows {
@@ -334,8 +340,8 @@ pub async fn set_oplog(
                 .fetch_all(&mut *tx)
                 .await?;
         let after = Taxonomy {
-            cwe: Vec::new(),
             attack: now.into_iter().map(|(t,)| t).collect(),
+            ..Taxonomy::default()
         };
         activity::append(
             &mut tx,
@@ -418,10 +424,10 @@ mod tests {
 
     #[test]
     fn validates_against_the_bundled_lists() {
-        let t = parse("cwe-79, 89 CWE-79", "t1059.001;T1566").unwrap();
+        let t = parse("cwe-79, 89 CWE-79", "t1059.001;T1566", "").unwrap();
         assert_eq!(t.cwe, ["CWE-79", "CWE-89"]);
         assert_eq!(t.attack, ["T1059.001", "T1566"]);
-        assert!(parse("", "").unwrap().is_empty());
+        assert!(parse("", "", "").unwrap().is_empty());
         for (cwe, attack) in [
             ("CWE-99999", ""),
             ("banana", ""),
@@ -429,7 +435,7 @@ mod tests {
             ("", "CWE-79"),
             ("", "T1059.999"),
         ] {
-            assert!(parse(cwe, attack).is_err(), "{cwe} {attack}");
+            assert!(parse(cwe, attack, "").is_err(), "{cwe} {attack}");
         }
         let many: Vec<String> = data::list(Kind::Cwe)
             .iter()
@@ -442,7 +448,7 @@ mod tests {
     #[tokio::test]
     async fn stores_changes_and_logs_them() {
         let pool = pool().await;
-        let tags = parse("CWE-79", "T1059.001").unwrap();
+        let tags = parse("CWE-79", "T1059.001", "").unwrap();
         assert!(set_finding(&pool, 1, 1, &user(), &tags).await.unwrap());
         assert!(!set_finding(&pool, 1, 1, &user(), &tags).await.unwrap());
         assert_eq!(finding_tags(&pool, 1).await.unwrap(), tags);
@@ -451,11 +457,11 @@ mod tests {
             "other engagement"
         );
 
-        let more = parse("CWE-89", "").unwrap();
+        let more = parse("CWE-89", "", "").unwrap();
         assert!(set_finding(&pool, 1, 1, &user(), &more).await.unwrap());
         assert_eq!(finding_tags(&pool, 1).await.unwrap(), more);
 
-        let ops = parse("", "T1087, T1059").unwrap();
+        let ops = parse("", "T1087, T1059", "").unwrap();
         assert!(set_oplog(&pool, 1, 1, &user(), &ops).await.unwrap());
         assert_eq!(oplog_map(&pool, 1).await.unwrap()[&1].attack, ops.attack);
         let all = engagement(&pool, 1).await.unwrap();
@@ -471,10 +477,10 @@ mod tests {
     #[tokio::test]
     async fn rows_follow_their_parent_and_the_trash() {
         let pool = pool().await;
-        set_finding(&pool, 1, 1, &user(), &parse("CWE-79", "T1190").unwrap())
+        set_finding(&pool, 1, 1, &user(), &parse("CWE-79", "T1190", "").unwrap())
             .await
             .unwrap();
-        set_oplog(&pool, 1, 1, &user(), &parse("", "T1087").unwrap())
+        set_oplog(&pool, 1, 1, &user(), &parse("", "T1087", "").unwrap())
             .await
             .unwrap();
 
@@ -542,7 +548,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        set_finding(&pool, 1, id, &user(), &parse("CWE-22", "").unwrap())
+        set_finding(&pool, 1, id, &user(), &parse("CWE-22", "", "").unwrap())
             .await
             .unwrap();
         for sql in [
@@ -569,7 +575,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        set_finding(&pool, 1, 1, &user(), &parse("CWE-79", "").unwrap())
+        set_finding(&pool, 1, 1, &user(), &parse("CWE-79", "", "").unwrap())
             .await
             .unwrap();
         sqlx::query("DELETE FROM findings")
@@ -607,6 +613,7 @@ mod tests {
             checklist_ref: String::new(),
             cwe: cwe.iter().map(|s| s.to_string()).collect(),
             attack: attack.iter().map(|s| s.to_string()).collect(),
+            owasp: vec!["a3:2021".into(), "API1:2023".into()],
         };
         // An unknown id refuses the whole request: no finding is created.
         assert!(
@@ -622,6 +629,13 @@ mod tests {
         assert_eq!(f.cwe[0].id, "CWE-918");
         assert!(f.cwe[0].name.contains("Server-Side Request Forgery"));
         assert_eq!(f.attack[0].tactics, ["initial-access"]);
+        // OWASP categories are checked against the bundled lists, written in
+        // one form, and come back with their names.
+        assert_eq!(
+            f.owasp.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["A03:2021", "API1:2023"]
+        );
+        assert_eq!(f.owasp[0].name, "Injection");
         assert_eq!(f.finding.refs, "CWE-918 in free text stays");
         let json = serde_json::to_value(&f).unwrap();
         assert_eq!(json["cwe"][0]["id"], "CWE-918");
@@ -656,6 +670,36 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // A revision read before someone else's edit refuses the update;
+        // the current one lets it through, and no revision behaves as before.
+        let read = f.finding.revision.clone();
+        let other = rest_api::UpdateFindingInput {
+            description: Some("Written by someone else".into()),
+            ..Default::default()
+        };
+        let now = rest_api::update_finding(&pool, &token, 1, fid, other)
+            .await
+            .unwrap();
+        let stale = rest_api::UpdateFindingInput {
+            description: Some("Mine, on top of the old text".into()),
+            revision: Some(read),
+            ..Default::default()
+        };
+        assert!(
+            rest_api::update_finding(&pool, &token, 1, fid, stale)
+                .await
+                .is_err()
+        );
+        let fresh = rest_api::UpdateFindingInput {
+            description: Some("Mine, after reading theirs".into()),
+            revision: Some(now.finding.revision.clone()),
+            ..Default::default()
+        };
+        let saved = rest_api::update_finding(&pool, &token, 1, fid, fresh)
+            .await
+            .unwrap();
+        assert_eq!(saved.finding.description, "Mine, after reading theirs");
 
         let entry = rest_api::add_oplog_entry(
             &pool,

@@ -210,6 +210,8 @@ fn bounds(
 
 /// What an asset filter comes down to, as JSON arrays for `json_each`.
 struct AssetScope {
+    /// The asset itself, for the evidence and log entries linked to it.
+    id: i64,
     /// Destinations in the log that name the asset.
     destinations: String,
     /// Findings linked to the asset or whose target names it.
@@ -278,6 +280,7 @@ async fn asset_scope(
         .filter(|d| names(d))
         .collect();
     Ok(AssetScope {
+        id: asset_id,
         destinations: json(&destinations)?,
         findings: json(&ids)?,
         titles: json(&titles)?,
@@ -328,7 +331,12 @@ async fn log_entries(
             .push_bind(a.destinations.clone())
             .push(")) OR o.finding_id IN (SELECT value FROM json_each(")
             .push_bind(a.findings.clone())
-            .push(")))");
+            .push(
+                ")) OR EXISTS (SELECT 1 FROM oplog_assets x
+                               WHERE x.oplog_id = o.id AND x.asset_id = ",
+            )
+            .push_bind(a.id)
+            .push("))");
     }
     bounds(&mut q, filter, cursor, TimelineKind::Log, "o.at", "o.id");
     q.push(" ORDER BY o.at DESC, o.id DESC LIMIT ")
@@ -403,11 +411,16 @@ async fn evidence_entries(
     }
     if let Some(a) = asset {
         q.push(
-            " AND EXISTS (SELECT 1 FROM evidence_links l WHERE l.evidence_id = e.id
-                          AND l.finding_id IN (SELECT value FROM json_each(",
+            " AND (EXISTS (SELECT 1 FROM evidence_links l WHERE l.evidence_id = e.id
+                           AND l.finding_id IN (SELECT value FROM json_each(",
         )
         .push_bind(a.findings.clone())
-        .push(")))");
+        .push(
+            "))) OR EXISTS (SELECT 1 FROM evidence_assets x
+                            WHERE x.evidence_id = e.id AND x.asset_id = ",
+        )
+        .push_bind(a.id)
+        .push("))");
     }
     bounds(
         &mut q,

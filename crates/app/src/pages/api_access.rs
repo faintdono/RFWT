@@ -492,6 +492,24 @@ fn ApiReferenceSection() -> impl IntoView {
         ),
         (
             "GET",
+            "/api/v1/engagements/{id}/assets",
+            "read",
+            "List assets with scope status and what is linked to each",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/assets",
+            "read-write",
+            "Add an asset",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/assets/{asset_id}/links",
+            "read-write",
+            "Link an asset to a finding, evidence or a log entry (DELETE unlinks)",
+        ),
+        (
+            "GET",
             "/api/v1/engagements/{id}/activity",
             "read",
             "List append-only activity log (?limit=)",
@@ -507,6 +525,12 @@ fn ApiReferenceSection() -> impl IntoView {
             "/api/v1/engagements/{id}/report.md",
             "read",
             "Markdown report draft",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/sysreptor.json",
+            "read",
+            "Findings as SysReptor's reptor finding command reads them",
         ),
         (
             "GET",

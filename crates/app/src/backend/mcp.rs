@@ -232,7 +232,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
         }),
         json!({
             "name": "get_assets",
-            "description": "Get the asset inventory (hosts, web applications, services, account domains) with addresses, scope status, linked findings and the findings and log entries that mention each asset's addresses.",
+            "description": "Get the asset inventory (hosts, web applications, services, account domains) with addresses, scope status, the findings, evidence and log entries a person linked to each asset, and the findings and log entries that mention its addresses.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "engagement_id": { "type": "integer" } },
@@ -324,7 +324,8 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "cvss_vector": { "type": "string", "description": "Optional score vector (CVSS:4.0/..., CVSS:3.1/..., RISK:1.0/..., OWASP:5L/SL:..., OWASP:3L/SL:..., bare SL:..., or DREAD:1.0/...)" },
                         "checklist_ref": { "type": "string", "description": "Optional checklist item ref on this engagement" },
                         "cwe": { "type": "array", "items": { "type": "string" }, "description": "CWE ids from the bundled CWE list, for example CWE-79" },
-                        "attack": { "type": "array", "items": { "type": "string" }, "description": "MITRE ATT&CK technique ids, for example T1059.001" }
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "MITRE ATT&CK technique ids, for example T1059.001" },
+                        "owasp": { "type": "array", "items": { "type": "string" }, "description": "OWASP categories: Top 10 2021 or 2025 (A01:2021) or API Security Top 10 2023 (API1:2023)" }
                     },
                     "required": ["engagement_id", "title", "severity"],
                     "additionalProperties": false
@@ -349,7 +350,9 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "cvss_vector": { "type": "string" },
                         "checklist_ref": { "type": "string" },
                         "cwe": { "type": "array", "items": { "type": "string" }, "description": "Replaces the CWE ids when given" },
-                        "attack": { "type": "array", "items": { "type": "string" }, "description": "Replaces the ATT&CK technique ids when given" }
+                        "attack": { "type": "array", "items": { "type": "string" }, "description": "Replaces the ATT&CK technique ids when given" },
+                        "owasp": { "type": "array", "items": { "type": "string" }, "description": "Replaces the OWASP categories when given, e.g. A01:2021 or API1:2023" },
+                        "revision": { "type": "string", "description": "The revision from get_finding. When given, the update is refused if the finding's text changed since" }
                     },
                     "required": ["engagement_id", "finding_id"],
                     "additionalProperties": false
@@ -387,6 +390,41 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "note": { "type": "string" }
                     },
                     "required": ["engagement_id", "item_id"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+            }),
+            json!({
+                "name": "add_asset",
+                "description": "Add a host, web application, service or account domain to the asset inventory (requires read-write token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "name": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["host", "web_app", "service", "account_domain", "other"] },
+                        "addresses": { "type": "array", "items": { "type": "string" }, "description": "IPs, host names and URLs" },
+                        "notes": { "type": "string" }
+                    },
+                    "required": ["engagement_id", "name"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
+            }),
+            json!({
+                "name": "link_asset",
+                "description": "Link an asset to a finding, a piece of evidence or an operation log entry, or take the link away (requires read-write token). Give exactly one of finding_id, evidence_id and oplog_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "asset_id": { "type": "integer" },
+                        "finding_id": { "type": "integer" },
+                        "evidence_id": { "type": "integer" },
+                        "oplog_id": { "type": "integer" },
+                        "linked": { "type": "boolean", "description": "false removes the link; true (the default) makes it" }
+                    },
+                    "required": ["engagement_id", "asset_id"],
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
@@ -611,6 +649,22 @@ async fn dispatch_tool(
                 .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
             rest_api::update_checklist_item(pool, token, eid, iid, input).await?;
             Ok(json!({ "ok": true, "item_id": iid }).to_string())
+        }
+        "add_asset" => {
+            let eid = req_i64("engagement_id")?;
+            let input: rest_api::AddAssetInput = serde_json::from_value(args.clone())
+                .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            let asset = rest_api::add_asset(pool, token, eid, input).await?;
+            to_json(&json!({ "ok": true, "id": asset }))
+        }
+        "link_asset" => {
+            let eid = req_i64("engagement_id")?;
+            let asset = req_i64("asset_id")?;
+            let linked = args.get("linked").and_then(Value::as_bool).unwrap_or(true);
+            let input: rest_api::AssetLinkInput = serde_json::from_value(args.clone())
+                .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            rest_api::set_asset_link(pool, token, eid, asset, input, linked).await?;
+            to_json(&json!({ "ok": true, "linked": linked }))
         }
         "add_cleanup_item" => {
             let eid = req_i64("engagement_id")?;

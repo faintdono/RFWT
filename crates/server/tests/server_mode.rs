@@ -3462,3 +3462,122 @@ async fn a_handoff_file_can_be_previewed_before_it_is_imported() {
     );
     assert_eq!(findings().await, before + 1);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn assets_are_linked_and_unlinked_over_the_api_and_mcp() {
+    let _serial = serial();
+    let dir = TempDir::new("asset-links");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let make = |scope| tokens::create(&pool, admin_id, "ci", scope, None, None);
+    let writer = make(TokenScope::ReadWrite).await.unwrap().token;
+    let reader = make(TokenScope::Read).await.unwrap().token;
+    let call = |method: &str, uri: String, token: &str, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let (finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Open share', 'medium', ?) RETURNING id",
+    )
+    .bind(engagement)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (entry,): (i64,) = sqlx::query_as(
+        "INSERT INTO oplog_entries (engagement_id, at, operator, command)
+         VALUES (?, '2026-01-01T10:00:00Z', 'ci', 'smbclient -L fs01') RETURNING id",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let base = format!("/api/v1/engagements/{engagement}/assets");
+    let created = send(
+        &router,
+        call(
+            "POST",
+            base.clone(),
+            &writer,
+            r#"{"name":"fs01","kind":"host","addresses":["10.0.0.9"]}"#.to_owned(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let (asset,): (i64,) = sqlx::query_as("SELECT id FROM assets WHERE name = 'fs01'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let links = format!("{base}/{asset}/links");
+
+    // Reading tokens cannot link, and a link names exactly one thing.
+    let refused = send(
+        &router,
+        call(
+            "POST",
+            links.clone(),
+            &reader,
+            format!(r#"{{"oplog_id":{entry}}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    for bad in [
+        "{}".to_owned(),
+        format!(r#"{{"oplog_id":{entry},"finding_id":{finding}}}"#),
+    ] {
+        let res = send(&router, call("POST", links.clone(), &writer, bad)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    for body in [
+        format!(r#"{{"oplog_id":{entry}}}"#),
+        format!(r#"{{"finding_id":{finding}}}"#),
+        // Twice is the same as once.
+        format!(r#"{{"finding_id":{finding}}}"#),
+    ] {
+        let res = send(&router, call("POST", links.clone(), &writer, body)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let listed =
+        body_string(send(&router, call("GET", base.clone(), &reader, String::new())).await).await;
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed[0]["linked_log"], 1, "{listed}");
+    assert_eq!(listed[0]["findings"][0]["id"], finding, "{listed}");
+
+    // MCP takes the link away again; the REST DELETE takes the other.
+    let mcp = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"link_asset","arguments":{{"engagement_id":{engagement},"asset_id":{asset},"oplog_id":{entry},"linked":false}}}}}}"#
+    );
+    let done = send(&router, call("POST", "/mcp".to_owned(), &writer, mcp)).await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let res = send(
+        &router,
+        call(
+            "DELETE",
+            links,
+            &writer,
+            format!(r#"{{"finding_id":{finding}}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let (left,): (i64,) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM oplog_assets) + (SELECT COUNT(*) FROM finding_assets)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}

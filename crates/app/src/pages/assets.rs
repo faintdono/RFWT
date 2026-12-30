@@ -13,8 +13,8 @@ use super::{
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     assets_api::{
-        AddAsset, CreateAssetsFromTargets, DeleteAsset, LinkAsset, UnlinkAsset, UpdateAsset,
-        asset_candidates, get_finding_assets, list_assets,
+        AddAsset, CreateAssetsFromTargets, DeleteAsset, LinkAsset, LinkAssetRow, UnlinkAsset,
+        UnlinkAssetRow, UpdateAsset, asset_candidates, get_finding_assets, list_assets,
     },
     model::{Asset, AssetKind, AssetRef, AssetScope, EngagementStatus},
 };
@@ -49,6 +49,169 @@ pub(super) fn AssetChips(engagement: i64, assets: Vec<AssetRef>) -> impl IntoVie
                 })
                 .collect_view()}
         </span>
+    }
+}
+
+/// What an evidence block needs to show and change its asset links. A page
+/// that has loaded the engagement's assets provides it; without it the
+/// blocks show no assets.
+#[derive(Clone)]
+pub(super) struct EvidenceAssets {
+    pub links: Vec<(i64, Vec<AssetRef>)>,
+    pub all: Vec<AssetRef>,
+    pub editable: bool,
+}
+
+/// The assets a person linked a log entry (`kind` "oplog") or a piece of
+/// evidence ("evidence") to, as chips, and for someone who may change the row
+/// a way to link another or take one off. It keeps its own list and changes
+/// it when the server confirms, so the page around it is not loaded again.
+#[component]
+pub(super) fn AssetLinker(
+    engagement: i64,
+    kind: &'static str,
+    row_id: i64,
+    linked: Vec<AssetRef>,
+    /// Every asset of the engagement, to choose from.
+    all: Vec<AssetRef>,
+    editable: bool,
+) -> impl IntoView {
+    let link = ServerAction::<LinkAssetRow>::new();
+    let unlink = ServerAction::<UnlinkAssetRow>::new();
+    let linked = RwSignal::new(linked);
+    let all = StoredValue::new(all);
+    // The asset of the request that was sent last.
+    let acted = RwSignal::new(None::<i64>);
+    let chosen = RwSignal::new(String::new());
+    let available = move || {
+        let have = linked.get();
+        all.with_value(|all| {
+            all.iter()
+                .filter(|a| !have.iter().any(|l| l.id == a.id))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    Effect::new(move |_| {
+        if let Some(Ok(())) = link.value().get()
+            && let Some(id) = acted.get_untracked()
+            && let Some(asset) = all.with_value(|all| all.iter().find(|a| a.id == id).cloned())
+        {
+            linked.update(|l| {
+                if !l.iter().any(|x| x.id == id) {
+                    l.push(asset);
+                }
+            });
+            chosen.set(String::new());
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(())) = unlink.value().get()
+            && let Some(id) = acted.get_untracked()
+        {
+            linked.update(|l| l.retain(|x| x.id != id));
+        }
+    });
+    let busy = move || link.pending().get() || unlink.pending().get();
+    let failed = move || {
+        link.value()
+            .get()
+            .and_then(Result::err)
+            .or_else(|| unlink.value().get().and_then(Result::err))
+    };
+    let select_id = format!("asset-link-{kind}-{row_id}");
+
+    view! {
+        <div class=LINE>
+            <For each=move || linked.get() key=|a| a.id let:a>
+                {
+                    let id = a.id;
+                    let off = format!("Unlink the asset {}", a.name);
+                    view! {
+                        <span class="chip neutral gap-1.5">
+                            <a
+                                class="text-inherit [text-decoration:none] [&:hover]:[text-decoration:underline]"
+                                href=format!("/engagements/{engagement}/assets")
+                                title="Linked to this asset"
+                            >
+                                {a.name.clone()}
+                            </a>
+                            {editable
+                                .then(|| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="link-btn px-0.5 leading-[1] text-ink-muted [&:hover]:text-ink"
+                                            aria-label=off
+                                            disabled=busy
+                                            on:click=move |_| {
+                                                acted.set(Some(id));
+                                                unlink
+                                                    .dispatch(UnlinkAssetRow {
+                                                        id: engagement,
+                                                        kind: kind.to_owned(),
+                                                        row_id,
+                                                        asset_id: id,
+                                                    });
+                                            }
+                                        >
+                                            "\u{00d7}"
+                                        </button>
+                                    }
+                                })}
+                        </span>
+                    }
+                }
+            </For>
+            {editable
+                .then(|| {
+                    view! {
+                        <Show when=move || !available().is_empty()>
+                            <details>
+                                <summary class="cursor-pointer text-sm text-ink-muted">"Link asset"</summary>
+                                <div class=format!("{LINE} mt-2")>
+                                    <div class="field min-w-[12rem]">
+                                        <label class="sr-only" for=select_id.clone()>"Asset to link"</label>
+                                        <select
+                                            id=select_id.clone()
+                                            prop:value=move || chosen.get()
+                                            on:change=move |ev| chosen.set(event_target_value(&ev))
+                                        >
+                                            <option value="">"Choose an asset\u{2026}"</option>
+                                            {move || {
+                                                available()
+                                                    .into_iter()
+                                                    .map(|a| view! { <option value=a.id>{a.name}</option> })
+                                                    .collect_view()
+                                            }}
+                                        </select>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        disabled=move || busy() || chosen.get().is_empty()
+                                        on:click=move |_| {
+                                            let Ok(asset_id) = chosen.get_untracked().parse::<i64>() else {
+                                                return;
+                                            };
+                                            acted.set(Some(asset_id));
+                                            link.dispatch(LinkAssetRow {
+                                                id: engagement,
+                                                kind: kind.to_owned(),
+                                                row_id,
+                                                asset_id,
+                                            });
+                                        }
+                                    >
+                                        "Link asset"
+                                    </button>
+                                </div>
+                            </details>
+                        </Show>
+                    }
+                })}
+            {move || failed().map(|e| view! { <p class="form-error m-0" role="alert">{super::err_text(&e)}</p> })}
+        </div>
     }
 }
 
@@ -381,6 +544,31 @@ fn AssetRow(
                             <SeverityTag severity=f.severity/>
                         })
                         .collect_view()}
+                </div>
+            })}
+            {(!asset.evidence.is_empty() || asset.linked_log > 0).then(|| view! {
+                <div class=LINE>
+                    <span class="muted">"Linked evidence and log"</span>
+                    {asset
+                        .evidence
+                        .iter()
+                        .map(|v| match v.finding_id {
+                            Some(fid) => view! {
+                                <a href=format!("/engagements/{engagement}/findings/{fid}?tab=evidence")>{v.title.clone()}</a>
+                            }
+                                .into_any(),
+                            None => view! { <span>{v.title.clone()}</span> }.into_any(),
+                        })
+                        .collect_view()}
+                    {(asset.linked_log > 0).then(|| view! {
+                        <a href=format!("/engagements/{engagement}/oplog")>
+                            {format!(
+                                "{} log {}",
+                                asset.linked_log,
+                                if asset.linked_log == 1 { "entry" } else { "entries" }
+                            )}
+                        </a>
+                    })}
                 </div>
             })}
             {(!asset.mentions.is_empty() || asset.log_entries > 0).then(|| view! {

@@ -1143,7 +1143,34 @@ async fn assets(
     .bind(engagement_id)
     .fetch_all(&mut *conn)
     .await?;
+    let mut row_links: Vec<Vec<super::AssetRowLinkData>> = Vec::new();
+    for sql in [
+        "SELECT v.uuid, a.uuid, COALESCE(l.origin_instance, (SELECT id FROM instance))
+         FROM evidence_assets l
+         JOIN evidence v ON v.id = l.evidence_id
+         JOIN assets a ON a.id = l.asset_id
+         WHERE a.engagement_id = ? ORDER BY v.id, a.id",
+        "SELECT o.uuid, a.uuid, COALESCE(l.origin_instance, (SELECT id FROM instance))
+         FROM oplog_assets l
+         JOIN oplog_entries o ON o.id = l.oplog_id
+         JOIN assets a ON a.id = l.asset_id
+         WHERE a.engagement_id = ? ORDER BY o.id, a.id",
+    ] {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(sql)
+            .bind(engagement_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        row_links.push(
+            rows.into_iter()
+                .map(|(row, asset, origin)| super::AssetRowLinkData { row, asset, origin })
+                .collect(),
+        );
+    }
+    let oplog_links = row_links.pop().unwrap_or_default();
+    let evidence_links = row_links.pop().unwrap_or_default();
     Ok(super::AssetsData {
+        evidence_links,
+        oplog_links,
         assets: rows
             .into_iter()
             .map(|r| super::AssetData {

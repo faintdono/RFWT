@@ -29,6 +29,7 @@ fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Cwe => "CWE",
         Kind::Attack => "ATT&CK technique",
+        Kind::Owasp => "OWASP category",
     }
 }
 
@@ -152,6 +153,7 @@ pub fn TaxonomyPicker(
                     placeholder=match kind {
                         Kind::Cwe => "Search by id or name, e.g. 79 or injection",
                         Kind::Attack => "Search by id, name or tactic, e.g. T1059 or powershell",
+                        Kind::Owasp => "Search by id or name, e.g. A01 or injection",
                     }
                     prop:value=move || text.get()
                     on:input=move |ev| {
@@ -269,6 +271,7 @@ pub fn FindingTaxonomyFields(#[prop(optional)] finding_id: Option<i64>) -> impl 
 fn FindingTaxonomyInner(initial: Taxonomy, editing: bool) -> impl IntoView {
     let cwe = RwSignal::new(initial.cwe);
     let attack = RwSignal::new(initial.attack);
+    let owasp = RwSignal::new(initial.owasp);
     view! {
         // Tells the server the ids on this form are the finding's real ones;
         // without it a save leaves them alone.
@@ -292,6 +295,15 @@ fn FindingTaxonomyInner(initial: Taxonomy, editing: bool) -> impl IntoView {
                     selected=attack
                 />
             </div>
+            <div class="field wide">
+                <TaxonomyPicker
+                    kind=Kind::Owasp
+                    name="owasp"
+                    input_id="f-owasp"
+                    label="OWASP categories"
+                    selected=owasp
+                />
+            </div>
         </div>
     }
 }
@@ -302,6 +314,7 @@ fn FindingTaxonomyInner(initial: Taxonomy, editing: bool) -> impl IntoView {
 pub fn TaxonomyChips(
     #[prop(optional)] cwe: Vec<String>,
     #[prop(optional)] attack: Vec<String>,
+    #[prop(optional)] owasp: Vec<String>,
     #[prop(optional, into)] href: String,
 ) -> impl IntoView {
     let chip = |kind: Kind, id: String| {
@@ -336,9 +349,10 @@ pub fn TaxonomyChips(
         .into_iter()
         .map(|id| chip(Kind::Cwe, id))
         .chain(attack.into_iter().map(|id| chip(Kind::Attack, id)))
+        .chain(owasp.into_iter().map(|id| chip(Kind::Owasp, id)))
         .collect();
     (!chips.is_empty()).then(|| {
-        view! { <ul class=CHIPS aria-label="CWE and ATT&CK ids">{chips}</ul> }
+        view! { <ul class=CHIPS aria-label="CWE, ATT&CK and OWASP ids">{chips}</ul> }
     })
 }
 
@@ -380,7 +394,7 @@ pub fn FindingChips(tags: Resource<Taxonomy>) -> impl IntoView {
                 tags.get()
                     .map(|t| {
                         let href = id.get().map(|e| format!("/engagements/{e}/findings")).unwrap_or_default();
-                        view! { <TaxonomyChips cwe=t.cwe attack=t.attack href=href/> }
+                        view! { <TaxonomyChips cwe=t.cwe attack=t.attack owasp=t.owasp href=href/> }
                     })
             }}
         </Suspense>
@@ -398,6 +412,7 @@ pub fn tags_match(tags: Option<&Taxonomy>, filter: &str) -> bool {
     let Some(tags) = tags else { return false };
     let cwe = data::canonical(Kind::Cwe, &q);
     let attack = data::canonical(Kind::Attack, &q);
+    let owasp = data::canonical(Kind::Owasp, &q);
     let by_id = |kind: Kind, ids: &[String], wanted: &Option<String>| {
         wanted.as_ref().is_some_and(|w| {
             ids.iter()
@@ -406,18 +421,20 @@ pub fn tags_match(tags: Option<&Taxonomy>, filter: &str) -> bool {
     };
     by_id(Kind::Cwe, &tags.cwe, &cwe)
         || by_id(Kind::Attack, &tags.attack, &attack)
+        || by_id(Kind::Owasp, &tags.owasp, &owasp)
         || tags
             .cwe
             .iter()
             .map(|id| (Kind::Cwe, id))
             .chain(tags.attack.iter().map(|id| (Kind::Attack, id)))
+            .chain(tags.owasp.iter().map(|id| (Kind::Owasp, id)))
             .any(|(kind, id)| {
                 id.to_lowercase().starts_with(&q)
                     || data::name_of(kind, id).to_lowercase().contains(&q)
             })
 }
 
-/// A toolbar search box for the CWE or ATT&CK id (or name) of the rows.
+/// A toolbar search box for the CWE, ATT&CK or OWASP id (or name) of the rows.
 #[component]
 pub fn TaxonomyFilter(value: RwSignal<String>, label: &'static str) -> impl IntoView {
     view! {
@@ -474,6 +491,7 @@ mod tests {
         Taxonomy {
             cwe: cwe.iter().map(|s| s.to_string()).collect(),
             attack: attack.iter().map(|s| s.to_string()).collect(),
+            owasp: Vec::new(),
         }
     }
 

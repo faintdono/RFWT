@@ -3,8 +3,9 @@
 //! Findings and log entries are matched to assets by comparing their
 //! target or destination text with the assets' addresses, with the same
 //! matching the scope rules use (see [`scope_match`]). Nothing is resolved
-//! and nothing is stored for these matches; only the links a person makes
-//! between a finding and an asset are kept.
+//! and nothing is stored for these matches. The links a person makes are
+//! kept: between a finding and an asset, and between a piece of evidence or
+//! a log entry and an asset.
 //! Callers authorize the user or token for the engagement first.
 
 use std::collections::{BTreeMap, HashSet};
@@ -18,8 +19,8 @@ use super::{
     scope_match::{self, Pattern, Scope, Word},
 };
 use crate::model::{
-    Asset, AssetCandidate, AssetFinding, AssetKind, AssetMatches, AssetRef, AssetScope,
-    CurrentUser, FindingAssets, ScopeSection, ScopeVerdict, Severity,
+    Asset, AssetCandidate, AssetEvidence, AssetFinding, AssetKind, AssetMatches, AssetRef,
+    AssetScope, CurrentUser, FindingAssets, ScopeSection, ScopeVerdict, Severity,
 };
 
 const MAX_ASSETS: i64 = 2_000;
@@ -197,6 +198,26 @@ pub async fn list(pool: &SqlitePool, engagement_id: i64) -> Result<Vec<Asset>, A
     .bind(engagement_id)
     .fetch_all(pool)
     .await?;
+    let evidence: Vec<(i64, i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT l.asset_id, v.id, v.title,
+                (SELECT k.finding_id FROM evidence_links k
+                 WHERE k.evidence_id = v.id AND k.finding_id IS NOT NULL
+                 ORDER BY k.id LIMIT 1)
+         FROM evidence_assets l
+         JOIN assets a ON a.id = l.asset_id
+         JOIN evidence v ON v.id = l.evidence_id
+         WHERE a.engagement_id = ? ORDER BY v.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(pool)
+    .await?;
+    let linked_log: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT l.asset_id, COUNT(*) FROM oplog_assets l
+         JOIN assets a ON a.id = l.asset_id WHERE a.engagement_id = ? GROUP BY l.asset_id",
+    )
+    .bind(engagement_id)
+    .fetch_all(pool)
+    .await?;
 
     rows.into_iter()
         .map(|r| {
@@ -234,15 +255,30 @@ pub async fn list(pool: &SqlitePool, engagement_id: i64) -> Result<Vec<Asset>, A
                 findings: linked_findings,
                 mentions,
                 log_entries,
+                evidence: evidence
+                    .iter()
+                    .filter(|(a, ..)| *a == r.0)
+                    .map(|(_, id, title, finding_id)| AssetEvidence {
+                        id: *id,
+                        title: title.clone(),
+                        finding_id: *finding_id,
+                    })
+                    .collect(),
+                linked_log: linked_log
+                    .iter()
+                    .find(|(a, _)| *a == r.0)
+                    .map_or(0, |(_, n)| *n),
             })
         })
         .collect()
 }
 
 /// The assets named by each finding's target and each log entry's
-/// destination, for the chips beside them.
+/// destination, and the assets a person linked each log entry and each piece
+/// of evidence to, for the chips beside them.
 pub async fn matches(pool: &SqlitePool, engagement_id: i64) -> Result<AssetMatches, AppError> {
-    let known = known(&rows(pool, engagement_id).await?);
+    let rows = rows(pool, engagement_id).await?;
+    let known = known(&rows);
     if known.is_empty() {
         return Ok(AssetMatches::default());
     }
@@ -261,7 +297,48 @@ pub async fn matches(pool: &SqlitePool, engagement_id: i64) -> Result<AssetMatch
             .iter()
             .filter_map(|(id, d)| named(*id, d))
             .collect(),
+        oplog_links: linked(pool, engagement_id, Linked::Oplog(0)).await?,
+        evidence_links: linked(pool, engagement_id, Linked::Evidence(0)).await?,
+        all: rows
+            .iter()
+            .map(|r| AssetRef {
+                id: r.0,
+                name: r.2.clone(),
+            })
+            .collect(),
     })
+}
+
+/// The links of one kind on an engagement, grouped by the linked row.
+async fn linked(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    kind: Linked,
+) -> Result<Vec<(i64, Vec<AssetRef>)>, AppError> {
+    let sql = match kind {
+        Linked::Evidence(_) => {
+            "SELECT l.evidence_id, a.id, a.name FROM evidence_assets l
+             JOIN assets a ON a.id = l.asset_id
+             WHERE a.engagement_id = ? ORDER BY l.evidence_id, a.name, a.id"
+        }
+        Linked::Oplog(_) => {
+            "SELECT l.oplog_id, a.id, a.name FROM oplog_assets l
+             JOIN assets a ON a.id = l.asset_id
+             WHERE a.engagement_id = ? ORDER BY l.oplog_id, a.name, a.id"
+        }
+    };
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(sql)
+        .bind(engagement_id)
+        .fetch_all(pool)
+        .await?;
+    let mut out: Vec<(i64, Vec<AssetRef>)> = Vec::new();
+    for (row, id, name) in rows {
+        match out.last_mut() {
+            Some((last, refs)) if *last == row => refs.push(AssetRef { id, name }),
+            _ => out.push((row, vec![AssetRef { id, name }])),
+        }
+    }
+    Ok(out)
 }
 
 /// A finding's linked assets, the ones its target names, and the rest.
@@ -549,6 +626,134 @@ pub async fn unlink(
             user,
             "asset.unlinked",
             format!("Unlinked the asset \"{name}\" from the finding \"{title}\""),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A piece of evidence or a log entry that a person links to an asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Linked {
+    Evidence(i64),
+    Oplog(i64),
+}
+
+impl Linked {
+    fn owned(self) -> (Owned, i64) {
+        match self {
+            Linked::Evidence(id) => (Owned::Evidence, id),
+            Linked::Oplog(id) => (Owned::Oplog, id),
+        }
+    }
+}
+
+/// What the row is called in the activity log, and the asset's name, when
+/// both belong to the engagement.
+async fn linked_pair(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    row: Linked,
+    asset_id: i64,
+) -> Result<(String, String), AppError> {
+    let label: Option<(String,)> = match row {
+        Linked::Evidence(id) => {
+            sqlx::query_as(
+                "SELECT 'the evidence \"' || title || '\"' FROM evidence
+                 WHERE id = ? AND engagement_id = ?",
+            )
+            .bind(id)
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?
+        }
+        Linked::Oplog(id) => {
+            sqlx::query_as(
+                "SELECT 'the log entry of ' || at FROM oplog_entries
+                 WHERE id = ? AND engagement_id = ?",
+            )
+            .bind(id)
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?
+        }
+    };
+    let name: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM assets WHERE id = ? AND engagement_id = ?")
+            .bind(asset_id)
+            .bind(engagement_id)
+            .fetch_optional(pool)
+            .await?;
+    match (label, name) {
+        (Some((l,)), Some((n,))) => Ok((l, n)),
+        _ => Err(AppError::NotFound),
+    }
+}
+
+/// Links a piece of evidence or a log entry to an asset. Like the links of
+/// findings, these follow the row: they can be changed where it can.
+pub async fn link_row(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    user: &CurrentUser,
+    row: Linked,
+    asset_id: i64,
+) -> Result<(), AppError> {
+    let (label, name) = linked_pair(pool, engagement_id, row, asset_id).await?;
+    let (owned, id) = row.owned();
+    auth::ensure_local(pool, owned, id).await?;
+    let sql = match row {
+        Linked::Evidence(_) => {
+            "INSERT OR IGNORE INTO evidence_assets (evidence_id, asset_id) VALUES (?, ?)"
+        }
+        Linked::Oplog(_) => "INSERT OR IGNORE INTO oplog_assets (oplog_id, asset_id) VALUES (?, ?)",
+    };
+    let added = sqlx::query(sql)
+        .bind(id)
+        .bind(asset_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if added > 0 {
+        activity::record(
+            pool,
+            engagement_id,
+            user,
+            "asset.linked",
+            format!("Linked the asset \"{name}\" to {label}"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn unlink_row(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    user: &CurrentUser,
+    row: Linked,
+    asset_id: i64,
+) -> Result<(), AppError> {
+    let (label, name) = linked_pair(pool, engagement_id, row, asset_id).await?;
+    let (owned, id) = row.owned();
+    auth::ensure_local(pool, owned, id).await?;
+    let sql = match row {
+        Linked::Evidence(_) => "DELETE FROM evidence_assets WHERE evidence_id = ? AND asset_id = ?",
+        Linked::Oplog(_) => "DELETE FROM oplog_assets WHERE oplog_id = ? AND asset_id = ?",
+    };
+    let removed = sqlx::query(sql)
+        .bind(id)
+        .bind(asset_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if removed > 0 {
+        activity::record(
+            pool,
+            engagement_id,
+            user,
+            "asset.unlinked",
+            format!("Unlinked the asset \"{name}\" from {label}"),
         )
         .await?;
     }

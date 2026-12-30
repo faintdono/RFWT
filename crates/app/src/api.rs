@@ -1604,15 +1604,16 @@ pub async fn create_finding(
     /// A checklist item whose evidence is linked to the new finding.
     #[server(default)]
     from_item: Option<i64>,
-    /// CWE and ATT&CK ids, separated by commas or spaces.
+    /// CWE, ATT&CK and OWASP ids, separated by commas or spaces.
     #[server(default)]
     cwe: String,
     #[server(default)] attack: String,
+    #[server(default)] owasp: String,
 ) -> Result<(), ServerFnError> {
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
-        let tags = backend::taxonomy::parse(&cwe, &attack)?;
+        let tags = backend::taxonomy::parse(&cwe, &attack, &owasp)?;
         if let Some(item) = from_item {
             ensure_item(&state.pool, id, item).await?;
         }
@@ -1672,10 +1673,11 @@ pub async fn update_finding(
     cvss_vector: String,
     checklist_ref: String,
     revision: String,
-    /// CWE and ATT&CK ids, separated by commas or spaces.
+    /// CWE, ATT&CK and OWASP ids, separated by commas or spaces.
     #[server(default)]
     cwe: String,
     #[server(default)] attack: String,
+    #[server(default)] owasp: String,
     /// `1` when the form had loaded the finding's ids; without it they are
     /// left as they are, so a form that could not load them never clears them.
     #[server(default)]
@@ -1685,7 +1687,7 @@ pub async fn update_finding(
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
         auth::ensure_local(&state.pool, auth::Owned::Finding, finding_id).await?;
-        let tags = backend::taxonomy::parse(&cwe, &attack)?;
+        let tags = backend::taxonomy::parse(&cwe, &attack, &owasp)?;
         let checklist_ref = self::checklist_ref(&state.pool, id, &checklist_ref).await?;
         // IMMEDIATE: nobody can save between the comparison and the update.
         let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2401,7 +2403,7 @@ pub async fn add_oplog_entry(
     run(async move {
         let (state, user) = auth::require_user().await?;
         auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
-        let tags = backend::taxonomy::parse("", &attack)?;
+        let tags = backend::taxonomy::parse("", &attack, "")?;
         let at = backend::oplog::utc_time(&at)?;
         let finding = match finding_id.trim() {
             "" => None,

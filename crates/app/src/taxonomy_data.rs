@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 pub enum Kind {
     Cwe,
     Attack,
+    /// An OWASP category: the Top 10 of 2021 or 2025, or the API Security
+    /// Top 10 of 2023.
+    Owasp,
 }
 
 impl Kind {
@@ -17,6 +20,7 @@ impl Kind {
         match self {
             Kind::Cwe => "cwe",
             Kind::Attack => "attack",
+            Kind::Owasp => "owasp",
         }
     }
 
@@ -24,6 +28,7 @@ impl Kind {
         match key {
             "cwe" => Some(Kind::Cwe),
             "attack" => Some(Kind::Attack),
+            "owasp" => Some(Kind::Owasp),
             _ => None,
         }
     }
@@ -32,7 +37,7 @@ impl Kind {
 /// One entry of a list.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Entry {
-    /// `CWE-79` or `T1059.001`.
+    /// `CWE-79`, `T1059.001` or `A01:2021`.
     pub id: String,
     pub name: &'static str,
     /// ATT&CK tactics (comma separated short names); empty for CWE.
@@ -41,6 +46,25 @@ pub struct Entry {
 
 static CWE_TSV: &str = include_str!("../data/cwe.tsv");
 static ATTACK_TSV: &str = include_str!("../data/attack.tsv");
+static OWASP_TSV: &str = include_str!("../data/owasp.tsv");
+
+/// The OWASP categories, in the file's order: each list in turn, by number.
+fn owasp_list() -> &'static [Entry] {
+    static LIST: OnceLock<Vec<Entry>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        OWASP_TSV
+            .lines()
+            .filter_map(|l| {
+                let (id, name) = l.split_once('\t')?;
+                Some(Entry {
+                    id: id.to_owned(),
+                    name,
+                    tactics: "",
+                })
+            })
+            .collect()
+    })
+}
 
 fn cwe_list() -> &'static [Entry] {
     static LIST: OnceLock<Vec<Entry>> = OnceLock::new();
@@ -82,6 +106,7 @@ pub fn list(kind: Kind) -> &'static [Entry] {
     match kind {
         Kind::Cwe => cwe_list(),
         Kind::Attack => attack_list(),
+        Kind::Owasp => owasp_list(),
     }
 }
 
@@ -114,6 +139,31 @@ pub fn canonical(kind: Kind, text: &str) -> Option<String> {
             let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
             (digits(main, 4) && sub.is_none_or(|s| digits(s, 3))).then_some(up)
         }
+        // `a1:2021` and `A01:2021` become `A01:2021`; `api3:2023` becomes
+        // `API3:2023` (the API list writes its numbers without a zero).
+        Kind::Owasp => {
+            let up = t.to_ascii_uppercase();
+            let (head, year) = up.split_once(':')?;
+            if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let (prefix, num) = match head.strip_prefix("API") {
+                Some(n) => ("API", n),
+                None => ("A", head.strip_prefix('A')?),
+            };
+            if num.is_empty() || num.len() > 2 || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n: u32 = num.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            Some(if prefix == "A" {
+                format!("A{n:02}:{year}")
+            } else {
+                format!("API{n}:{year}")
+            })
+        }
     }
 }
 
@@ -136,6 +186,8 @@ pub fn find(kind: Kind, id: &str) -> Option<&'static Entry> {
             .binary_search_by(|e| e.id.as_str().cmp(id))
             .ok()
             .map(|i| &list[i]),
+        // Thirty entries, in list order rather than text order.
+        Kind::Owasp => list.iter().find(|e| e.id == id),
     }
 }
 
@@ -231,6 +283,42 @@ mod tests {
         ] {
             assert_eq!(canonical(Kind::Attack, bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn owasp_categories_are_loaded_and_written_in_one_form() {
+        let list = list(Kind::Owasp);
+        assert_eq!(list.len(), 30);
+        for e in list {
+            assert_eq!(
+                canonical(Kind::Owasp, &e.id).as_deref(),
+                Some(e.id.as_str())
+            );
+            assert!(find(Kind::Owasp, &e.id).is_some());
+            assert!(!e.name.is_empty());
+        }
+        assert_eq!(
+            canonical(Kind::Owasp, "a1:2021").as_deref(),
+            Some("A01:2021")
+        );
+        assert_eq!(
+            canonical(Kind::Owasp, " api03:2023 ").as_deref(),
+            Some("API3:2023")
+        );
+        for bad in [
+            "", "A01", "A0:2021", "A01:21", "B01:2021", "API:2023", "CWE-79",
+        ] {
+            assert_eq!(canonical(Kind::Owasp, bad), None, "{bad}");
+        }
+        assert_eq!(name_of(Kind::Owasp, "A03:2021"), "Injection");
+        assert_eq!(name_of(Kind::Owasp, "A05:2025"), "Injection");
+        // Written like an id, but not in a list that ships.
+        assert!(find(Kind::Owasp, "A11:2021").is_none());
+        assert!(
+            search(Kind::Owasp, "injection", 5)
+                .iter()
+                .any(|e| e.id == "A03:2021")
+        );
     }
 
     #[test]

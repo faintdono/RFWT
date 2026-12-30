@@ -1,5 +1,8 @@
 # Deploying RFWT
 
+For the short version (install, start, stop) see
+[getting-started.md](getting-started.md).
+
 RFWT is one server binary, a folder of static files, a SQLite database and a
 folder of uploaded screenshots. It holds client evidence, so treat the host
 like any other system that stores engagement data: encrypted disk, restricted
@@ -13,12 +16,12 @@ cargo leptos build --release --precompress
 
 `--precompress` writes a brotli and a gzip copy next to each static file. The
 server sends the compressed copy to browsers that accept it: `rfwt.wasm` is
-about 6.4 MB as built and about 1.5 MB compressed.
+about 4.4 MB as built and about 0.9 MB compressed.
 
 The release profile optimises across crates and leaves out the symbol table
-(`lto = "thin"` and `strip` in `Cargo.toml`). The server is about 63 MB, less
-than half its earlier size; building it takes about 6 minutes on an 8-core
-laptop and needs about 3.5 GB of memory.
+(`lto = "thin"` and `strip` in `Cargo.toml`), and Leptos view types are erased
+(`--cfg erase_components` in `.cargo/config.toml`). The server is about 35 MB
+on Linux; building it takes about 6 minutes on an 8-core laptop.
 
 This produces:
 
