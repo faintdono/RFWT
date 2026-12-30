@@ -146,6 +146,7 @@ pub fn router_with_setup(
         .route("/engagements/{id}/report.md", get(report_markdown))
         .route("/engagements/{id}/export.json", get(export_json))
         .route("/engagements/{id}/summary.md", get(summary_markdown))
+        .route("/engagements/{id}/sysreptor.json", get(sysreptor_json))
         .route("/engagements/{id}/defenders.md", get(defenders_markdown))
         .route("/engagements/{id}/defenders.csv", get(defenders_csv))
         .route("/engagements/{id}/package", post(make_package))
@@ -668,6 +669,16 @@ async fn export_json(
     export(&state, &headers, id, Export::Json).await
 }
 
+/// `GET /engagements/{id}/sysreptor.json`: the findings as SysReptor's
+/// `reptor finding` command reads them.
+async fn sysreptor_json(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::SysReptor).await
+}
+
 /// `GET /engagements/{id}/summary.md`: the findings counted and listed, for
 /// members. No write-ups and no evidence.
 async fn summary_markdown(
@@ -700,6 +711,7 @@ async fn defenders_csv(
 enum Export {
     Json,
     Markdown,
+    SysReptor,
     Summary,
     DefendersMarkdown,
     DefendersCsv,
@@ -733,6 +745,15 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
                     "text/markdown; charset=utf-8",
                     &format!("{name}-report.md"),
                     report::markdown(&data),
+                ),
+            ),
+            Export::SysReptor => (
+                "export.sysreptor",
+                "Exported the findings for SysReptor (JSON)",
+                download(
+                    "application/json",
+                    &format!("{name}-sysreptor.json"),
+                    report::sysreptor_json(&data)?,
                 ),
             ),
             Export::Summary => (

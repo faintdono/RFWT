@@ -1141,6 +1141,22 @@ pub struct Asset {
     pub mentions: Vec<AssetFinding>,
     /// Log entries whose destination names one of its addresses.
     pub log_entries: i64,
+    /// Evidence a person linked to this asset.
+    #[serde(default)]
+    pub evidence: Vec<AssetEvidence>,
+    /// Log entries a person linked to this asset.
+    #[serde(default)]
+    pub linked_log: i64,
+}
+
+/// Evidence shown under an asset.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AssetEvidence {
+    pub id: i64,
+    pub title: String,
+    /// A finding it is attached to, to link to; none while it is unsorted or
+    /// only on a checklist item.
+    pub finding_id: Option<i64>,
 }
 
 /// What the findings and log entries of an engagement mention, found by
@@ -1150,6 +1166,15 @@ pub struct Asset {
 pub struct AssetMatches {
     pub findings: Vec<(i64, Vec<AssetRef>)>,
     pub oplog: Vec<(i64, Vec<AssetRef>)>,
+    /// The assets a person linked each log entry to, by entry id.
+    #[serde(default)]
+    pub oplog_links: Vec<(i64, Vec<AssetRef>)>,
+    /// The assets a person linked each piece of evidence to, by evidence id.
+    #[serde(default)]
+    pub evidence_links: Vec<(i64, Vec<AssetRef>)>,
+    /// Every asset, for the pickers.
+    #[serde(default)]
+    pub all: Vec<AssetRef>,
 }
 
 /// The assets on one finding's page.
@@ -1223,19 +1248,23 @@ pub struct OriginalText {
 
 // Taxonomy --------------------------------------------------------------------
 
-/// CWE and MITRE ATT&CK ids on one finding or operation log entry, in the
-/// canonical form (`CWE-79`, `T1059.001`). Log entries only use `attack`.
+/// CWE, MITRE ATT&CK and OWASP ids on one finding or operation log entry, in
+/// the canonical form (`CWE-79`, `T1059.001`, `A01:2021`). Log entries only
+/// use `attack`.
 #[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Taxonomy {
     #[serde(default)]
     pub cwe: Vec<String>,
     #[serde(default)]
     pub attack: Vec<String>,
+    /// OWASP categories; absent in data written before they existed.
+    #[serde(default)]
+    pub owasp: Vec<String>,
 }
 
 impl Taxonomy {
     pub fn is_empty(&self) -> bool {
-        self.cwe.is_empty() && self.attack.is_empty()
+        self.cwe.is_empty() && self.attack.is_empty() && self.owasp.is_empty()
     }
 }
 

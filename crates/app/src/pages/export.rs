@@ -48,9 +48,12 @@ pub fn ExportPage() -> impl IntoView {
                             <a class="btn" href=format!("/engagements/{id}/export.json") download="">
                                 "Full export (JSON)"
                             </a>
+                            <a class="btn" href=format!("/engagements/{id}/sysreptor.json") download="">
+                                "Findings for SysReptor (JSON)"
+                            </a>
                         </div>
                         <p class="help">
-                            "The Markdown is a draft to paste into a report template and edit. Evidence with a redacted copy is exported as that copy. Screenshots and files are named with their SHA-256, not embedded."
+                            "The Markdown is a draft to paste into a report template and edit. Evidence with a redacted copy is exported as that copy. Screenshots and files are named with their SHA-256, not embedded. The SysReptor file is read by its reptor finding command; docs/sysreptor.md lists which field goes where."
                         </p>
                     </section>
 

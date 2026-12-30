@@ -495,6 +495,21 @@ pub struct FindingTemplateData {
 pub struct AssetsData {
     pub assets: Vec<AssetData>,
     pub links: Vec<AssetLinkData>,
+    /// Evidence and log entries a person linked to an asset. Absent in
+    /// packages made before these links existed, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_links: Vec<AssetRowLinkData>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oplog_links: Vec<AssetRowLinkData>,
+}
+
+/// A link between a piece of evidence or a log entry (`row`, its uuid) and
+/// an asset.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AssetRowLinkData {
+    pub row: String,
+    pub asset: String,
+    pub origin: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

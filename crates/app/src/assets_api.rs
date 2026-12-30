@@ -92,6 +92,44 @@ pub async fn unlink_asset(id: i64, finding_id: i64, asset_id: i64) -> Result<(),
     Ok(backend::assets::unlink(&state.pool, id, &user, finding_id, asset_id).await?)
 }
 
+/// What a person links to an asset besides a finding: `evidence` or `oplog`.
+#[cfg(feature = "ssr")]
+fn linked_row(kind: &str, row_id: i64) -> Result<backend::assets::Linked, backend::AppError> {
+    match kind {
+        "evidence" => Ok(backend::assets::Linked::Evidence(row_id)),
+        "oplog" => Ok(backend::assets::Linked::Oplog(row_id)),
+        _ => Err(backend::AppError::invalid("Unknown kind of row.")),
+    }
+}
+
+/// Links a piece of evidence (`kind` "evidence") or a log entry ("oplog") to
+/// an asset.
+#[server]
+pub async fn link_asset_row(
+    id: i64,
+    kind: String,
+    row_id: i64,
+    asset_id: i64,
+) -> Result<(), ServerFnError> {
+    let (state, user) = auth::require_user().await?;
+    auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+    let row = linked_row(&kind, row_id)?;
+    Ok(backend::assets::link_row(&state.pool, id, &user, row, asset_id).await?)
+}
+
+#[server]
+pub async fn unlink_asset_row(
+    id: i64,
+    kind: String,
+    row_id: i64,
+    asset_id: i64,
+) -> Result<(), ServerFnError> {
+    let (state, user) = auth::require_user().await?;
+    auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+    let row = linked_row(&kind, row_id)?;
+    Ok(backend::assets::unlink_row(&state.pool, id, &user, row, asset_id).await?)
+}
+
 /// Targets and destinations that no asset covers yet.
 #[server]
 pub async fn asset_candidates(id: i64) -> Result<Vec<AssetCandidate>, ServerFnError> {

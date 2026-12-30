@@ -178,9 +178,11 @@ to lock a file with a passphrase that has the shape of a code.
   activity log records it, and records when a person's field copy is
   replaced by a new one.
 
-- A file from an RFWT this one has not seen, with no handoff behind it, is
-  not imported until you confirm its fingerprint. The Handoff page shows the
-  sender's fingerprint and asks you to choose the file again.
+- A file from an RFWT that this engagement has not accepted a file from, with
+  no handoff behind it, is not imported until you confirm its fingerprint.
+  The Handoff page shows the sender's fingerprint and asks you to choose the
+  file again. This holds for each engagement on its own: an RFWT you
+  confirmed for one engagement is asked for again on another.
 - `rfwt-server package make … --passphrase` locks a file with a passphrase
   you choose, for example to hand an engagement to someone outside the team
   list. The receiver types it under *The file has a code or passphrase*, and
@@ -207,7 +209,8 @@ What packages protect against:
 - **A package from someone else.** Each side pins the other's key the first
   time, after the fingerprint is compared out of band. Later packages must
   carry the same key. A field copy only accepts updates from the RFWT that
-  issued it.
+  issued it. A sender is trusted for the engagement it was confirmed or
+  paired for and no other.
 - **Replays and rollbacks.** Packages are numbered per sender and name the
   previous one; an old or repeated package is refused.
 - **Rewriting history after it was sent.** Every RFWT keeps a hash-chained
@@ -217,7 +220,9 @@ What packages protect against:
 - **One side overwriting the other's work.** Each finding, evidence item,
   log entry and comment belongs to the RFWT that created it; only packages
   from that RFWT change or delete it. PM-owned data (details, team,
-  checklists, reviews) only travels from the PM.
+  checklists, reviews) only travels from the PM. A return can only add rows
+  of its own RFWT: rows named as another RFWT's are left out with a warning.
+  Only the PM's RFWT passes on other people's work.
 
 The guarantee to state to a client: **work is tamper-evident from the moment
 it is first returned to the PM.** Someone who controls a pentester's laptop
@@ -275,6 +280,8 @@ pentester holds it. Use it only for a single pentester and a fresh workspace:
 
 The PM and the field copies must run the same RFWT version: an older version
 cannot import files made by a newer one (attached evidence files, the cleanup
-list, files encrypted to a key, files that leave evidence out). The evidence
+list, files encrypted to a key, files that leave evidence out, OWASP
+categories on findings). An older version also drops what it does not know
+without saying so: asset links on evidence and log entries do not arrive. The evidence
 files carried by one package must fit in memory together (about 480 MB); with
 files left out, that is one day's new evidence, not the whole engagement.

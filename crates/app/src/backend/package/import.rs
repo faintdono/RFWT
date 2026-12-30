@@ -324,9 +324,11 @@ pub async fn import_issue(
 /// final return from a field copy (on the PM's RFWT), or a newer issue
 /// package from the PM (on a field copy).
 ///
-/// A signer seen for the first time is only accepted with `confirmed`,
-/// meaning a person compared its fingerprint with the sender; until then
-/// this returns [`PackageError::Unconfirmed`].
+/// A signer whose package this engagement has not accepted before is only
+/// accepted with `confirmed`, meaning a person compared its fingerprint with
+/// the sender, or with the proof of a one-code handoff; until then this
+/// returns [`PackageError::Unconfirmed`]. Having been confirmed for another
+/// engagement does not count.
 pub async fn apply(
     pool: &SqlitePool,
     files_dir: &Path,
@@ -446,7 +448,13 @@ async fn merge_existing(
     } else {
         confirmed || pairing::accept(conn, eid, pkg).await?
     };
-    if report.signer == history::SignerStatus::New && !confirmed {
+    // Trust is per engagement. The RFWT that manages this field copy, and a
+    // signer whose package was already accepted for this engagement, need no
+    // new proof. Anyone else does, even a signer whose key is pinned because
+    // it was confirmed for another engagement: being trusted with that one
+    // says nothing about this one.
+    let known_here = from_manager || report.last_seq.is_some();
+    if !known_here && !confirmed {
         return Err(PackageError::Unconfirmed(signer.clone()));
     }
 
@@ -548,6 +556,12 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
         "UPDATE finding_assets SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
+        "UPDATE evidence_assets SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND evidence_id IN (SELECT id FROM evidence WHERE engagement_id = ?1)",
+        "UPDATE oplog_assets SET origin_instance = NULL
+         WHERE origin_instance = ?2
+           AND oplog_id IN (SELECT id FROM oplog_entries WHERE engagement_id = ?1)",
         "UPDATE finding_weaknesses SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
@@ -772,15 +786,38 @@ impl<'c, 'p> Merge<'c, 'p> {
         uuid.as_deref().map(|u| self.person(u)).transpose()
     }
 
+    /// Whether the package may add a row owned by `owner` that is not here
+    /// yet. The signer adds its own rows. Rows of other RFWTs are relayed by
+    /// the RFWT that manages this field copy, and by nobody else: a field
+    /// copy's return cannot put a row here under another RFWT's name, where
+    /// neither its signer nor this RFWT could change or remove it afterwards.
+    fn may_add(&self, owner: &str) -> bool {
+        owner == self.signer || self.from_manager
+    }
+
+    /// Says once that rows named another RFWT as their owner and were left out.
+    fn warn_foreign(&mut self) {
+        const WARNING: &str = "rows that name another RFWT as their owner were not added; only \
+                               the PM's RFWT passes on other people's work";
+        if !self.changes.warnings.iter().any(|w| w == WARNING) {
+            self.changes.warnings.push(WARNING.to_owned());
+        }
+    }
+
     /// Insert a row the signer sends for the first time, update one it owns,
-    /// leave everything else (this instance's rows, stale relays).
+    /// leave everything else (this instance's rows, stale relays, and new
+    /// rows under another RFWT's name that the signer may not add).
     fn decide(&mut self, what: &str, local: Option<(i64, Option<String>)>, origin: &str) -> Act {
         let owner = self.owner(origin).to_owned();
         if owner == self.me {
             return Act::Skip;
         }
         match local {
-            None => Act::Insert,
+            None if self.may_add(&owner) => Act::Insert,
+            None => {
+                self.warn_foreign();
+                Act::Skip
+            }
             Some((id, Some(o))) if o == owner && owner == self.signer => Act::Update(id),
             Some((_, None)) => {
                 self.changes.warnings.push(format!(
@@ -1793,6 +1830,10 @@ impl<'c, 'p> Merge<'c, 'p> {
             if owner == self.me {
                 continue;
             }
+            if !self.may_add(&owner) {
+                self.warn_foreign();
+                continue;
+            }
             sqlx::query(
                 "INSERT OR IGNORE INTO finding_assets (finding_id, asset_id, origin_instance)
                  SELECT f.id, a.id, ?3
@@ -1806,6 +1847,44 @@ impl<'c, 'p> Merge<'c, 'p> {
             .bind(self.eid)
             .execute(&mut *self.conn)
             .await?;
+        }
+        // Evidence and log entries linked to an asset: the same rules as the
+        // links of findings. A link whose row or asset is not here is left out.
+        for (links, sql) in [
+            (
+                &pkg.contents.assets.evidence_links,
+                "INSERT OR IGNORE INTO evidence_assets (evidence_id, asset_id, origin_instance)
+                 SELECT v.id, a.id, ?3
+                 FROM evidence v, assets a
+                 WHERE v.uuid = ?1 AND v.engagement_id = ?4
+                   AND a.uuid = ?2 AND a.engagement_id = ?4",
+            ),
+            (
+                &pkg.contents.assets.oplog_links,
+                "INSERT OR IGNORE INTO oplog_assets (oplog_id, asset_id, origin_instance)
+                 SELECT o.id, a.id, ?3
+                 FROM oplog_entries o, assets a
+                 WHERE o.uuid = ?1 AND o.engagement_id = ?4
+                   AND a.uuid = ?2 AND a.engagement_id = ?4",
+            ),
+        ] {
+            for l in links {
+                let owner = self.owner(&l.origin).to_owned();
+                if owner == self.me {
+                    continue;
+                }
+                if !self.may_add(&owner) {
+                    self.warn_foreign();
+                    continue;
+                }
+                sqlx::query(sql)
+                    .bind(&l.row)
+                    .bind(&l.asset)
+                    .bind(&owner)
+                    .bind(self.eid)
+                    .execute(&mut *self.conn)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1919,6 +1998,10 @@ impl<'c, 'p> Merge<'c, 'p> {
             if have.is_some() {
                 continue;
             }
+            if !self.may_add(&owner) {
+                self.warn_foreign();
+                continue;
+            }
             sqlx::query(insert_sql)
                 .bind(parent)
                 .bind(kind.key())
@@ -2026,6 +2109,18 @@ impl<'c, 'p> Merge<'c, 'p> {
             .iter()
             .map(|l| format!("{}/{}", l.finding, l.asset))
             .collect();
+        let evidence_asset_links: BTreeSet<String> = c
+            .assets
+            .evidence_links
+            .iter()
+            .map(|l| format!("{}/{}", l.row, l.asset))
+            .collect();
+        let oplog_asset_links: BTreeSet<String> = c
+            .assets
+            .oplog_links
+            .iter()
+            .map(|l| format!("{}/{}", l.row, l.asset))
+            .collect();
         let redactions = keep(c.redactions.iter().map(|x| &x.uuid).collect());
         let comments = keep(
             c.checklist
@@ -2043,7 +2138,23 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 9] = [
+        let plan: [Step; 11] = [
+            (
+                "SELECT l.rowid, v.uuid || '/' || a.uuid FROM evidence_assets l
+                 JOIN evidence v ON v.id = l.evidence_id JOIN assets a ON a.id = l.asset_id
+                 WHERE a.engagement_id = ?1 AND l.origin_instance = ?2",
+                "DELETE FROM evidence_assets WHERE rowid = ?",
+                &evidence_asset_links,
+                None,
+            ),
+            (
+                "SELECT l.rowid, o.uuid || '/' || a.uuid FROM oplog_assets l
+                 JOIN oplog_entries o ON o.id = l.oplog_id JOIN assets a ON a.id = l.asset_id
+                 WHERE a.engagement_id = ?1 AND l.origin_instance = ?2",
+                "DELETE FROM oplog_assets WHERE rowid = ?",
+                &oplog_asset_links,
+                None,
+            ),
             (
                 "SELECT l.rowid, f.uuid || '/' || a.uuid FROM finding_assets l
                  JOIN findings f ON f.id = l.finding_id JOIN assets a ON a.id = l.asset_id

@@ -73,6 +73,9 @@ pub struct CreateFindingInput {
     /// MITRE ATT&CK technique ids, for example `T1059.001`.
     #[serde(default)]
     pub attack: Vec<String>,
+    /// OWASP categories, for example `A01:2021` or `API1:2023`.
+    #[serde(default)]
+    pub owasp: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -90,6 +93,12 @@ pub struct UpdateFindingInput {
     pub cwe: Option<Vec<String>>,
     /// Replaces the finding's ATT&CK technique ids when present.
     pub attack: Option<Vec<String>>,
+    /// Replaces the finding's OWASP categories when present.
+    pub owasp: Option<Vec<String>>,
+    /// The `revision` the caller last read. When present, the update is
+    /// refused if the finding's text changed since, so nobody's edit is
+    /// overwritten unseen. Without it the update is applied as before.
+    pub revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -153,6 +162,9 @@ pub struct ApiFinding {
     pub finding: Finding,
     pub cwe: Vec<super::taxonomy::Ref>,
     pub attack: Vec<super::taxonomy::Ref>,
+    /// OWASP categories; left out when the finding has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owasp: Vec<super::taxonomy::Ref>,
 }
 
 /// An operation log entry with its ATT&CK techniques, as the API returns it.
@@ -382,6 +394,7 @@ pub async fn get_finding(
         finding,
         cwe: super::taxonomy::refs(Kind::Cwe, &tags.cwe),
         attack: super::taxonomy::refs(Kind::Attack, &tags.attack),
+        owasp: super::taxonomy::refs(Kind::Owasp, &tags.owasp),
     })
 }
 
@@ -539,6 +552,7 @@ pub async fn create_finding(
     let tags = crate::model::Taxonomy {
         cwe: super::taxonomy::clean(crate::taxonomy_data::Kind::Cwe, &input.cwe)?,
         attack: super::taxonomy::clean(crate::taxonomy_data::Kind::Attack, &input.attack)?,
+        owasp: super::taxonomy::clean(crate::taxonomy_data::Kind::Owasp, &input.owasp)?,
     };
 
     let (finding_id,): (i64,) = sqlx::query_as(
@@ -586,9 +600,9 @@ pub async fn update_finding(
     super::auth::ensure_open(pool, engagement_id).await?;
     let existing = load_finding(pool, token, engagement_id, finding_id).await?;
     super::auth::ensure_local(pool, super::auth::Owned::Finding, finding_id).await?;
-    let new_tags = match (&input.cwe, &input.attack) {
-        (None, None) => None,
-        (cwe, attack) => {
+    let new_tags = match (&input.cwe, &input.attack, &input.owasp) {
+        (None, None, None) => None,
+        (cwe, attack, owasp) => {
             let have = super::taxonomy::finding_tags(pool, finding_id).await?;
             Some(crate::model::Taxonomy {
                 cwe: match cwe {
@@ -598,6 +612,10 @@ pub async fn update_finding(
                 attack: match attack {
                     Some(ids) => super::taxonomy::clean(crate::taxonomy_data::Kind::Attack, ids)?,
                     None => have.attack,
+                },
+                owasp: match owasp {
+                    Some(ids) => super::taxonomy::clean(crate::taxonomy_data::Kind::Owasp, ids)?,
+                    None => have.owasp,
                 },
             })
         }
@@ -641,6 +659,16 @@ pub async fn update_finding(
         None => existing.checklist_ref,
     };
 
+    // IMMEDIATE: nobody can save between the comparison and the update.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(expected) = &input.revision
+        && super::findings::revision(&mut *tx, finding_id).await? != *expected
+    {
+        return Err(AppError::invalid(
+            "Someone else changed this finding since you read it. Read it again, then send \
+             your change with the new revision.",
+        ));
+    }
     sqlx::query(
         "UPDATE findings SET title = ?, severity = ?, target = ?, description = ?, impact = ?,
                 remediation = ?, refs = ?, cvss_vector = ?, checklist_ref = ?,
@@ -658,8 +686,9 @@ pub async fn update_finding(
     .bind(&checklist_ref)
     .bind(finding_id)
     .bind(engagement_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let actor = token.actor_user();
     activity::record(
@@ -1045,8 +1074,8 @@ pub async fn add_oplog_entry(
 
     let at = oplog::utc_time(&input.at)?;
     let tags = crate::model::Taxonomy {
-        cwe: Vec::new(),
         attack: super::taxonomy::clean(crate::taxonomy_data::Kind::Attack, &input.attack)?,
+        ..Default::default()
     };
     if let Some(fid) = input.finding_id {
         let found: Option<(i64,)> =
@@ -1177,6 +1206,25 @@ pub async fn export_engagement_json(
     Ok(data)
 }
 
+/// The findings for SysReptor's `reptor finding` (see `report::sysreptor_json`).
+pub async fn export_engagement_sysreptor(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<String, AppError> {
+    token.require_engagement(engagement_id)?;
+    let data = report::collect(pool, engagement_id).await?;
+    activity::record(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        "export.sysreptor",
+        "Exported the findings for SysReptor via API (JSON)",
+    )
+    .await?;
+    report::sysreptor_json(&data)
+}
+
 pub async fn export_engagement_markdown(
     pool: &SqlitePool,
     token: &AuthenticatedToken,
@@ -1291,6 +1339,51 @@ pub async fn add_asset(
     .await
 }
 
+/// What to link an asset to, or to unlink it from: exactly one of the three.
+#[derive(Deserialize, Default)]
+pub struct AssetLinkInput {
+    pub finding_id: Option<i64>,
+    pub evidence_id: Option<i64>,
+    /// An operation log entry.
+    pub oplog_id: Option<i64>,
+}
+
+/// Links `asset_id` to a finding, a piece of evidence or a log entry, or
+/// takes the link away. Doing either twice changes nothing.
+pub async fn set_asset_link(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    asset_id: i64,
+    input: AssetLinkInput,
+    linked: bool,
+) -> Result<(), AppError> {
+    use super::assets::{self, Linked};
+    writable(pool, token, engagement_id).await?;
+    let actor = token.actor_user();
+    let row = match (input.finding_id, input.evidence_id, input.oplog_id) {
+        (Some(finding), None, None) => {
+            return if linked {
+                assets::link(pool, engagement_id, &actor, finding, asset_id).await
+            } else {
+                assets::unlink(pool, engagement_id, &actor, finding, asset_id).await
+            };
+        }
+        (None, Some(evidence), None) => Linked::Evidence(evidence),
+        (None, None, Some(entry)) => Linked::Oplog(entry),
+        _ => {
+            return Err(AppError::invalid(
+                "Give exactly one of finding_id, evidence_id and oplog_id.",
+            ));
+        }
+    };
+    if linked {
+        assets::link_row(pool, engagement_id, &actor, row, asset_id).await
+    } else {
+        assets::unlink_row(pool, engagement_id, &actor, row, asset_id).await
+    }
+}
+
 // Helpers --------------------------------------------------------------------
 
 async fn ensure_engagement_exists(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {
@@ -1397,6 +1490,7 @@ mod tests {
                 checklist_ref: String::new(),
                 cwe: vec![],
                 attack: vec![],
+                owasp: Vec::new(),
             },
         )
         .await
@@ -1420,6 +1514,7 @@ mod tests {
                 checklist_ref: String::new(),
                 cwe: vec![],
                 attack: vec![],
+                owasp: Vec::new(),
             },
         )
         .await

@@ -98,8 +98,18 @@ pub fn OplogPage() -> impl IntoView {
         },
         |(id, ..)| with_id(id, get_scope),
     );
+    // Also on every change someone made (the live tick): the rows are drawn
+    // again then, and must show the asset links as they now are.
     let asset_matches = Resource::new(
-        move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
+        move || {
+            (
+                id.get(),
+                ok_add.get(),
+                ok_remove.get(),
+                imported.get(),
+                live.tick(),
+            )
+        },
         |(id, ..)| with_id(id, get_asset_matches),
     );
     let query = RwSignal::new(String::new());
@@ -197,7 +207,10 @@ pub fn OplogPage() -> impl IntoView {
                                     Err(err) => return error_view(err),
                                 };
                                 let scope_flags = StoredValue::new(roe.await.unwrap_or_default().oplog);
-                                let asset_chips = StoredValue::new(asset_matches.await.unwrap_or_default().oplog);
+                                let asset_matches = asset_matches.await.unwrap_or_default();
+                                let asset_links = StoredValue::new(asset_matches.oplog_links);
+                                let all_assets = StoredValue::new(asset_matches.all);
+                                let asset_chips = StoredValue::new(asset_matches.oplog);
                                 // None when the lookup failed: the rows then show no ids and offer no editor.
                                 let tags = StoredValue::new(taxonomy.await.map(|t| t.oplog).ok());
                                 let tags_of = move |entry: i64| {
@@ -392,8 +405,12 @@ pub fn OplogPage() -> impl IntoView {
                                                                 });
                                                                 let flag = scope_flags.with_value(|f| f.iter().find(|f| f.id == entry.id).map(|f| f.verdict));
                                                                 let assets = asset_chips.with_value(|a| a.iter().find(|(id, _)| *id == entry.id).map(|(_, r)| r.clone()).unwrap_or_default());
+                                                                let linked_assets = asset_links.with_value(|a| a.iter().find(|(id, _)| *id == entry.id).map(|(_, r)| r.clone()).unwrap_or_default());
+                                                                // A linked asset is not also shown as a mention.
+                                                                let assets: Vec<_> = assets.into_iter().filter(|a| !linked_assets.iter().any(|l| l.id == a.id)).collect();
+                                                                let all_assets = all_assets.get_value();
                                                                 let tags = tags_of(entry.id);
-                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag assets=assets remove=remove tags=tags/> }
+                                                                view! { <OplogRow engagement=eid role=role entry=entry evidence=evidence flag=flag assets=assets linked_assets=linked_assets all_assets=all_assets remove=remove tags=tags/> }
                                                             })
                                                             .collect_view()}
                                                     </ol>
@@ -440,6 +457,9 @@ fn OplogRow(
     flag: Option<ScopeVerdict>,
     /// Assets whose addresses the destination names.
     assets: Vec<crate::model::AssetRef>,
+    /// Assets a person linked the entry to, and every asset to choose from.
+    linked_assets: Vec<crate::model::AssetRef>,
+    all_assets: Vec<crate::model::AssetRef>,
     remove: ServerAction<DeleteOplogEntry>,
     /// ATT&CK techniques of the entry; `None` when they could not be loaded.
     tags: Option<Taxonomy>,
@@ -545,9 +565,25 @@ fn OplogRow(
                 attack=tags.clone().unwrap_or_default().attack
                 href=format!("/engagements/{engagement}/oplog")
             />
-            {tags
-                .filter(|_| removable)
-                .map(|t| view! { <super::taxonomy::TechniqueEditor engagement=engagement entry_id=e.id current=t.attack/> })}
+            // The two small editors share a line; each opens under its own label.
+            <div class="flex flex-wrap items-start gap-x-6 gap-y-2 empty:hidden">
+                {tags
+                    .filter(|_| removable)
+                    .map(|t| view! { <super::taxonomy::TechniqueEditor engagement=engagement entry_id=e.id current=t.attack/> })}
+                {(!all_assets.is_empty())
+                    .then(|| {
+                        view! {
+                            <super::assets::AssetLinker
+                                engagement=engagement
+                                kind="oplog"
+                                row_id=e.id
+                                linked=linked_assets
+                                all=all_assets
+                                editable=removable
+                            />
+                        }
+                    })}
+            </div>
             {e
                 .finding
                 .clone()

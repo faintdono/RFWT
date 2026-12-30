@@ -58,6 +58,16 @@ RFWT holds sensitive client data, so the application has to be at least as caref
 
 Please report security issues privately to the maintainer rather than opening a public issue.
 
+## Quick start
+
+On your own machine, with Docker:
+
+```sh
+docker compose -f compose.local.yaml up --build
+```
+
+Browse to `http://127.0.0.1:3000` and enter the one-time setup code the command printed. Stop it with Ctrl+C; start it again with the same command without `--build`. Running from a folder or a USB stick without Docker, and running a shared server, are in [docs/getting-started.md](docs/getting-started.md).
+
 ## Tech stack
 
 | Layer | Choice |
@@ -119,7 +129,9 @@ Run the tests per package, as above. A bare `cargo test` over the whole workspac
 
 ## Documentation
 
+- [docs/getting-started.md](docs/getting-started.md): install, start and stop, on your own machine or on a shared server.
 - [docs/deployment.md](docs/deployment.md): building, settings, TLS, backups, and running as a local workspace with no server.
+- [docs/sysreptor.md](docs/sysreptor.md): taking findings into SysReptor with `reptor finding`.
 - [docs/field-mode.md](docs/field-mode.md): PM and pentester runbooks for engagements with no server, threat model and guarantees.
 - [docs/offline-field-mode-design.md](docs/offline-field-mode-design.md): design for engagements that forbid servers (PM and pentesters on local machines).
 - [docs/adr/](docs/adr/): architecture decision records.

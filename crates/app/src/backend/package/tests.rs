@@ -1559,6 +1559,8 @@ fn assets_survive_build_and_open_and_stay_out_of_empty_packages() {
             asset: "77777777-7777-4777-8777-777777777777".into(),
             origin: "tester-instance".into(),
         }],
+        evidence_links: Vec::new(),
+        oplog_links: Vec::new(),
     };
     let make = |contents: &Contents| {
         build(
@@ -2025,7 +2027,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
         hub_eid,
     )
     .await;
-    let tags = parse("CWE-79", "T1190").unwrap();
+    let tags = parse("CWE-79", "T1190", "A03:2021").unwrap();
     set_finding(&hub, hub_eid, hub_finding, &pm(), &tags)
         .await
         .unwrap();
@@ -2034,7 +2036,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
         hub_eid,
         hub_entry,
         &pm(),
-        &parse("", "T1087").unwrap(),
+        &parse("", "T1087", "").unwrap(),
     )
     .await
     .unwrap();
@@ -2044,7 +2046,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
         .unwrap();
     assert!(entries_of(&issue.file).contains_key("taxonomy.json"));
     let opened = open(&issue.file, PASS).unwrap();
-    assert_eq!(opened.contents.taxonomy.len(), 3);
+    assert_eq!(opened.contents.taxonomy.len(), 4);
 
     let field = empty_instance().await;
     let done = import_issue(&field, &field_dir.0, &opened, "tess", true)
@@ -2066,7 +2068,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
     .fetch_one(&field)
     .await
     .unwrap();
-    assert_eq!(foreign, 3, "the PM's ids are the PM's");
+    assert_eq!(foreign, 4, "the PM's ids are the PM's");
 
     // The tester adds a finding and a log entry with ids of their own.
     let (finding,): (i64,) = sqlx::query_as(
@@ -2092,11 +2094,11 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
         eid,
         finding,
         &tess,
-        &parse("CWE-89", "T1566").unwrap(),
+        &parse("CWE-89", "T1566", "").unwrap(),
     )
     .await
     .unwrap();
-    set_oplog(&field, eid, entry, &tess, &parse("", "T1087").unwrap())
+    set_oplog(&field, eid, entry, &tess, &parse("", "T1087", "").unwrap())
         .await
         .unwrap();
     let (finding_uuid,): (String,) = sqlx::query_as("SELECT uuid FROM findings WHERE id = ?")
@@ -2125,7 +2127,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
     assert_eq!(applied.changes.taxonomy.added, 3, "{}", applied.changes);
     assert_eq!(
         on_hub(finding_uuid.clone()).await,
-        parse("CWE-89", "T1566").unwrap()
+        parse("CWE-89", "T1566", "").unwrap()
     );
     assert_eq!(
         finding_tags(&hub, hub_finding).await.unwrap(),
@@ -2144,9 +2146,15 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
     assert_eq!(owned, 2, "owned by the field copy");
 
     // The tester drops an id: the next return removes it on the PM's side.
-    set_finding(&field, eid, finding, &tess, &parse("CWE-89", "").unwrap())
-        .await
-        .unwrap();
+    set_finding(
+        &field,
+        eid,
+        finding,
+        &tess,
+        &parse("CWE-89", "", "").unwrap(),
+    )
+    .await
+    .unwrap();
     let r2 = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
         .await
         .unwrap();
@@ -2154,7 +2162,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
         .await
         .unwrap();
     assert_eq!(applied.changes.taxonomy.removed, 1, "{}", applied.changes);
-    assert_eq!(on_hub(finding_uuid).await, parse("CWE-89", "").unwrap());
+    assert_eq!(on_hub(finding_uuid).await, parse("CWE-89", "", "").unwrap());
 
     // The PM drops one of theirs: the next issue removes it on the field copy.
     set_finding(
@@ -2162,7 +2170,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
         hub_eid,
         hub_finding,
         &pm(),
-        &parse("", "T1190").unwrap(),
+        &parse("", "T1190", "").unwrap(),
     )
     .await
     .unwrap();
@@ -2179,7 +2187,7 @@ async fn cwe_and_attack_ids_travel_with_their_rows() {
     .unwrap();
     assert_eq!(
         finding_tags(&field, field_finding).await.unwrap(),
-        parse("", "T1190").unwrap()
+        parse("", "T1190", "").unwrap()
     );
 
     // After the final return the PM's RFWT owns what the tester added.
@@ -3413,4 +3421,290 @@ async fn unsorted_evidence_travels_without_links() {
         .find(|v| v.title == "Loose screenshot")
         .unwrap();
     assert!(still_loose.links.is_empty());
+}
+
+/// A field copy of the example engagement, made from an ordinary passphrase
+/// package, with its first return opened on the PM's side.
+async fn stranger_return(
+    hub: &SqlitePool,
+    hub_dir: &std::path::Path,
+    hub_eid: i64,
+    field_dir: &std::path::Path,
+    title: &str,
+) -> (SqlitePool, i64, Opened) {
+    use collect::{Lock, make_for};
+    let hub_key = key_of(hub).await;
+    let issue = make(hub, hub_dir, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let field = empty_instance().await;
+    let done = import::import_issue(
+        &field,
+        field_dir,
+        &open(&issue.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap();
+    new_finding(&field, done.engagement_id, done.user_id, title).await;
+    let ret = make_for(
+        &field,
+        field_dir,
+        done.engagement_id,
+        Kind::Return,
+        Lock::Manager,
+    )
+    .await
+    .unwrap();
+    let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
+    (field, done.engagement_id, opened)
+}
+
+#[tokio::test]
+async fn a_signer_confirmed_elsewhere_is_not_trusted_for_this_engagement() {
+    use collect::{Lock, make_for};
+    use import::apply;
+
+    let hub_dir = TempDir::new("elsewhere-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let hub_key = key_of(&hub).await;
+    let field_dir = TempDir::new("elsewhere-field");
+    let (field, field_eid, opened) =
+        stranger_return(&hub, &hub_dir.0, hub_eid, &field_dir.0, "From the field").await;
+
+    // The PM's RFWT already knows this signer: its fingerprint was confirmed
+    // when another engagement's return came in. Nothing of this engagement
+    // was ever accepted from it.
+    sqlx::query(
+        "INSERT INTO peers (instance_id, public_key, label, confirmed_at)
+         VALUES (?, ?, 'field copy of another engagement', '2026-01-01T00:00:00Z')",
+    )
+    .bind(&opened.manifest.signer.instance_id)
+    .bind(super::unhex(&opened.manifest.signer.public_key).unwrap())
+    .execute(&hub)
+    .await
+    .unwrap();
+
+    // Known, even confirmed, but not for this engagement: ask again.
+    assert!(matches!(
+        apply(&hub, &hub_dir.0, &opened, false).await,
+        Err(PackageError::Unconfirmed(_))
+    ));
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM findings WHERE engagement_id = ? AND title = 'From the field'",
+            hub_eid
+        )
+        .await,
+        0
+    );
+
+    // Confirmed for this engagement, it is applied, and its next return
+    // needs no second confirmation.
+    apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    new_finding(&field, field_eid, 1, "Second day").await;
+    let next = make_for(&field, &field_dir.0, field_eid, Kind::Return, Lock::Manager)
+        .await
+        .unwrap();
+    let next = open_with(&next.file, Unlock::Key(&hub_key)).unwrap();
+    apply(&hub, &hub_dir.0, &next, false).await.unwrap();
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM findings WHERE engagement_id = ? AND title = 'Second day'",
+            hub_eid
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_return_cannot_add_a_row_under_another_rfwts_name() {
+    use import::apply;
+
+    let hub_dir = TempDir::new("foreign-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let field_dir = TempDir::new("foreign-field");
+    let (_field, _, mut opened) =
+        stranger_return(&hub, &hub_dir.0, hub_eid, &field_dir.0, "Planted").await;
+
+    // The field copy claims that its new finding belongs to a third RFWT.
+    // Owned by an instance that never sends a package here, the row could
+    // not be changed or removed by any later import.
+    let planted = opened
+        .contents
+        .findings
+        .iter_mut()
+        .find(|f| f.title == "Planted")
+        .expect("the return carries the new finding");
+    planted.origin = "0123456789abcdef0123456789abcdef".into();
+
+    let applied = apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM findings WHERE engagement_id = ? AND title = 'Planted'",
+            hub_eid
+        )
+        .await,
+        0,
+        "a row named as another RFWT's was added"
+    );
+    assert!(
+        applied
+            .changes
+            .warnings
+            .iter()
+            .any(|w| w.contains("another RFWT")),
+        "{:?}",
+        applied.changes.warnings
+    );
+}
+
+#[tokio::test]
+async fn the_pm_still_passes_on_other_peoples_rows() {
+    use import::{apply, import_issue};
+
+    // One pentester's finding reaches the PM, and the PM's next package
+    // carries it, under that pentester's RFWT, to a second field copy.
+    let hub_dir = TempDir::new("relay-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let first_dir = TempDir::new("relay-first");
+    let (_first, _, opened) = stranger_return(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        &first_dir.0,
+        "Found by the first",
+    )
+    .await;
+    apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let second_dir = TempDir::new("relay-second");
+    let second = empty_instance().await;
+    let done = import_issue(
+        &second,
+        &second_dir.0,
+        &open(&issue.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(
+            &second,
+            "SELECT origin_instance FROM findings
+             WHERE engagement_id = ? AND title = 'Found by the first'",
+            done.engagement_id
+        )
+        .await,
+        Some(opened.manifest.signer.instance_id.clone())
+    );
+}
+
+#[tokio::test]
+async fn evidence_and_log_entries_keep_their_asset_links_in_handoff_files() {
+    use crate::backend::assets::{self, Linked};
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("rowlinks-hub");
+    let field_dir = TempDir::new("rowlinks-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let evidence = one(
+        &hub,
+        "SELECT MIN(id) FROM evidence WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let entry = one(
+        &hub,
+        "SELECT MIN(id) FROM oplog_entries WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let dc = assets::add(&hub, hub_eid, &pm(), "host", "DC01", "10.0.0.5", "")
+        .await
+        .unwrap();
+    assets::link_row(&hub, hub_eid, &pm(), Linked::Evidence(evidence), dc)
+        .await
+        .unwrap();
+    assets::link_row(&hub, hub_eid, &pm(), Linked::Oplog(entry), dc)
+        .await
+        .unwrap();
+    // Linking twice changes nothing, and a row of another engagement is not found.
+    assets::link_row(&hub, hub_eid, &pm(), Linked::Oplog(entry), dc)
+        .await
+        .unwrap();
+    assert!(
+        assets::link_row(&hub, hub_eid + 1, &pm(), Linked::Oplog(entry), dc)
+            .await
+            .is_err()
+    );
+
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let opened = open(&issue.file, PASS).unwrap();
+    assert_eq!(opened.contents.assets.evidence_links.len(), 1);
+    assert_eq!(opened.contents.assets.oplog_links.len(), 1);
+
+    let field = empty_instance().await;
+    let eid = import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let links = async |pool: &SqlitePool| {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM evidence_assets WHERE origin_instance IS NOT NULL),
+                    (SELECT COUNT(*) FROM oplog_assets WHERE origin_instance IS NOT NULL)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(links(&field).await, (1, 1), "the PM's links are the PM's");
+    // The field copy shows them, and cannot change what the PM linked.
+    let shown = assets::matches(&field, eid).await.unwrap();
+    assert_eq!(shown.evidence_links.len(), 1);
+    assert_eq!(shown.oplog_links[0].1[0].name, "DC01");
+    let (field_entry, field_asset): (i64, i64) =
+        sqlx::query_as("SELECT oplog_id, asset_id FROM oplog_assets LIMIT 1")
+            .fetch_one(&field)
+            .await
+            .unwrap();
+    assert!(
+        assets::unlink_row(
+            &field,
+            eid,
+            &user(1, "tess"),
+            Linked::Oplog(field_entry),
+            field_asset
+        )
+        .await
+        .is_err()
+    );
+
+    // The PM removes one link; the next file takes it away on the field copy.
+    assets::unlink_row(&hub, hub_eid, &pm(), Linked::Evidence(evidence), dc)
+        .await
+        .unwrap();
+    let next = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&next.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(links(&field).await, (0, 1));
 }

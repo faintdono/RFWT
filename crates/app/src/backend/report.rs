@@ -41,7 +41,7 @@ pub struct Cleanup {
     pub note: String,
 }
 
-/// An asset, with the findings a person linked to it (by id).
+/// An asset, with the findings and evidence a person linked to it (by id).
 #[derive(Serialize)]
 pub struct ExportAsset {
     pub name: String,
@@ -51,6 +51,16 @@ pub struct ExportAsset {
     /// `in`, `out`, `unlisted` or `unknown`, against the scope rules.
     pub scope: String,
     pub findings: Vec<i64>,
+    /// Evidence a person linked to the asset.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<i64>,
+    /// How many log entries a person linked to the asset.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub linked_log_entries: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -94,6 +104,9 @@ pub struct Finding {
     /// MITRE ATT&CK technique ids with their names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attack: Vec<Tag>,
+    /// OWASP categories with their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owasp: Vec<Tag>,
     pub evidence: Vec<Evidence>,
 }
 
@@ -297,6 +310,7 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
             }),
             cwe: super::taxonomy::refs(Kind::Cwe, &tags.cwe),
             attack: super::taxonomy::refs(Kind::Attack, &tags.attack),
+            owasp: super::taxonomy::refs(Kind::Owasp, &tags.owasp),
             evidence: evidence_for(&|f, _| f == Some(fid)),
         });
     }
@@ -371,6 +385,8 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
             notes: a.notes,
             scope: a.scope.key().to_owned(),
             findings: a.findings.iter().map(|f| f.id).collect(),
+            evidence: a.evidence.iter().map(|v| v.id).collect(),
+            linked_log_entries: a.linked_log,
         })
         .collect();
 
@@ -531,7 +547,7 @@ pub fn markdown(export: &Export) -> String {
         if let Some(r) = &f.checklist_ref {
             line(&format!("- **Checklist:** {r}"));
         }
-        for (label, tags) in [("CWE", &f.cwe), ("ATT&CK", &f.attack)] {
+        for (label, tags) in [("CWE", &f.cwe), ("ATT&CK", &f.attack), ("OWASP", &f.owasp)] {
             if !tags.is_empty() {
                 let list: Vec<String> = tags.iter().map(tag_text).collect();
                 line(&format!("- **{label}:** {}", list.join("; ")));
@@ -664,6 +680,85 @@ fn inline(text: &str) -> String {
 /// Text as inline code. A backtick inside would end the code span.
 fn code(text: &str) -> String {
     format!("`{}`", inline(text).replace('`', "'"))
+}
+
+/// The findings in the form SysReptor's `reptor finding` command reads: a JSON
+/// list of `{"status", "data"}` objects, one per finding, with the field
+/// names of SysReptor's predefined finding fields (docs/sysreptor.md).
+///
+/// SysReptor has a summary and a technical description where RFWT has one
+/// description and the evidence, so the description goes to `summary` and the
+/// text evidence, as fenced blocks, to `description`. Screenshots and files
+/// cannot travel in this file; they are named with their SHA-256 so they can
+/// be found and uploaded by hand.
+pub fn sysreptor_json(export: &Export) -> Result<String, AppError> {
+    let findings: Vec<serde_json::Value> = export
+        .findings
+        .iter()
+        .map(|f| {
+            let mut details = String::new();
+            for e in &f.evidence {
+                if !details.is_empty() {
+                    details.push_str("\n\n");
+                }
+                details.push_str(&format!("**{}**\n\n", e.title.trim()));
+                match e.kind.as_str() {
+                    "http" => {
+                        details.push_str(&fenced("http", &e.body));
+                        if !e.body2.trim().is_empty() {
+                            details.push_str("\n\n");
+                            details.push_str(&fenced("http", &e.body2));
+                        }
+                    }
+                    "output" => details.push_str(&fenced("text", &e.body)),
+                    _ => details.push_str(&format!(
+                        "File `{}`, SHA-256 `{}` (not included; add it in SysReptor).",
+                        e.file_name.as_deref().unwrap_or("screenshot"),
+                        e.sha256
+                    )),
+                }
+            }
+            let components: Vec<&str> = f
+                .target
+                .split(['\n', ','])
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let retest_status = match f.fix_status.as_str() {
+                "fixed" => "resolved",
+                "partially_fixed" => "partial",
+                "risk_accepted" => "accepted",
+                _ => "open",
+            };
+            let mut data = serde_json::json!({
+                "title": f.title,
+                "cvss": if f.cvss_vector.is_empty() { "n/a" } else { f.cvss_vector.as_str() },
+                "severity": f.severity.key(),
+                "summary": f.description,
+                "description": details,
+                "impact": f.impact,
+                "recommendation": f.remediation,
+                "references": f.references,
+                "affected_components": components,
+                "retest_notes": f.retest_note,
+                "retest_status": retest_status,
+            });
+            // SysReptor's predefined field is for the 2021 list only.
+            if let Some(tag) = f
+                .owasp
+                .iter()
+                .find(|t| t.id.ends_with(":2021") && t.id.starts_with('A'))
+                && !tag.id.starts_with("API")
+            {
+                data["owasp_top10_2021"] = tag.id.replace(':', "_").into();
+            }
+            serde_json::json!({ "status": "in-progress", "data": data })
+        })
+        .collect();
+    serde_json::to_string_pretty(&findings).map_err(|e| {
+        eprintln!("export error: {e}");
+        AppError::Internal
+    })
 }
 
 /// A short summary for someone who will not read the write-ups: the
@@ -1009,6 +1104,7 @@ mod tests {
                 }),
                 cwe: super::super::taxonomy::refs(Kind::Cwe, &["CWE-79".to_owned()]),
                 attack: vec![],
+                owasp: vec![],
                 evidence: vec![],
             }],
             checklist: vec![],
@@ -1019,6 +1115,15 @@ mod tests {
         };
         let j = json(&export).unwrap();
         assert!(j.contains("\"fix_status\": \"pending_fix\""), "{j}");
+        // The same finding as SysReptor's `reptor finding` reads it.
+        let s: serde_json::Value = serde_json::from_str(&sysreptor_json(&export).unwrap()).unwrap();
+        assert_eq!(s[0]["status"], "in-progress");
+        assert_eq!(s[0]["data"]["title"], "XSS");
+        assert_eq!(s[0]["data"]["cvss"], "n/a");
+        assert_eq!(s[0]["data"]["severity"], "medium");
+        assert_eq!(s[0]["data"]["retest_status"], "open");
+        assert_eq!(s[0]["data"]["affected_components"][0], "app.example.test");
+        assert!(s[0]["data"].get("owasp_top10_2021").is_none());
         let md = markdown(&export);
         assert!(
             md.contains("| # | Finding | Severity | Status | Score |"),
@@ -1062,6 +1167,7 @@ mod tests {
                 assignee: None,
                 cwe: vec![],
                 attack: vec![],
+                owasp: vec![],
                 evidence: vec![Evidence {
                     id: 1,
                     kind: "tool".into(),
@@ -1137,6 +1243,8 @@ mod tests {
                 notes: "SECRET asset notes".into(),
                 scope: "in".into(),
                 findings: vec![1],
+                evidence: vec![],
+                linked_log_entries: 0,
             }],
             rules_of_engagement: None,
         }

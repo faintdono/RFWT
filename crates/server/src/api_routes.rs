@@ -14,7 +14,7 @@ use rfwt_app::{
         files::max_attachment_bytes,
         mcp,
         rest_api::{
-            self, AddAssetInput, AddCleanupInput, AddEvidenceInput, AddOplogInput,
+            self, AddAssetInput, AddCleanupInput, AddEvidenceInput, AddOplogInput, AssetLinkInput,
             CreateFindingInput, UpdateChecklistItemInput, UpdateCleanupInput, UpdateFindingInput,
         },
         tokens::authenticate_bearer,
@@ -33,6 +33,10 @@ pub fn router() -> Router<ServerState> {
         .route("/api/v1/engagements/{id}", get(get_engagement))
         .route("/api/v1/engagements/{id}/export", get(export_json))
         .route("/api/v1/engagements/{id}/report.md", get(export_markdown))
+        .route(
+            "/api/v1/engagements/{id}/sysreptor.json",
+            get(export_sysreptor),
+        )
         .route(
             "/api/v1/engagements/{id}/findings",
             get(list_findings).post(create_finding),
@@ -57,6 +61,10 @@ pub fn router() -> Router<ServerState> {
         .route(
             "/api/v1/engagements/{id}/assets",
             get(list_assets).post(add_asset),
+        )
+        .route(
+            "/api/v1/engagements/{id}/assets/{asset_id}/links",
+            post(link_asset).delete(unlink_asset),
         )
         .route(
             "/api/v1/engagements/{id}/cleanup",
@@ -167,6 +175,35 @@ async fn export_json(
     .await;
     match result {
         Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn export_sysreptor(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::export_engagement_sysreptor(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(body) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                ),
+            ],
+            body,
+        )
+            .into_response(),
         Err(e) => api_error(e),
     }
 }
@@ -660,6 +697,45 @@ async fn add_asset(
     .await;
     match result {
         Ok(asset) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": asset })),
+        Err(e) => api_error(e),
+    }
+}
+
+/// POST links an asset to a finding, a piece of evidence or a log entry;
+/// DELETE with the same body takes the link away.
+async fn link_asset(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, asset_id)): Path<(i64, i64)>,
+    Json(input): Json<AssetLinkInput>,
+) -> Response {
+    asset_link(state, headers, id, asset_id, input, true).await
+}
+
+async fn unlink_asset(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, asset_id)): Path<(i64, i64)>,
+    Json(input): Json<AssetLinkInput>,
+) -> Response {
+    asset_link(state, headers, id, asset_id, input, false).await
+}
+
+async fn asset_link(
+    state: ServerState,
+    headers: HeaderMap,
+    id: i64,
+    asset_id: i64,
+    input: AssetLinkInput,
+    linked: bool,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::set_asset_link(&state.app.pool, &tok, id, asset_id, input, linked).await
+    }
+    .await;
+    match result {
+        Ok(()) => json_ok(StatusCode::OK, json!({ "ok": true })),
         Err(e) => api_error(e),
     }
 }

@@ -45,7 +45,7 @@ pub async fn set_oplog_techniques(
         return Err(AppError::Forbidden.into());
     }
     auth::ensure_local(&state.pool, auth::Owned::Oplog, entry_id).await?;
-    let tags = backend::taxonomy::parse("", &attack)?;
+    let tags = backend::taxonomy::parse("", &attack, "")?;
     backend::taxonomy::set_oplog(&state.pool, id, entry_id, &user, &tags).await?;
     Ok(())
 }

@@ -550,7 +550,7 @@ pub fn FindingsPage() -> impl IntoView {
     let create_gen = RwSignal::new(0_usize);
     // Toolbar state. It filters and orders the rows already loaded; no server calls.
     let query = RwSignal::new(String::new());
-    // CWE or ATT&CK id (or name) of the findings, matched in the browser.
+    // CWE, ATT&CK or OWASP id (or name) of the findings, matched in the browser.
     let tax_filter = RwSignal::new(String::new());
     super::url_filter("tax", move || tax_filter.get(), move |v| tax_filter.set(v));
     let taxonomy = Resource::new(
@@ -872,7 +872,7 @@ pub fn FindingsPage() -> impl IntoView {
                                     prop:value=move || query.get()
                                     on:input=move |ev| query.set(event_target_value(&ev))
                                 />
-                                <super::taxonomy::TaxonomyFilter value=tax_filter label="CWE or ATT&CK id…"/>
+                                <super::taxonomy::TaxonomyFilter value=tax_filter label="CWE, ATT&CK or OWASP id…"/>
                                 <select
                                     class="toolbar-select"
                                     aria-label="Filter by severity"
@@ -2739,6 +2739,11 @@ pub fn FindingPage() -> impl IntoView {
     let saved = move || (update.version().get(), live.tick());
     let tags = super::taxonomy::use_finding_tags(id, fid, saved);
     let assets = super::assets::use_finding_assets(id, fid, saved);
+    // The assets each piece of evidence is linked to, for the evidence blocks.
+    let asset_links = Resource::new(
+        move || (id.get(), live.tick()),
+        |(id, _)| with_id(id, crate::assets_api::get_asset_matches),
+    );
     let assignee = super::live::use_assignee(id, live);
     let checklist = Resource::new(move || id.get(), |id| with_id(id, get_checklist));
     let roe = Resource::new(
@@ -2884,6 +2889,12 @@ pub fn FindingPage() -> impl IntoView {
                 let field = e.managed_by.is_some();
                 let foreign = f.handoff.as_ref().is_some_and(|h| h.foreign);
                 let can_edit = role.can_contribute() && !foreign;
+                let linked = asset_links.await.unwrap_or_default();
+                provide_context(super::assets::EvidenceAssets {
+                    links: linked.evidence_links,
+                    all: linked.all,
+                    editable: role.can_contribute(),
+                });
                 let handoff = f.handoff.clone();
                 // Copies for the form closures below, which take ownership of what they use.
                 let finding_id = f.id;
@@ -3692,6 +3703,29 @@ pub(super) fn EvidenceBlock(
                     }
                 })}
             {body}
+            {use_context::<super::assets::EvidenceAssets>()
+                .filter(|a| !a.all.is_empty())
+                .map(|a| {
+                    let linked = a
+                        .links
+                        .iter()
+                        .find(|(id, _)| *id == ev.id)
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_default();
+                    view! {
+                        <div class="flex flex-wrap items-center gap-2 border-t border-t-rule px-4 py-2 text-sm">
+                            <span class="muted">"Assets"</span>
+                            <super::assets::AssetLinker
+                                engagement=engagement
+                                kind="evidence"
+                                row_id=ev.id
+                                linked=linked
+                                all=a.all
+                                editable=a.editable
+                            />
+                        </div>
+                    }
+                })}
             <super::redaction::RedactionPanel
                 evidence=ev.clone()
                 engagement=engagement
