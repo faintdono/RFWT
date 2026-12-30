@@ -1638,12 +1638,14 @@ impl<'c, 'p> Merge<'c, 'p> {
                     let bytes = pkg.contents.blobs.get(&r.redacted_sha256).ok_or_else(|| {
                         PackageError::format(format!("missing file {}", r.redacted_sha256))
                     })?;
-                    if files::sniff_image(bytes) != Some("image/png")
-                        || !r.body.is_empty()
+                    let boxes = r.image.as_ref().map_or(&[][..], |i| &i.regions[..]);
+                    if !r.body.is_empty()
                         || !r.body2.is_empty()
+                        || !r.spans.is_empty()
+                        || crate::backend::redaction::check_copy(bytes, boxes).is_err()
                     {
                         return Err(PackageError::tampered(
-                            "the redacted copy of a screenshot is not a PNG image",
+                            "the redacted copy of a screenshot is not a PNG image with its boxes inside it",
                         ));
                     }
                     Some(bytes.as_slice())
@@ -1660,15 +1662,29 @@ impl<'c, 'p> Merge<'c, 'p> {
                 Some(i) => serde_json::to_string(&i.regions).map_err(|_| PackageError::Internal)?,
                 None => "[]".to_owned(),
             };
-            let evidence: Option<(i64,)> =
-                sqlx::query_as("SELECT id FROM evidence WHERE uuid = ? AND engagement_id = ?")
-                    .bind(&r.evidence_uuid)
-                    .bind(self.eid)
-                    .fetch_optional(&mut *self.conn)
-                    .await?;
-            let Some((evidence_id,)) = evidence else {
+            let evidence: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, kind FROM evidence WHERE uuid = ? AND engagement_id = ?",
+            )
+            .bind(&r.evidence_uuid)
+            .bind(self.eid)
+            .fetch_optional(&mut *self.conn)
+            .await?;
+            let Some((evidence_id, kind)) = evidence else {
                 continue;
             };
+            // A copy with boxes belongs to a screenshot, redacted text to text
+            // evidence, and nothing to an attached file. Anything else would
+            // swap what is served for that evidence without the pages saying so.
+            let fits = match kind.as_str() {
+                "screenshot" => copy.is_some(),
+                "file" => false,
+                _ => copy.is_none(),
+            };
+            if !fits {
+                return Err(PackageError::tampered(
+                    "a redaction does not fit the kind of its evidence",
+                ));
+            }
             let local = self
                 .local(
                     "SELECT r.id, r.origin_instance FROM evidence_redactions r
@@ -2308,16 +2324,16 @@ impl<'c, 'p> Merge<'c, 'p> {
             }
         }
         // Ids the signer owns that its snapshot no longer has.
-        let sent: BTreeSet<(&str, &str, &str, &str)> = c
+        // In the form the ids are stored in, so one written another way in a
+        // hand-made package is not added and then taken away again.
+        let sent: BTreeSet<(&str, &str, &str, String)> = c
             .taxonomy
             .iter()
             .map(|t| {
-                (
-                    t.parent.as_str(),
-                    t.uuid.as_str(),
-                    t.kind.as_str(),
-                    t.id.as_str(),
-                )
+                let id = crate::taxonomy_data::Kind::from_key(&t.kind)
+                    .and_then(|k| crate::taxonomy_data::canonical(k, &t.id))
+                    .unwrap_or_else(|| t.id.clone());
+                (t.parent.as_str(), t.uuid.as_str(), t.kind.as_str(), id)
             })
             .collect();
         for (parent, select, delete) in [
@@ -2342,7 +2358,7 @@ impl<'c, 'p> Merge<'c, 'p> {
                 .fetch_all(&mut *self.conn)
                 .await?;
             for (id, uuid, kind, ref_id) in rows {
-                if sent.contains(&(parent, uuid.as_str(), kind.as_str(), ref_id.as_str())) {
+                if sent.contains(&(parent, uuid.as_str(), kind.as_str(), ref_id.clone())) {
                     continue;
                 }
                 sqlx::query(delete)
@@ -2372,8 +2388,28 @@ impl<'c, 'p> Merge<'c, 'p> {
     }
 
     /// Every chain entry not held here yet, exactly as signed.
+    /// Activity entries are added under the same rule as rows: a signer adds
+    /// to its own chain, and only the PM's RFWT passes on the chains of
+    /// others. Chains are hash chains, not signed per RFWT, so without this a
+    /// field copy could write entries into another RFWT's history, and that
+    /// RFWT's real packages would then be refused as differing from it.
     async fn activity(&mut self) -> Result<(), PackageError> {
-        for a in &self.pkg.contents.activity {
+        let pkg = self.pkg;
+        for a in &pkg.contents.activity {
+            if !self.may_add(&a.instance_id) {
+                // Entries this RFWT already holds come back in every package
+                // and are not news; one it does not hold is not taken.
+                let held: Option<(i64,)> =
+                    sqlx::query_as("SELECT 1 FROM activity WHERE uuid = ? AND engagement_id = ?")
+                        .bind(&a.uuid)
+                        .bind(self.eid)
+                        .fetch_optional(&mut *self.conn)
+                        .await?;
+                if held.is_none() {
+                    self.warn_foreign();
+                }
+                continue;
+            }
             let done = sqlx::query(
                 "INSERT OR IGNORE INTO activity (uuid, engagement_id, actor, action, summary, at,
                                                  instance_id, lseq, prev_hash, hash)

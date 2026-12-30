@@ -3790,11 +3790,11 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
     assert_ne!(info.redacted_sha256, original_sha);
 
     // The original: the PM and the person who made the copy, nobody else.
-    redaction::allow_original_file(&hub, hub_eid, &pm(), true, shot)
+    redaction::allow_original_file(&hub, hub_eid, &pm(), true, true, shot)
         .await
         .unwrap();
     assert!(matches!(
-        redaction::allow_original_file(&hub, hub_eid, &tess, false, shot).await,
+        redaction::allow_original_file(&hub, hub_eid, &tess, false, true, shot).await,
         Err(AppError::Forbidden)
     ));
     assert_eq!(
@@ -3837,6 +3837,53 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read(field_dir.0.join(&field_name)).unwrap(), copy);
+
+    // A copy with boxes belongs to a screenshot. Pointed at text evidence
+    // (or an attached file) it would swap what is served for that evidence
+    // without the pages saying so: the whole package is refused.
+    let mut wrong = open(&issue.file, PASS).unwrap();
+    let text_evidence = wrong
+        .contents
+        .evidence
+        .iter()
+        .find(|e| !matches!(e.kind.as_str(), "screenshot" | "file"))
+        .expect("the example has text evidence")
+        .uuid
+        .clone();
+    wrong
+        .contents
+        .redactions
+        .iter_mut()
+        .find(|r| r.image.is_some())
+        .unwrap()
+        .evidence_uuid = text_evidence;
+    let other_dir = TempDir::new("imgred-wrong");
+    let other = empty_instance().await;
+    assert!(
+        import_issue(&other, &other_dir.0, &wrong, "tess", true)
+            .await
+            .is_err()
+    );
+    // So is a copy whose boxes lie outside it.
+    let mut outside = open(&issue.file, PASS).unwrap();
+    outside
+        .contents
+        .redactions
+        .iter_mut()
+        .find(|r| r.image.is_some())
+        .unwrap()
+        .image
+        .as_mut()
+        .unwrap()
+        .regions[0]
+        .w = 5_000;
+    let outside_dir = TempDir::new("imgred-outside");
+    let fresh = empty_instance().await;
+    assert!(
+        import_issue(&fresh, &outside_dir.0, &outside, "tess", true)
+            .await
+            .is_err()
+    );
 
     // A package whose copy was taken out does not open.
     let mut without = entries_of(&issue.file);
@@ -3883,4 +3930,64 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
         None
     );
     assert!(!field_dir.0.join(&field_name).exists());
+}
+
+#[tokio::test]
+async fn a_return_cannot_write_into_another_rfwts_history() {
+    use import::apply;
+
+    let hub_dir = TempDir::new("history-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let field_dir = TempDir::new("history-field");
+    let (_field, _, mut opened) =
+        stranger_return(&hub, &hub_dir.0, hub_eid, &field_dir.0, "Real work").await;
+
+    // The field copy adds an entry to a chain that is not its own: here a
+    // made-up RFWT, in practice another pentester's. Stored, the real
+    // packages of that RFWT would be refused for differing from it.
+    let other = "0123456789abcdef0123456789abcdef";
+    let own = opened
+        .contents
+        .activity
+        .iter()
+        .find(|a| a.instance_id == opened.manifest.signer.instance_id)
+        .expect("the field copy has history of its own")
+        .clone();
+    let mut forged = own.clone();
+    forged.uuid = "99999999-9999-4999-8999-999999999999".into();
+    forged.instance_id = other.into();
+    forged.lseq = 1;
+    forged.summary = "Something the other pentester never did".into();
+    opened.contents.activity.push(forged);
+
+    let applied = apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    let (planted,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ? AND instance_id = ?")
+            .bind(hub_eid)
+            .bind(other)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert_eq!(
+        planted, 0,
+        "an entry was written into another RFWT's history"
+    );
+    assert!(
+        applied
+            .changes
+            .warnings
+            .iter()
+            .any(|w| w.contains("another RFWT")),
+        "{:?}",
+        applied.changes.warnings
+    );
+    // Its own history still arrives.
+    let (arrived,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ? AND uuid = ?")
+            .bind(hub_eid)
+            .bind(&own.uuid)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert_eq!(arrived, 1);
 }

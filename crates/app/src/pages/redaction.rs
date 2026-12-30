@@ -489,15 +489,18 @@ fn ImageRedaction(
     let on_up = move |_: leptos::ev::PointerEvent| {
         if let Some((x0, y0, x1, y1)) = drag.get_untracked() {
             drag.set(None);
-            let (left, top) = (x0.min(x1), y0.min(y1));
-            let (w, h) = ((x0 - x1).abs(), (y0 - y1).abs());
+            // Corners are rounded, then the size taken between them, so a
+            // box never reaches a pixel past the image.
+            let (left, top) = (x0.min(x1).round(), y0.min(y1).round());
+            let (right, bottom) = (x0.max(x1).round(), y0.max(y1).round());
+            let (w, h) = (right - left, bottom - top);
             if w >= MIN_BOX && h >= MIN_BOX {
                 boxes.update(|b| {
                     b.push(Region {
-                        x: left.round() as u32,
-                        y: top.round() as u32,
-                        w: w.round() as u32,
-                        h: h.round() as u32,
+                        x: left as u32,
+                        y: top as u32,
+                        w: w as u32,
+                        h: h as u32,
                     })
                 });
             }
@@ -586,7 +589,7 @@ fn ImageRedaction(
                     </div>
                     <Modal open=open title="Redact screenshot" xl=true>
                         <p class=HELP_TEXT>
-                            "Drag over what must not be seen. The boxes are painted onto a copy of the image; the original and its hash stay as they are. Everyone sees the copy; a PM can still open the original, and that is logged."
+                            "Drag over what must not be seen. The boxes are painted onto a copy of the image; the original and its hash stay as they are. On this RFWT everyone is shown the copy; a PM can still open the original, and that is logged. A handoff file carries both, so someone who works from one has the original in their own copy."
                         </p>
                         {redacted.then(|| view! {
                             <p class=format!("muted {HELP_TEXT}")>

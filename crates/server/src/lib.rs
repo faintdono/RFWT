@@ -1532,7 +1532,7 @@ async fn serve_file(
     let user = user_from_headers(&app.pool, headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let (engagement_id, file_name, mime, original): (
+    let (engagement_id, file_name, mime, mut original): (
         i64,
         Option<String>,
         Option<String>,
@@ -1551,11 +1551,20 @@ async fn serve_file(
     // A screenshot with a redacted copy is sent as that copy to everyone.
     // The original goes only to who may see it, on request.
     if want_original {
-        redaction::allow_original_file(&app.pool, engagement_id, &user, role.can_manage(), id)
-            .await?;
+        redaction::allow_original_file(
+            &app.pool,
+            engagement_id,
+            &user,
+            role.can_manage(),
+            role.can_contribute(),
+            id,
+        )
+        .await?;
     } else if let Some((copy, copy_mime)) = redaction::shown_file(&app.pool, id).await? {
         file_name = copy;
         mime = copy_mime;
+        // Saved under a name that says what it is, and with the right ending.
+        original = original.map(|name| format!("{name}.redacted.png"));
     }
     let (mime, disposition) = safe_type(mime, disposition);
     if disposition == Disposition::Download {
