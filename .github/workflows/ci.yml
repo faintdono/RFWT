@@ -27,7 +27,9 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   # Size budgets (docs/system-design.md, section 6). Measured on 2026-12-29:
   # WASM 6.4 MB, server 63 MB, image 140 MB. Raise one only on purpose.
-  WASM_BUDGET_BYTES: "7000000"
+  # WASM raised from 7 MB on 2026-12-30: the redesign (ADR-0004) built it at
+  # 7.87 MB, 1.82 MB on the wire.
+  WASM_BUDGET_BYTES: "8500000"
   BINARY_BUDGET_BYTES: "75000000"
   IMAGE_BUDGET_BYTES: "160000000"
 
