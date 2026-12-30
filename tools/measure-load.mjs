@@ -60,4 +60,6 @@ for (const path of PATHS) for (const rate of [1, 4]) for (const cold of [true, f
   const r = await load(path, cold, rate);
   console.log([path, cold ? 'cold' : 'warm', rate + 'x', r.paint, r.wasmBytes, r.wasmFetched, r.wasmReady, r.longEnd, r.longTotal, r.script, r.task].join(' | '));
 }
-ws.close(); child.kill(); rmSync(profile, { recursive: true, force: true });
+ws.close(); child.kill();
+// Chrome may still be writing its profile for a moment; leaving it behind is harmless.
+try { rmSync(profile, { recursive: true, force: true }); } catch {}

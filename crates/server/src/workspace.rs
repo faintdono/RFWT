@@ -394,7 +394,7 @@ pub async fn wipe_blockers(
         .into_iter()
         .map(|(name, _)| {
             format!(
-                "\"{name}\" has no final return yet. Make one (Team page, \"Final return\") \
+                "\"{name}\" has no final return yet. Make one (Handoff page, \"Final return\") \
                  and check that the PM imported it."
             )
         })

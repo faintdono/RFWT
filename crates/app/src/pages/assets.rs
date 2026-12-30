@@ -411,7 +411,7 @@ fn AssetRow(
                     <div class=LINE>
                         // Open, the form takes the whole row and Delete moves under it.
                         <details class="open:w-full">
-                            <summary class="btn small inline-block cursor-pointer" aria-label=edit_label>"Edit"</summary>
+                            <summary class="btn cursor-pointer list-none [&::-webkit-details-marker]:hidden" aria-label=edit_label>"Edit"</summary>
                             <ActionForm action=update>
                                 <input type="hidden" name="id" value=engagement/>
                                 <input type="hidden" name="asset_id" value=asset_id/>
@@ -528,6 +528,7 @@ pub(super) fn FindingAssetsPanel(
                             <ActionForm action=link attr:class=LINE>
                                 <input type="hidden" name="id" value=engagement/>
                                 <input type="hidden" name="finding_id" value=finding/>
+                                <div class="field min-w-0 flex-1">
                                 <label class="sr-only" for="link-asset">"Asset to link"</label>
                                 <select id="link-asset" name="asset_id">
                                     {a
@@ -536,7 +537,8 @@ pub(super) fn FindingAssetsPanel(
                                         .map(|x| view! { <option value=x.id>{x.name.clone()}</option> })
                                         .collect_view()}
                                 </select>
-                                <button class="btn small" type="submit" disabled=move || link.pending().get()>
+                                </div>
+                                <button class="btn" type="submit" disabled=move || link.pending().get()>
                                     "Link asset"
                                 </button>
                             </ActionForm>

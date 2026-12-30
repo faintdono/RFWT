@@ -94,7 +94,7 @@ pub async fn store_screenshot(
         pool,
         files_dir,
         engagement_id,
-        owner,
+        Some(owner),
         user_id,
         title,
         original_name,
@@ -122,22 +122,12 @@ pub async fn store_upload(
     if bytes.is_empty() {
         return Err(AppError::invalid("Choose a file to upload."));
     }
-    let max = max_attachment_bytes();
-    if bytes.len() > max {
-        return Err(AppError::invalid(format!(
-            "File is larger than {} MB.",
-            max / (1024 * 1024)
-        )));
-    }
-    let (kind, mime) = match sniff_image(bytes) {
-        Some(mime) if bytes.len() <= MAX_UPLOAD_BYTES => (EvidenceKind::Screenshot, mime),
-        _ => (EvidenceKind::File, "application/octet-stream"),
-    };
+    let (kind, mime) = upload_kind(bytes)?;
     let saved = store(
         pool,
         files_dir,
         engagement_id,
-        owner,
+        Some(owner),
         user_id,
         title,
         original_name,
@@ -149,12 +139,61 @@ pub async fn store_upload(
     Ok((kind, saved))
 }
 
+/// [`store_upload`] with no owner: the file waits in the engagement's
+/// Unsorted list until someone attaches it to a finding. Same limits and type
+/// rules. A file already on the engagement is left where it is (`reused`).
+/// The caller must already have authorized the user for the engagement.
+pub async fn store_unsorted(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    user_id: i64,
+    title: &str,
+    original_name: &str,
+    bytes: &[u8],
+) -> Result<(EvidenceKind, evidence::Saved), AppError> {
+    if bytes.is_empty() {
+        return Err(AppError::invalid("Choose a file to upload."));
+    }
+    let (kind, mime) = upload_kind(bytes)?;
+    let saved = store(
+        pool,
+        files_dir,
+        engagement_id,
+        None,
+        user_id,
+        title,
+        original_name,
+        bytes,
+        kind,
+        mime,
+    )
+    .await?;
+    Ok((kind, saved))
+}
+
+/// The size limit and the kind of any uploaded file: an image within the
+/// screenshot limit is a screenshot, everything else a plain file.
+fn upload_kind(bytes: &[u8]) -> Result<(EvidenceKind, &'static str), AppError> {
+    let max = max_attachment_bytes();
+    if bytes.len() > max {
+        return Err(AppError::invalid(format!(
+            "File is larger than {} MB.",
+            max / (1024 * 1024)
+        )));
+    }
+    Ok(match sniff_image(bytes) {
+        Some(mime) if bytes.len() <= MAX_UPLOAD_BYTES => (EvidenceKind::Screenshot, mime),
+        _ => (EvidenceKind::File, "application/octet-stream"),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn store(
     pool: &SqlitePool,
     files_dir: &Path,
     engagement_id: i64,
-    owner: EvidenceOwner,
+    owner: Option<EvidenceOwner>,
     user_id: i64,
     title: &str,
     original_name: &str,
@@ -166,7 +205,9 @@ async fn store(
 
     let digest = sha256_hex(bytes);
     if let Some((id, created_at)) = evidence::find_same(pool, engagement_id, kind, &digest).await? {
-        evidence::link(pool, id, owner, user_id).await?;
+        if let Some(owner) = owner {
+            evidence::link(pool, id, owner, user_id).await?;
+        }
         return Ok(evidence::Saved {
             id,
             sha256: digest,

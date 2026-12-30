@@ -528,7 +528,7 @@ async fn closed_engagement_is_read_only_over_http() {
 }
 
 /// A PM on a shared server can hand an engagement to a pentester who works
-/// offline: the Team page form downloads a signed, encrypted issue package.
+/// offline: the Handoff page form downloads a signed, encrypted issue package.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn server_issues_packages_for_offline_pentesters() {
@@ -1775,10 +1775,10 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
             .unwrap()
     };
 
-    // The Team page offers tess a handoff with a generated code.
+    // The Handoff page offers tess a handoff with a generated code.
     let page = send(
         &hub,
-        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
     )
     .await;
     let html = body_string(page).await;
@@ -1870,7 +1870,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     let page = send(
         &field,
         get(
-            &format!("/engagements/{field_engagement}/members"),
+            &format!("/engagements/{field_engagement}/handoff"),
             Some(&tess),
         ),
     )
@@ -1935,7 +1935,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     // one click from the overview.
     let page = send(
         &hub,
-        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
     )
     .await;
     let html = body_string(page).await;
@@ -1971,7 +1971,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     // 5. PM: an update for tess, with nothing to type on either side.
     let page = send(
         &hub,
-        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
     )
     .await;
     assert!(body_string(page).await.contains("Download update for them"));
@@ -2004,7 +2004,7 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
     let page = send(
         &field,
         get(
-            &format!("/engagements/{field_engagement}/members"),
+            &format!("/engagements/{field_engagement}/handoff"),
             Some(&tess),
         ),
     )
@@ -2022,4 +2022,1443 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         StatusCode::OK,
         "a daily return from a locked copy"
     );
+}
+
+// Engagement menu and Handoff page ---------------------------------------
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn the_menu_counts_what_waits_and_handoff_has_its_own_page() {
+    use rfwt_app::attention_api::AttentionCounts;
+
+    let _serial = serial();
+    let dir = TempDir::new("attention");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let pm = sign_in(&router).await;
+    // Vera reads the engagement; Olga is not on it. Both sign in with the
+    // administrator's password.
+    for (name, member) in [("vera", true), ("olga", false)] {
+        sqlx::query(
+            "INSERT INTO users (username, display_name, password_hash)
+             SELECT ?, ?, password_hash FROM users WHERE username = ?",
+        )
+        .bind(name)
+        .bind(name)
+        .bind(ADMIN)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if member {
+            sqlx::query(
+                "INSERT INTO members (engagement_id, user_id, role)
+                 SELECT ?, id, 'viewer' FROM users WHERE username = ?",
+            )
+            .bind(engagement)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    let vera = sign_in_as(&router, "vera").await;
+    let olga = sign_in_as(&router, "olga").await;
+    let counts = |cookie: Option<String>, id: i64| {
+        let mut request = Request::post(AttentionCounts::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let request = request.body(Body::from(format!("id={id}"))).unwrap();
+        let router = router.clone();
+        async move { router.oneshot(request).await.unwrap() }
+    };
+    let json = |r: Response<Body>| async {
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_str::<serde_json::Value>(&body_string(r).await).unwrap()
+    };
+
+    // Nothing waits on a fresh engagement, and the menu shows no count.
+    let none = json(counts(Some(pm.clone()), engagement).await).await;
+    assert_eq!(
+        none,
+        serde_json::json!({"findings": 0, "unsorted": 0, "handoff": 0})
+    );
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("Offline handoff") && html.contains("Import a return"));
+    assert!(!html.contains(" waiting<"), "no count while nothing waits");
+    // The menu has the four areas, with the pages that are being built.
+    for area in ["Work", "Context", "Deliver", "Record"] {
+        assert!(html.contains(&format!(">{area}<")), "{area}");
+    }
+    for entry in [
+        "findings",
+        "unsorted",
+        "checklist",
+        "oplog",
+        "scope",
+        "assets",
+        "members",
+        "handoff",
+        "checks",
+        "export",
+        "cleanup",
+        "activity",
+        "timeline",
+    ] {
+        assert!(
+            html.contains(&format!("href=\"/engagements/{engagement}/{entry}\"")),
+            "{entry}"
+        );
+    }
+
+    // A finding came back from a field copy, and one piece of evidence has
+    // no finding or checklist item.
+    sqlx::query("UPDATE engagements SET handoff_state = 'issued' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, created_by, origin_instance)
+         SELECT ?, 'Came back from the field', 'high', id, 'peer' FROM users WHERE username = ?",
+    )
+    .bind(engagement)
+    .bind(ADMIN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence (engagement_id, kind, title, sha256, created_by)
+         SELECT ?, 'output', 'loose', 'x', id FROM users WHERE username = ?",
+    )
+    .bind(engagement)
+    .bind(ADMIN)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let some = json(counts(Some(pm.clone()), engagement).await).await;
+    assert_eq!(
+        some,
+        serde_json::json!({"findings": 1, "unsorted": 1, "handoff": 1})
+    );
+    // The count beside Handoff is the length of the list on its page.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("Waiting for your review (1)"));
+    assert_eq!(html.matches(", 1 waiting<").count(), 3, "{html}");
+
+    // The Team page no longer holds the handoff box; it links to the page.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/members"), Some(&pm)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(!html.contains("Offline handoff"));
+    assert!(html.contains("Handoff page<"));
+
+    // A viewer has nothing waiting, sees no handoff forms and no link.
+    let viewer = json(counts(Some(vera.clone()), engagement).await).await;
+    assert_eq!(
+        viewer,
+        serde_json::json!({"findings": 0, "unsorted": 0, "handoff": 0})
+    );
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&vera)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("Only a PM hands this engagement off"));
+    assert!(!html.contains("Offline handoff") && !html.contains("id=\"import-file\""));
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/members"), Some(&vera)),
+    )
+    .await;
+    assert!(!body_string(page).await.contains("Handoff page<"));
+
+    // Membership decides: no session, not a member, no such engagement.
+    assert_ne!(counts(None, engagement).await.status(), StatusCode::OK);
+    let outsider = counts(Some(olga.clone()), engagement).await;
+    assert_eq!(outsider.status(), StatusCode::NOT_FOUND);
+    assert!(!body_string(outsider).await.contains("findings"));
+    assert_eq!(
+        counts(Some(pm.clone()), 9_999).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/handoff"), Some(&olga)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::NOT_FOUND);
+}
+
+/// The summary and the defenders' list: members download them, nobody else
+/// does, each download is logged, and neither carries write-ups or notes.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn exports_for_an_audience_are_for_members_and_leave_internals_out() {
+    let _serial = serial();
+    let dir = TempDir::new("audience");
+    let (router, pool, engagement) = start(dir.path()).await;
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = ?")
+        .bind(ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, target, description, review_note,
+                               created_by)
+         VALUES (?, 'Zzfinding title', 'critical', 'zztarget.example.test',
+                 'zzinternal description', 'zzinternal review', ?)",
+    )
+    .bind(engagement)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oplog_entries (engagement_id, at, operator, source, destination, tool,
+                                    command, output, note)
+         VALUES (?, '2026-02-03T04:05:06Z', 'zzoperator', '10.9.8.7', 'zzdest.example.test',
+                 'zztool', '=zzcommand --run', 'zzinternal output', 'zzinternal note')",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    const PATHS: [&str; 3] = ["summary.md", "defenders.md", "defenders.csv"];
+    for path in PATHS {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), None),
+        )
+        .await;
+        assert_eq!(
+            r.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} without a session"
+        );
+    }
+    let cookie = sign_in(&router).await;
+    for path in PATHS {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{other}/{path}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path} for a non-member");
+        assert!(!body_string(r).await.contains("Other"));
+    }
+
+    let fetch = async |path: &str, content_type: &str| -> String {
+        let r = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        let h = r.headers();
+        assert_eq!(h[header::CONTENT_TYPE], content_type, "{path}");
+        assert_eq!(h[header::CACHE_CONTROL], "private, no-store", "{path}");
+        assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{path}");
+        let disposition = h[header::CONTENT_DISPOSITION].to_str().unwrap();
+        assert!(disposition.starts_with("attachment"), "{disposition}");
+        assert!(
+            disposition.contains(path.rsplit('.').next().unwrap()),
+            "{disposition}"
+        );
+        body_string(r).await
+    };
+
+    let summary = fetch("summary.md", "text/markdown; charset=utf-8").await;
+    assert!(summary.contains("summary of findings"), "{summary}");
+    assert!(summary.contains(" in total."), "{summary}");
+    assert!(summary.contains("| Risk accepted | 0 |"), "{summary}");
+    assert!(
+        summary.contains("| Critical | Zzfinding title | `zztarget.example.test` | Pending fix |"),
+        "{summary}"
+    );
+    assert!(!summary.contains("zzinternal"), "{summary}");
+    assert!(!summary.contains("zzcommand"), "{summary}");
+
+    let defenders = fetch("defenders.md", "text/markdown; charset=utf-8").await;
+    assert!(
+        defenders.contains(
+            "| 2026-02-03T04:05:06Z | 10.9.8.7 | zzdest.example.test | zztool | `=zzcommand --run` |"
+        ),
+        "{defenders}"
+    );
+    assert!(
+        defenders.contains("| `zztarget.example.test` | Finding target |"),
+        "{defenders}"
+    );
+    assert!(
+        defenders.contains("| `zzdest.example.test` | Operation log |"),
+        "{defenders}"
+    );
+
+    let csv = fetch("defenders.csv", "text/csv; charset=utf-8").await;
+    assert!(
+        csv.starts_with("\u{feff}Record,Time (UTC),Source,Destination,Tool,Command,Known from\r\n"),
+        "{csv}"
+    );
+    // A command that starts like a formula is kept as text.
+    assert!(
+        csv.contains(
+            "Action,2026-02-03T04:05:06Z,10.9.8.7,zzdest.example.test,zztool,'=zzcommand --run,Operation log\r\n"
+        ),
+        "{csv}"
+    );
+    assert!(
+        csv.contains("Target,,,zztarget.example.test,,,Finding target\r\n"),
+        "{csv}"
+    );
+
+    for text in [&defenders, &csv] {
+        for internal in [
+            "zzinternal",
+            "zzoperator",
+            "Zzfinding title",
+            "password_hash",
+            "argon2",
+        ] {
+            assert!(!text.contains(internal), "{internal} in:\n{text}");
+        }
+    }
+
+    // Each download is in the activity log; the refused ones are not.
+    let logged: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, summary FROM activity WHERE engagement_id = ? AND action LIKE 'export.%'
+         ORDER BY id",
+    )
+    .bind(engagement)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = logged.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["export.summary", "export.defenders", "export.defenders"]
+    );
+    assert!(logged[2].1.contains("CSV"), "{}", logged[2].1);
+    let (elsewhere,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ?")
+            .bind(other)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(elsewhere, 0);
+}
+
+/// Help is served from the binary to anyone signed in, and the Export page
+/// offers every export to members.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn help_and_the_export_page_render() {
+    let _serial = serial();
+    let dir = TempDir::new("help");
+    let (router, _pool, engagement) = start(dir.path()).await;
+
+    let anonymous = send(&router, get("/help", None)).await;
+    assert!(
+        !body_string(anonymous).await.contains("The working loop"),
+        "help is for signed-in users"
+    );
+
+    let cookie = sign_in(&router).await;
+    let help = send(&router, get("/help", Some(&cookie))).await;
+    assert_eq!(help.status(), StatusCode::OK);
+    let html = body_string(help).await;
+    for id in [
+        "start", "loop", "menu", "capture", "handoff", "keys", "roles",
+    ] {
+        assert!(html.contains(&format!("id=\"{id}\"")), "section {id}");
+        assert!(
+            html.contains(&format!("href=\"#{id}\"")),
+            "contents link to {id}"
+        );
+    }
+    for text in [
+        "The working loop",
+        "Handing off without a shared server",
+        "Include every file",
+        "Go to Unsorted",
+    ] {
+        assert!(html.contains(text), "{text}");
+    }
+    // The account block links to it from every page.
+    assert!(html.contains("href=\"/help\""));
+
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/export"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for path in [
+        "report.md",
+        "export.json",
+        "summary.md",
+        "defenders.md",
+        "defenders.csv",
+    ] {
+        assert!(
+            html.contains(&format!("href=\"/engagements/{engagement}/{path}\"")),
+            "{path}"
+        );
+    }
+    assert!(
+        html.contains("For the client&#x27;s defenders")
+            || html.contains("For the client's defenders")
+    );
+}
+
+// Finding preview and the sections of the finding page -------------------
+
+/// Calls the preview server function the way the browser does.
+async fn finding_preview(
+    router: &Router,
+    cookie: Option<&str>,
+    engagement: i64,
+    finding: i64,
+) -> (StatusCode, String) {
+    let mut request = Request::post(rfwt_app::finding_preview_api::GetFindingPreview::PATH)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ACCEPT, "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = send(
+        router,
+        request
+            .body(Body::from(format!("id={engagement}&finding_id={finding}")))
+            .unwrap(),
+    )
+    .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The preview beside the findings list is read by members only, and only
+/// for a finding of the engagement it is asked on.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn finding_preview_needs_membership_and_the_right_engagement() {
+    let _serial = serial();
+    let dir = TempDir::new("preview");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (admin_id,): (i64,) = sqlx::query_as("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // A finding with a long description and one piece of text evidence that
+    // has a redacted copy.
+    let long = format!("zzfirst line\n{}zzlast line", "filler line\n".repeat(200));
+    let (own,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, target, description, created_by)
+         VALUES (?, 'zzpreview-own', 'high', 'host.example', ?, ?) RETURNING id",
+    )
+    .bind(engagement)
+    .bind(&long)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (evidence,): (i64,) = sqlx::query_as(
+        "INSERT INTO evidence (engagement_id, kind, title, body, body2, sha256, created_by)
+         VALUES (?, 'output', 'zzevidence', 'password=zzsecret', '', 'aa', ?) RETURNING id",
+    )
+    .bind(engagement)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence_links (evidence_id, finding_id, created_by) VALUES (?, ?, ?)",
+    )
+    .bind(evidence)
+    .bind(own)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO evidence_redactions
+             (evidence_id, body, body2, original_sha256, redacted_sha256, spans, created_by)
+         VALUES (?, 'password=[redacted]', '', 'aa', 'bb', '[]', ?)",
+    )
+    .bind(evidence)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (foreign,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'zzpreview-other', 'high', ?) RETURNING id",
+    )
+    .bind(other)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Not signed in: nothing.
+    let (status, text) = finding_preview(&router, None, engagement, own).await;
+    assert!(!status.is_success(), "{status}");
+    assert!(!text.contains("zzpreview-own"), "{text}");
+
+    let cookie = sign_in(&router).await;
+    let (status, text) = finding_preview(&router, Some(&cookie), engagement, own).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let preview: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(preview["title"], "zzpreview-own");
+    assert_eq!(preview["target"], "host.example");
+    assert_eq!(preview["evidence_count"], 1);
+    // Only the first lines of the description are sent.
+    assert!(text.contains("zzfirst line") && !text.contains("zzlast line"));
+    assert_eq!(preview["description_cut"], true);
+    // The evidence text is the redacted copy.
+    assert_eq!(preview["first_evidence"]["text"], "password=[redacted]");
+    assert!(!text.contains("zzsecret"), "{text}");
+
+    // A finding of another engagement is not found, whichever engagement is
+    // named: the one the user is on, or the one the finding is on.
+    for e in [engagement, other] {
+        let (status, text) = finding_preview(&router, Some(&cookie), e, foreign).await;
+        assert!(!status.is_success(), "{status}");
+        assert!(!text.contains("zzpreview-other"), "{text}");
+    }
+
+    // The list page opened with `?preview=` arrives with the preview in it,
+    // and without it has no preview pane.
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/findings?preview={own}"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(
+        html.contains(r#"aria-label="Finding preview""#),
+        "preview pane"
+    );
+    assert!(html.contains("Open finding") && html.contains("password=[redacted]"));
+    assert!(!html.contains("zzsecret") && !html.contains("zzlast line"));
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/findings"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("zzpreview-own"));
+    assert!(!html.contains(r#"aria-label="Finding preview""#));
+}
+
+/// The opening tag that carries `attribute`, whatever order its attributes
+/// are written in.
+fn opening_tag<'a>(html: &'a str, attribute: &str) -> &'a str {
+    let at = html
+        .find(attribute)
+        .unwrap_or_else(|| panic!("no element with {attribute}"));
+    let start = html[..at].rfind('<').unwrap();
+    let end = at + html[at..].find('>').unwrap();
+    &html[start..=end]
+}
+
+/// The finding page has four sections; the address says which one shows, and
+/// every section is in the page whichever one that is.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn every_section_of_the_finding_page_renders() {
+    let _serial = serial();
+    let dir = TempDir::new("sections");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    let (finding, title): (i64, String) = sqlx::query_as(
+        "SELECT f.id, f.title FROM findings f
+         WHERE f.engagement_id = ? AND EXISTS (SELECT 1 FROM evidence_links l WHERE l.finding_id = f.id)
+         ORDER BY f.id LIMIT 1",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let sections = ["writeup", "evidence", "review", "history"];
+    let page = format!("/engagements/{engagement}/findings/{finding}");
+    for (address, shown) in [
+        (page.clone(), "writeup"),
+        (format!("{page}?tab=writeup"), "writeup"),
+        (format!("{page}?tab=evidence"), "evidence"),
+        (format!("{page}?tab=review"), "review"),
+        (format!("{page}?tab=history"), "history"),
+        // An unknown section is the write-up; back from an upload it is the evidence.
+        (format!("{page}?tab=nonsense"), "writeup"),
+        (format!("{page}?upload=ok"), "evidence"),
+    ] {
+        let response = send(&router, get(&address, Some(&cookie))).await;
+        assert_eq!(response.status(), StatusCode::OK, "{address}");
+        let html = body_string(response).await;
+        assert!(html.contains(&title), "{address}: title");
+        assert!(
+            html.contains(r#"aria-label="Finding sections""#),
+            "{address}: section bar"
+        );
+        for section in sections {
+            let tag = opening_tag(&html, &format!(r#"id="section-{section}""#));
+            assert_eq!(
+                tag.contains(" hidden"),
+                section != shown,
+                "{address}: {section} is {tag}"
+            );
+        }
+        // The links of the bar, and what each section holds.
+        for href in [
+            format!(r#"href="{page}""#),
+            format!(r#"href="{page}?tab=evidence""#),
+            format!(r#"href="{page}?tab=review""#),
+            format!(r#"href="{page}?tab=history""#),
+        ] {
+            assert!(html.contains(&href), "{address}: {href}");
+        }
+        for text in [
+            "Description",
+            "Risk score",
+            "Add evidence",
+            "Save fix status",
+            "Reported by",
+            "Delete finding",
+        ] {
+            assert!(html.contains(text), "{address}: {text}");
+        }
+    }
+}
+
+/// `POST /capture`, the capture box's file upload: contributors only, the
+/// same limits and type rules as `/upload`, and with no finding the file
+/// waits in Unsorted, an evidence row with no link.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn captured_files_land_unsorted_for_contributors_only() {
+    use rfwt_app::backend::{auth::hash_password, files::max_attachment_bytes};
+
+    let _serial = serial();
+    let dir = TempDir::new("capture");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let admin = sign_in(&router).await;
+    let capture = |cookie: Option<&str>, fields: &[(&str, &str)], file: &[u8]| {
+        let (content_type, body) = multipart(fields, file);
+        let mut request = Request::post("/capture").header(header::CONTENT_TYPE, content_type);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::from(body)).unwrap()
+    };
+    let eid = engagement.to_string();
+    let count = async |sql: &'static str| -> i64 {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .0
+    };
+    let seeded = count("SELECT COUNT(*) FROM evidence").await;
+
+    // Signed out: refused, nothing stored.
+    let anonymous = send(&router, capture(None, &[("id", &eid)], &png())).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    // No finding: the file lands unsorted, titled after the file.
+    let r = send(
+        &router,
+        capture(Some(&admin), &[("id", &eid), ("title", "")], &png()),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let saved: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(saved["kind"], "screenshot");
+    assert_eq!(saved["reused"], false);
+    assert_eq!(saved["place"], "Unsorted");
+    let evidence = saved["evidence_id"].as_i64().unwrap();
+    let (title, kind, mime, links): (String, String, String, i64) = sqlx::query_as(
+        "SELECT title, kind, mime,
+                (SELECT COUNT(*) FROM evidence_links l WHERE l.evidence_id = v.id)
+         FROM evidence v WHERE id = ? AND engagement_id = ?",
+    )
+    .bind(evidence)
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (title.as_str(), kind.as_str(), mime.as_str(), links),
+        ("shot.png", "screenshot", "image/png", 0)
+    );
+    let file = send(&router, get(&format!("/files/{evidence}"), Some(&admin))).await;
+    assert_eq!(file.status(), StatusCode::OK);
+    assert_eq!(body_bytes(file).await, png());
+    let (logged,): (String,) = sqlx::query_as(
+        "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'evidence.added'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        logged.starts_with("Captured Screenshot evidence \"shot.png\" on the Unsorted list"),
+        "{logged}"
+    );
+    // The Unsorted page lists it.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/unsorted"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    assert!(html.contains("shot.png"), "the item is listed");
+    assert!(html.contains("Attach to a finding\u{2026}"));
+
+    // The same file again is not stored twice.
+    let r = send(
+        &router,
+        capture(Some(&admin), &[("id", &eid), ("title", "Again")], &png()),
+    )
+    .await;
+    let again: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(again["reused"], true);
+    assert_eq!(again["evidence_id"], evidence);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, seeded + 1);
+
+    // Markup is never an image: stored as a file, only offered as a download.
+    let r = send(
+        &router,
+        capture(
+            Some(&admin),
+            &[("id", &eid), ("title", "Page")],
+            b"<html><script>alert(1)</script>",
+        ),
+    )
+    .await;
+    let page: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(page["kind"], "file");
+    let shown = send(
+        &router,
+        get(&format!("/files/{}", page["evidence_id"]), Some(&admin)),
+    )
+    .await;
+    assert_eq!(
+        shown.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert!(
+        shown.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+
+    // With a finding of this engagement it is attached at once.
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut other_png = png();
+    other_png.extend_from_slice(b"on a finding");
+    let r = send(
+        &router,
+        capture(
+            Some(&admin),
+            &[
+                ("id", &eid),
+                ("title", "On a finding"),
+                ("finding_id", &finding.to_string()),
+            ],
+            &other_png,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let attached: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(attached["place"]["Finding"]["id"], finding);
+    let (links,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM evidence_links WHERE evidence_id = ? AND finding_id = ?",
+    )
+    .bind(attached["evidence_id"].as_i64().unwrap())
+    .bind(finding)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(links, 1);
+    let stored = count("SELECT COUNT(*) FROM evidence").await;
+
+    // Ids from the client are never trusted: a finding of another engagement,
+    // or an engagement the user is not on, is not found.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'K', '2026-01-01', '2026-01-02', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (foreign_finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Elsewhere', 'low', 1) RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut third = png();
+    third.extend_from_slice(b"third");
+    for fields in [
+        vec![
+            ("id", eid.clone()),
+            ("finding_id", foreign_finding.to_string()),
+        ],
+        vec![("id", other.to_string())],
+        vec![
+            ("id", other.to_string()),
+            ("finding_id", foreign_finding.to_string()),
+        ],
+    ] {
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let r = send(&router, capture(Some(&admin), &fields, &third)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{fields:?}");
+    }
+    // Malformed requests.
+    for fields in [
+        vec![("title", "No engagement")],
+        vec![("id", eid.as_str()), ("finding_id", "1 OR 1=1")],
+    ] {
+        let r = send(&router, capture(Some(&admin), &fields, &third)).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{fields:?}");
+    }
+    let empty = send(&router, capture(Some(&admin), &[("id", &eid)], b"")).await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(empty).await.contains("Choose a file"));
+
+    // Limits: an image over the screenshot limit is kept as a plain file,
+    // and a body over the attachment limit is refused.
+    let mut big_image = png();
+    big_image.resize(10 * 1024 * 1024 + 1, 0);
+    let r = send(&router, capture(Some(&admin), &[("id", &eid)], &big_image)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let big: serde_json::Value = serde_json::from_str(&body_string(r).await).unwrap();
+    assert_eq!(big["kind"], "file");
+    drop(big_image);
+    let too_big = vec![0u8; max_attachment_bytes() + 128 * 1024];
+    let r = send(&router, capture(Some(&admin), &[("id", &eid)], &too_big)).await;
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    drop(too_big);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 1);
+
+    // Roles: a viewer is refused, a pentester captures.
+    let hash = hash_password(PASSWORD.to_owned()).await.unwrap();
+    for (username, role) in [("vera", "viewer"), ("tess", "pentester")] {
+        let (user,): (i64,) = sqlx::query_as(
+            "INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, ?)
+             RETURNING id",
+        )
+        .bind(username)
+        .bind(username)
+        .bind(&hash)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, ?)")
+            .bind(engagement)
+            .bind(user)
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let vera = sign_in_as(&router, "vera").await;
+    let tess = sign_in_as(&router, "tess").await;
+    let r = send(&router, capture(Some(&vera), &[("id", &eid)], &third)).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 1);
+    let r = send(&router, capture(Some(&tess), &[("id", &eid)], &third)).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 2);
+    // A viewer reads the list but gets no controls.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/unsorted"), Some(&vera)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("shot.png"));
+    assert!(!html.contains("Attach to a finding\u{2026}"));
+
+    // A field copy locked by its final return takes nothing more, and
+    // neither does a closed engagement.
+    let mut fourth = png();
+    fourth.extend_from_slice(b"fourth");
+    sqlx::query(
+        "UPDATE engagements SET managed_by = 'hub', handoff_state = 'returned' WHERE id = ?",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = send(&router, capture(Some(&tess), &[("id", &eid)], &fourth)).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(r).await.contains("final return"));
+    sqlx::query(
+        "UPDATE engagements SET managed_by = NULL, handoff_state = NULL, status = 'closed'
+         WHERE id = ?",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = send(&router, capture(Some(&tess), &[("id", &eid)], &fourth)).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(r).await.contains("closed"));
+    assert_eq!(count("SELECT COUNT(*) FROM evidence").await, stored + 2);
+}
+
+// Checks, time line and saved views ------------------------------------------
+
+/// Posts a server function as a form and returns the status and the body.
+async fn call(
+    router: &Router,
+    path: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> (StatusCode, String) {
+    let mut request = Request::post(path)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ACCEPT, "application/json");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    let response = send(router, request.body(Body::from(body.to_owned())).unwrap()).await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// The Checks page and the time line render for a member with what the
+/// engagement holds, and are "not found" for someone who is not a member,
+/// as pages and as server functions.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn checks_and_time_line_are_for_members_only() {
+    use rfwt_app::{
+        checks_api::GetChecks,
+        timeline_api::{GetTimeline, GetTimelineOptions, ListActivityFiltered, ListActivityPeople},
+    };
+    let _serial = serial();
+    let dir = TempDir::new("checks-timeline");
+    let (router, pool, engagement) = start(dir.path()).await;
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for e in [engagement, other] {
+        sqlx::query(
+            "INSERT INTO findings (engagement_id, title, severity, target, created_by)
+             VALUES (?1, 'zzcheck no proof ' || ?1, 'high', 'zz.example', 1)",
+        )
+        .bind(e)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO oplog_entries (engagement_id, at, operator, destination, command)
+             VALUES (?1, '2026-01-05T09:00:00Z', 'Zed', 'zz.example', 'zztimeline-cmd-' || ?1)",
+        )
+        .bind(e)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let (other_asset,): (i64,) = sqlx::query_as(
+        "INSERT INTO assets (engagement_id, name, kind, addresses, added_by)
+         VALUES (?, 'Elsewhere', 'host', 'zz.example', 'op') RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let cookie = sign_in(&router).await;
+    let own = format!("zzcheck no proof {engagement}");
+    let foreign = format!("zzcheck no proof {other}");
+
+    // The pages, for a member.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/checks"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for text in [
+        "Checks",
+        "Findings without evidence",
+        "Possible duplicates",
+        own.as_str(),
+    ] {
+        assert!(html.contains(text), "the Checks page lacks {text:?}");
+    }
+    assert!(!html.contains(&foreign));
+
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/timeline"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    let own_cmd = format!("zztimeline-cmd-{engagement}");
+    for text in ["Time line", "Saved views", "Load older", own_cmd.as_str()] {
+        // "Load older" only shows past one page, which the example has not.
+        if text == "Load older" {
+            assert!(
+                !html.contains(text),
+                "one page needs no link to older entries"
+            );
+        } else {
+            assert!(html.contains(text), "the time line lacks {text:?}");
+        }
+    }
+    assert!(!html.contains(&format!("zztimeline-cmd-{other}")));
+    // Filters come from the address and are applied on the server.
+    let filtered =
+        format!("/engagements/{engagement}/timeline?kind=evidence&person=Zed&from=2026-01-01");
+    let page = send(&router, get(&filtered, Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(!body_string(page).await.contains(&own_cmd));
+    // The pages that got the filter bar still render, filtered from the address.
+    for path in [
+        "oplog?person=Zed&from=2026-01-05&to=2026-01-05",
+        "activity?show=Findings&from=2026-01-01",
+    ] {
+        let page = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), Some(&cookie)),
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK, "{path}");
+        let html = body_string(page).await;
+        assert!(html.contains("Saved views"), "{path} has no filter bar");
+    }
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/oplog?person=Nobody"),
+            Some(&cookie),
+        ),
+    )
+    .await;
+    // The entries travel with the page for the browser, so the filter shows
+    // in what is drawn: nobody's entries are none.
+    let html = body_string(page).await;
+    assert!(
+        html.contains("Showing 0 of ") && html.contains("No entries match"),
+        "the person filter is applied when the page is first drawn"
+    );
+
+    // Not a member, or not signed in: no page.
+    for path in ["checks", "timeline"] {
+        let uri = format!("/engagements/{other}/{path}");
+        let page = send(&router, get(&uri, Some(&cookie))).await;
+        assert_eq!(page.status(), StatusCode::NOT_FOUND, "{uri}");
+        let html = body_string(page).await;
+        assert!(
+            !html.contains(&foreign) && !html.contains("zztimeline-cmd"),
+            "{uri}"
+        );
+        let anonymous = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{path}"), None),
+        )
+        .await;
+        assert!(
+            !body_string(anonymous).await.contains("zz"),
+            "{path} leaks without a session"
+        );
+    }
+
+    // The server functions decide for themselves.
+    let functions = [
+        (GetChecks::PATH, String::new()),
+        (GetTimeline::PATH, String::new()),
+        (GetTimelineOptions::PATH, String::new()),
+        (ListActivityPeople::PATH, String::new()),
+        (ListActivityFiltered::PATH, "&show=Findings".to_owned()),
+    ];
+    for (path, extra) in &functions {
+        let (status, text) = call(
+            &router,
+            path,
+            Some(&cookie),
+            &format!("id={engagement}{extra}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        let (status, text) =
+            call(&router, path, Some(&cookie), &format!("id={other}{extra}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(!text.contains("zz"), "{path}: {text}");
+        let (status, _) = call(&router, path, None, &format!("id={engagement}{extra}")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (_, text) = call(
+        &router,
+        GetChecks::PATH,
+        Some(&cookie),
+        &format!("id={engagement}"),
+    )
+    .await;
+    assert!(text.contains(&own) && !text.contains(&foreign), "{text}");
+    let (_, text) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&kind=log"),
+    )
+    .await;
+    assert!(text.contains(&own_cmd), "{text}");
+    // An asset of another engagement can't be used to look into it.
+    let (status, text) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&asset={other_asset}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
+    // What is not a filter is refused.
+    let (status, _) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&kind=nonsense"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        GetTimeline::PATH,
+        Some(&cookie),
+        &format!("id={engagement}&before=x"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Saved views over HTTP: each person has their own, and the stored query
+/// comes back as plain pairs whatever was sent.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn saved_views_belong_to_the_person_signed_in() {
+    use rfwt_app::views_api::{DeleteSavedView, ListSavedViews, SaveView};
+    let _serial = serial();
+    let dir = TempDir::new("saved-views");
+    let (router, pool, _) = start(dir.path()).await;
+    let hash = rfwt_app::backend::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('bob', 'Bob', ?)",
+    )
+    .bind(hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin = sign_in(&router).await;
+    let bob = sign_in_as(&router, "bob").await;
+
+    // Signed out: nothing.
+    for (path, body) in [
+        (ListSavedViews::PATH, "page=oplog"),
+        (SaveView::PATH, "page=oplog&name=x&query=q%3Da"),
+        (DeleteSavedView::PATH, "view_id=1"),
+    ] {
+        let (status, _) = call(&router, path, None, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    let (status, text) = call(
+        &router,
+        SaveView::PATH,
+        Some(&admin),
+        "page=oplog&name=zzview-admin&query=q%3Ddc01%26next%3Dhttps%3A%2F%2Fevil.example%2F%23x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = call(
+        &router,
+        SaveView::PATH,
+        Some(&bob),
+        "page=oplog&name=zzview-bob&query=q%3Dweb",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, mine) = call(&router, ListSavedViews::PATH, Some(&admin), "page=oplog").await;
+    assert!(
+        mine.contains("zzview-admin") && !mine.contains("zzview-bob"),
+        "{mine}"
+    );
+    // Stored as pairs: the address in it is only a value.
+    assert!(
+        mine.contains("q=dc01&next=https%3A%2F%2Fevil.example%2F%23x"),
+        "{mine}"
+    );
+    let (_, theirs) = call(&router, ListSavedViews::PATH, Some(&bob), "page=oplog").await;
+    assert!(
+        theirs.contains("zzview-bob") && !theirs.contains("zzview-admin"),
+        "{theirs}"
+    );
+    // Another page has its own list.
+    let (_, elsewhere) = call(&router, ListSavedViews::PATH, Some(&admin), "page=timeline").await;
+    assert!(!elsewhere.contains("zzview"), "{elsewhere}");
+
+    // Limits and unknown pages are refused.
+    for body in [
+        "page=oplog&name=zzview-admin&query=q%3Dagain".to_owned(),
+        "page=oplog&name=&query=q%3Da".to_owned(),
+        "page=oplog&name=empty&query=".to_owned(),
+        "page=members&name=x&query=q%3Da".to_owned(),
+        format!("page=oplog&name={}&query=q%3Da", "n".repeat(61)),
+        format!("page=oplog&name=long&query=q%3D{}", "a".repeat(1_001)),
+    ] {
+        let (status, text) = call(&router, SaveView::PATH, Some(&admin), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {text}");
+    }
+
+    // Bob can't delete the administrator's view; its owner can.
+    let (view,): (i64,) = sqlx::query_as("SELECT id FROM saved_views WHERE name = 'zzview-admin'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &router,
+        DeleteSavedView::PATH,
+        Some(&bob),
+        &format!("view_id={view}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, mine) = call(&router, ListSavedViews::PATH, Some(&admin), "page=oplog").await;
+    assert!(mine.contains("zzview-admin"));
+    let (status, _) = call(
+        &router,
+        DeleteSavedView::PATH,
+        Some(&admin),
+        &format!("view_id={view}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, mine) = call(&router, ListSavedViews::PATH, Some(&admin), "page=oplog").await;
+    assert!(!mine.contains("zzview-admin"), "{mine}");
+
+    // A saved view shows in the page's menu as a link to that page only.
+    let (engagement,): (i64,) = sqlx::query_as("SELECT engagement_id FROM members LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    call(
+        &router,
+        SaveView::PATH,
+        Some(&admin),
+        "page=timeline&name=zzview-line&query=kind%3Dlog%26x%3D%2F%2Fevil.example",
+    )
+    .await;
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/timeline"), Some(&admin)),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(
+        html.contains("zzview-line"),
+        "the saved view is not in the menu"
+    );
+    assert!(
+        html.contains(&format!(
+            "/engagements/{engagement}/timeline?kind=log&amp;x=%2F%2Fevil.example"
+        )) || html.contains(&format!(
+            "/engagements/{engagement}/timeline?kind=log&x=%2F%2Fevil.example"
+        )),
+        "the saved view is not a link to its own page"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_handoff_file_can_be_previewed_before_it_is_imported() {
+    use rfwt_app::backend::package::{KdfParams, Kind, collect, import};
+
+    const PASS: &str = "offline handoff 1";
+    const FAST: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let _serial = serial();
+    let hub_dir = TempDir::new("pv-hub");
+    let field_dir = TempDir::new("pv-field");
+    let (router, pool, engagement) = start(hub_dir.path()).await;
+    let cookie = sign_in(&router).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess'",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let issue = collect::make(
+        &pool,
+        &hub_dir.path().join("files"),
+        engagement,
+        Kind::Issue,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+    let field = connect(&db_url(field_dir.path())).await.unwrap();
+    let field_files = field_dir.path().join("files");
+    let opened = rfwt_app::backend::package::open(&issue.file, PASS).unwrap();
+    let copy = import::import_issue(&field, &field_files, &opened, "tess", true)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Stored XSS in search', 'high', ?)",
+    )
+    .bind(copy.engagement_id)
+    .bind(copy.user_id)
+    .execute(&field)
+    .await
+    .unwrap();
+    let ret = collect::make(
+        &field,
+        &field_files,
+        copy.engagement_id,
+        Kind::Return,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+    let field_id = rfwt_app::backend::package::open(&ret.file, PASS)
+        .unwrap()
+        .manifest
+        .signer
+        .instance_id;
+    let findings = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM findings WHERE engagement_id = ?")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        n
+    };
+    let before = findings().await;
+    let upload = |fields: &[(&str, &str)]| {
+        let (content_type, body) = multipart(fields, &ret.file);
+        Request::post(format!("/engagements/{engagement}/package/import"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // A preview needs the same confirmation as an import, and imports nothing.
+    let r = send(&router, upload(&[("passphrase", PASS), ("preview", "yes")])).await;
+    let to = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(to.contains("/handoff?import=confirm&fp="), "{to}");
+    let r = send(
+        &router,
+        upload(&[
+            ("passphrase", PASS),
+            ("fingerprint", field_id.as_str()),
+            ("preview", "yes"),
+        ]),
+    )
+    .await;
+    let to = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(to.contains("/handoff?import=preview&what="), "{to}");
+    assert_eq!(findings().await, before, "a preview imports nothing");
+    // The page says what would change, including the new finding's title.
+    let page = send(&router, get(&to, Some(&cookie))).await;
+    let html = body_string(page).await;
+    assert!(html.contains("Nothing was imported"));
+    assert!(html.contains("findings +1"), "{to}");
+    assert!(html.contains("Stored XSS in search"));
+
+    // The import itself still works afterwards, and changes what was promised.
+    let r = send(
+        &router,
+        upload(&[("passphrase", PASS), ("fingerprint", field_id.as_str())]),
+    )
+    .await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=ok")
+    );
+    assert_eq!(findings().await, before + 1);
 }

@@ -3,8 +3,11 @@
 pub mod activity;
 pub mod assets;
 pub mod assignee;
+pub mod attention;
 pub mod auth;
+pub mod capture;
 pub mod checklists;
+pub mod checks;
 pub mod cleanup;
 pub mod evidence;
 pub mod example;
@@ -24,9 +27,12 @@ pub mod scope_match;
 pub mod search;
 pub mod security;
 pub mod taxonomy;
+pub mod timeline;
+pub mod today;
 pub mod tokens;
 pub mod totp;
 pub mod trash;
+pub mod views;
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -181,7 +187,10 @@ impl fmt::Display for AppError {
             Self::NotFound => f.write_str(crate::model::MSG_NOT_FOUND),
             Self::Forbidden => f.write_str("Your role on this engagement does not allow that."),
             Self::Invalid(msg) => f.write_str(msg),
-            Self::Internal => f.write_str("Something went wrong. The server log has details."),
+            Self::Internal => f.write_str(
+                "RFWT could not finish that because of an internal error. Try again; if it keeps \
+                 failing, tell whoever runs this RFWT what you were doing and when.",
+            ),
         }
     }
 }

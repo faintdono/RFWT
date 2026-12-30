@@ -31,7 +31,7 @@ use rfwt_app::{
     backend::{
         AppError, AppState, activity,
         auth::{MSG_CLOSED, Need, authorize, user_from_headers},
-        checklists,
+        capture, checklists,
         files::{
             MAX_LOGO_BYTES, max_attachment_bytes, owner_engagement, store_brand_logo, store_upload,
         },
@@ -123,6 +123,10 @@ pub fn router_with_setup(
             "/upload",
             post(upload).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
+        .route(
+            "/capture",
+            post(capture_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
+        )
         .route("/files/{id}", get(evidence_file))
         .route("/files/{id}/download", get(evidence_download))
         .route("/brand/logo", get(brand_logo_file))
@@ -141,6 +145,9 @@ pub fn router_with_setup(
         .route("/engagements/{id}/oplog/csv", get(oplog_csv))
         .route("/engagements/{id}/report.md", get(report_markdown))
         .route("/engagements/{id}/export.json", get(export_json))
+        .route("/engagements/{id}/summary.md", get(summary_markdown))
+        .route("/engagements/{id}/defenders.md", get(defenders_markdown))
+        .route("/engagements/{id}/defenders.csv", get(defenders_csv))
         .route("/engagements/{id}/package", post(make_package))
         .route(
             "/engagements/{id}/package/import",
@@ -447,6 +454,85 @@ async fn upload(
     })
 }
 
+/// `POST /capture`: multipart file upload from the capture box, called by
+/// the page's script and answered with JSON instead of a redirect. Fields:
+/// `id` (the engagement), `title` (the file's name when empty), `file`, and
+/// optionally `finding_id`. With no finding the file goes to the engagement's
+/// Unsorted list. Same limits, type rules and activity entry as `/upload`.
+async fn capture_file(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    mut form: Multipart,
+) -> Response {
+    let app = &state.app;
+    let user = match user_from_headers(&app.pool, &headers).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return fail(AppError::Unauthorized),
+        Err(e) => return fail(e),
+    };
+
+    let (mut engagement_id, mut finding_id, mut title, mut original_name, mut bytes) =
+        (None, None, String::new(), String::new(), None);
+    loop {
+        match form.next_field().await {
+            Ok(Some(field)) => match field.name() {
+                Some("id") => {
+                    engagement_id = field.text().await.ok().and_then(|v| v.parse::<i64>().ok())
+                }
+                // Empty means no finding; anything else must be a number.
+                Some("finding_id") => match field.text().await.as_deref().map(str::trim) {
+                    Ok("") => {}
+                    Ok(v) => match v.parse::<i64>() {
+                        Ok(id) => finding_id = Some(id),
+                        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    },
+                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                },
+                Some("title") => title = field.text().await.unwrap_or_default(),
+                Some("file") => {
+                    original_name = field.file_name().unwrap_or_default().to_owned();
+                    match field.bytes().await {
+                        Ok(b) => bytes = Some(b),
+                        // 413 when the body is over the limit, else 400.
+                        Err(e) => return e.status().into_response(),
+                    }
+                }
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(e) => return e.status().into_response(),
+        }
+    }
+    let Some(engagement_id) = engagement_id else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // The role is checked on the engagement named in the form; a finding
+    // from any other engagement is then refused as not found.
+    if let Err(e) = authorize(&app.pool, &user, engagement_id, Need::Contribute).await {
+        return fail(e);
+    }
+    match capture::save_file(
+        &app.pool,
+        &app.files_dir,
+        engagement_id,
+        finding_id,
+        &title,
+        &original_name,
+        &bytes.unwrap_or_default(),
+        &user,
+    )
+    .await
+    {
+        Ok(saved) => axum::Json(saved).into_response(),
+        Err(e) => fail(e),
+    }
+}
+
+/// An error as its status and message, for a script to show.
+fn fail(e: AppError) -> Response {
+    (e.status(), e.to_string()).into_response()
+}
+
 /// A CSV download: UTF-8 with a byte order mark so spreadsheets read non-ASCII correctly.
 fn csv_download(file_name: &str, csv: String) -> Response {
     // The byte-order mark makes spreadsheet apps read the file as UTF-8.
@@ -582,12 +668,45 @@ async fn export_json(
     export(&state, &headers, id, Export::Json).await
 }
 
+/// `GET /engagements/{id}/summary.md`: the findings counted and listed, for
+/// members. No write-ups and no evidence.
+async fn summary_markdown(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::Summary).await
+}
+
+/// `GET /engagements/{id}/defenders.md`: the time line of logged actions and
+/// the targets touched, for members to hand to the client's defenders.
+async fn defenders_markdown(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::DefendersMarkdown).await
+}
+
+/// `GET /engagements/{id}/defenders.csv`: the same list as a spreadsheet.
+async fn defenders_csv(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    export(&state, &headers, id, Export::DefendersCsv).await
+}
+
 enum Export {
     Json,
     Markdown,
+    Summary,
+    DefendersMarkdown,
+    DefendersCsv,
 }
 
-/// Engagement exports for members. Both include evidence, so both are logged.
+/// Engagement exports for members. Every one leaves the application with
+/// engagement data, so every one is logged.
 async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Export) -> Response {
     let result = async {
         let app = &state.app;
@@ -614,6 +733,32 @@ async fn export(state: &ServerState, headers: &HeaderMap, id: i64, format: Expor
                     "text/markdown; charset=utf-8",
                     &format!("{name}-report.md"),
                     report::markdown(&data),
+                ),
+            ),
+            Export::Summary => (
+                "export.summary",
+                "Exported a summary of findings (Markdown)",
+                download(
+                    "text/markdown; charset=utf-8",
+                    &format!("{name}-summary.md"),
+                    report::summary_markdown(&data),
+                ),
+            ),
+            Export::DefendersMarkdown => (
+                "export.defenders",
+                "Exported the list for the client's defenders (Markdown)",
+                download(
+                    "text/markdown; charset=utf-8",
+                    &format!("{name}-defenders.md"),
+                    report::defenders_markdown(&data),
+                ),
+            ),
+            Export::DefendersCsv => (
+                "export.defenders",
+                "Exported the list for the client's defenders (CSV)",
+                csv_download(
+                    &format!("{name}-defenders.csv"),
+                    report::defenders_csv(&data),
                 ),
             ),
         };
@@ -651,7 +796,7 @@ struct PackageForm {
 /// `POST /engagements/{id}/package`: on the PM's RFWT, a PM downloads an
 /// issue package for a pentester who works offline; on a field copy, the
 /// pentester downloads a return (or the final return) for the PM. Problems
-/// redirect back to the Team page with `?package=<code>`.
+/// redirect back to the Handoff page with `?package=<code>`.
 async fn make_package(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -668,7 +813,7 @@ async fn make_package(
         _ => return Redirect::to("/login").into_response(),
     };
     let back = |code: &str| {
-        Redirect::to(&format!("/engagements/{id}/members?package={code}")).into_response()
+        Redirect::to(&format!("/engagements/{id}/handoff?package={code}")).into_response()
     };
     let field_copy: Result<Option<(bool,)>, _> =
         sqlx::query_as("SELECT managed_by IS NOT NULL FROM engagements WHERE id = ?")
@@ -859,7 +1004,7 @@ async fn make_package(
 /// `POST /engagements/{id}/package/import`: a return from a field copy (PMs,
 /// on the PM's RFWT) or a newer issue package from the PM (the pentester, on
 /// a field copy). Multipart: `file`, `passphrase`, and `fingerprint` once the
-/// user confirmed a new sender's fingerprint. Redirects back to the Team
+/// user confirmed a new sender's fingerprint. Redirects back to the Handoff
 /// page with `?import=<code>` (and `&fp=<fingerprint>` to confirm one).
 async fn import_package(
     State(state): State<ServerState>,
@@ -875,7 +1020,7 @@ async fn import_package(
         _ => return Redirect::to("/login").into_response(),
     };
     let back = |code: &str| {
-        Redirect::to(&format!("/engagements/{id}/members?import={code}")).into_response()
+        Redirect::to(&format!("/engagements/{id}/handoff?import={code}")).into_response()
     };
     let local: Result<Option<(String, bool)>, _> = sqlx::query_as(
         "SELECT uuid, managed_by IS NOT NULL FROM engagements WHERE id = ? AND deleted_at IS NULL",
@@ -905,6 +1050,8 @@ async fn import_package(
     }
 
     let (mut bytes, mut passphrase, mut fingerprint) = (None, String::new(), String::new());
+    // Set by the "Preview" button: report what the file would change, import nothing.
+    let mut preview_only = false;
     loop {
         match form.next_field().await {
             Ok(Some(field)) => match field.name() {
@@ -914,6 +1061,9 @@ async fn import_package(
                 },
                 Some("passphrase") => passphrase = field.text().await.unwrap_or_default(),
                 Some("fingerprint") => fingerprint = field.text().await.unwrap_or_default(),
+                Some("preview") => {
+                    preview_only = !field.text().await.unwrap_or_default().is_empty()
+                }
                 _ => {}
             },
             Ok(None) => break,
@@ -960,6 +1110,42 @@ async fn import_package(
         return back("other-engagement");
     }
     let confirmed = fingerprint.trim() == opened.manifest.signer.instance_id;
+    if preview_only {
+        // The same checks as an import, in a transaction that is rolled back.
+        return match import::preview(&app.pool, &app.files_dir, &opened, confirmed).await {
+            Ok(preview) => {
+                let mut what = preview.changes.to_string();
+                for finding in &preview.findings {
+                    what.push_str(if finding.added {
+                        "; new: "
+                    } else {
+                        "; changed: "
+                    });
+                    what.push_str(&finding.title);
+                }
+                // Kept short enough for an address; the page shows it as text.
+                let what: String = what.chars().take(1_200).collect();
+                let query = rfwt_app::views_api::build_query([
+                    ("import", "preview"),
+                    ("what", what.as_str()),
+                ]);
+                Redirect::to(&format!("/engagements/{id}/handoff?{query}")).into_response()
+            }
+            Err(PackageError::Unconfirmed(fp)) => {
+                Redirect::to(&format!("/engagements/{id}/handoff?import=confirm&fp={fp}"))
+                    .into_response()
+            }
+            Err(e) => {
+                eprintln!("preview for engagement {id}: {e}");
+                back(match e {
+                    PackageError::MissingFile(_) => "missing-file",
+                    PackageError::Rejected(_) => "rejected",
+                    PackageError::Invalid(_) => "invalid",
+                    _ => "error",
+                })
+            }
+        };
+    }
     match import::apply(&app.pool, &app.files_dir, &opened, confirmed).await {
         Ok(applied) => {
             let _ = activity::record(
@@ -978,7 +1164,7 @@ async fn import_package(
             back("ok")
         }
         Err(PackageError::Unconfirmed(fp)) => {
-            Redirect::to(&format!("/engagements/{id}/members?import=confirm&fp={fp}"))
+            Redirect::to(&format!("/engagements/{id}/handoff?import=confirm&fp={fp}"))
                 .into_response()
         }
         Err(e) => {

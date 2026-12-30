@@ -259,7 +259,7 @@ async fn init_field(
     } else if interactive {
         println!(
             "\nAsk the PM to read you the fingerprint of their RFWT (shown on the engagement's \
-             Team page). It must be:\n\n    {}\n",
+             Handoff page). It must be:\n\n    {}\n",
             group4(&pkg.manifest.signer.instance_id)
         );
         let answer = prompt("Does it match? [y/N] ")?;
@@ -968,7 +968,7 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!(
                         "\nFirst package from this RFWT. Ask the sender to read you their \
-                         fingerprint (shown on the engagement's Team page). It must be:\n\n    {}\n",
+                         fingerprint (shown on the engagement's Handoff page). It must be:\n\n    {}\n",
                         group4(&id)
                     );
                     let answer = prompt("Does it match? [y/N] ")?;

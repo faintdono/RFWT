@@ -4,8 +4,8 @@ use leptos::prelude::*;
 use leptos_meta::Title;
 
 use super::{
-    Avatar, EngagementContext, Loading, ProgressMeter, RoleTag, SeverityStrip, StatusTag,
-    error_view, form_status, modal::Modal, ok_version, use_id, with_id,
+    Avatar, EngagementContext, Loading, ProgressMeter, RoleTag, SeverityStrip, SeverityTag,
+    StatusTag, error_view, form_status, modal::Modal, ok_version, use_id, with_id,
 };
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
@@ -14,6 +14,9 @@ use crate::{
         ActivityEntry, ChecklistEntry, CurrentUser, Engagement, EngagementFieldType,
         EngagementFieldValue, EngagementStatus, FindingSummary, ItemStatus, Member, Role, Severity,
         item_count, people_count,
+    },
+    today_api::{
+        PentesterToday, PmToday, Today, TodayFinding, TodayList, TodayLists, ViewerToday, get_today,
     },
 };
 
@@ -29,6 +32,16 @@ const CARD_HEAD: &str = "flex flex-wrap items-center justify-between gap-x-3 gap
 const CARD_TITLE: &str = "m-0 text-lg font-[600]";
 /// A warning chip that is a link; the chip's edge takes its text colour on hover.
 const GAP_LINK: &str = "inline-flex min-h-6 items-center py-[0.1875rem] [text-decoration:none] pointer-coarse:min-h-[44px] [&:hover_.chip]:border-current";
+/// The lists of Today: two columns of boxes of equal height per row, one
+/// column when narrow. An odd box at the end takes the whole row, so no row
+/// ends in a hole.
+const TODAY_GRID: &str = "grid grid-cols-[repeat(2,minmax(0,1fr))] gap-6 max-[1081px]:grid-cols-[minmax(0,1fr)] min-[1082px]:[&>*:last-child:nth-child(odd)]:col-span-2";
+/// One row of a list on Today: a pill or a figure, then a link to the thing.
+const TODAY_ROW: &str = "flex min-h-(--row-h) flex-wrap items-center gap-x-3 gap-y-1 py-1 text-sm not-first:border-t not-first:border-t-rule";
+/// The heading of a list on Today, one step under the "Today" heading.
+const TODAY_TITLE: &str = "m-0 text-md font-[600]";
+/// The link in a row of Today: the name of the thing it opens.
+const TODAY_LINK: &str = "min-w-0 flex-1 font-[500] wrap-anywhere";
 /// One line of a breakdown, above its bar: a name, then figures at the far end.
 const BAR_LINE: &str = "flex flex-wrap items-center gap-2 text-sm";
 /// The track of a small progress bar.
@@ -860,6 +873,390 @@ fn EngagementRadar(categories: Vec<RadarAxis>, posture: Vec<RadarAxis>) -> impl 
         .into_any()
 }
 
+/// A time as the lists show it: the date and the minute, in UTC.
+fn short_time(at: &str) -> String {
+    at.get(..16).unwrap_or(at).replace('T', " ")
+}
+
+/// The words for where an offline handoff stands.
+fn handoff_label(handoff: &str, field_copy: bool) -> &'static str {
+    match (handoff, field_copy) {
+        ("issued", true) => "Field copy",
+        ("issued", false) => "Handed off",
+        ("in_review", _) => "Return in review",
+        ("returned", true) => "Final return sent",
+        ("returned", false) => "Final return received",
+        _ => "Handoff",
+    }
+}
+
+/// A box on Today: a heading with the full count, the first rows, and a
+/// link to the full page when there are more rows than fit.
+fn today_card(
+    heading_id: &'static str,
+    title: &'static str,
+    total: i64,
+    shown: usize,
+    more: (String, &'static str),
+    rows: AnyView,
+) -> AnyView {
+    let (more_href, more_label) = more;
+    view! {
+        <section class=CARD aria-labelledby=heading_id>
+            <h3 id=heading_id class=TODAY_TITLE>
+                {title}
+                " "
+                <span class="muted num font-[400]">{total}</span>
+            </h3>
+            <ul class="plain m-0 flex flex-col">{rows}</ul>
+            {(total > shown as i64)
+                .then(|| {
+                    view! {
+                        <p class="m-0 text-sm">
+                            <a href=more_href>{more_label}</a>
+                        </p>
+                    }
+                })}
+        </section>
+    }
+    .into_any()
+}
+
+/// The rows of a finding list: severity, the title as a link to the finding,
+/// and the PM's note under it where there is one.
+fn today_finding_rows(engagement_id: i64, rows: Vec<TodayFinding>) -> AnyView {
+    rows.into_iter()
+        .map(|f| {
+            view! {
+                <li class=TODAY_ROW>
+                    <SeverityTag severity=f.severity/>
+                    <a class=TODAY_LINK href=format!("/engagements/{engagement_id}/findings/{}", f.id)>
+                        {f.title}
+                    </a>
+                    {(!f.note.is_empty())
+                        .then(|| {
+                            view! {
+                                <span class="muted basis-full whitespace-pre-wrap wrap-anywhere">
+                                    "PM's note: "
+                                    {f.note}
+                                </span>
+                            }
+                        })}
+                </li>
+            }
+        })
+        .collect_view()
+        .into_any()
+}
+
+/// A finding list as a box, or nothing when the list is empty.
+fn today_findings(
+    engagement_id: i64,
+    heading_id: &'static str,
+    title: &'static str,
+    list: TodayList<TodayFinding>,
+    more: (String, &'static str),
+) -> Option<AnyView> {
+    (!list.is_empty()).then(|| {
+        today_card(
+            heading_id,
+            title,
+            list.total,
+            list.rows.len(),
+            more,
+            today_finding_rows(engagement_id, list.rows),
+        )
+    })
+}
+
+/// The top of the Overview: what needs the signed-in person, as short lists
+/// that each link to where the thing is done. The server chose the lists
+/// from the person's role (`today_api::get_today`).
+#[component]
+fn TodaySection(engagement_id: i64, today: Today) -> impl IntoView {
+    let id = engagement_id;
+    let state = today.state;
+    let field_copy = state.field_copy;
+    let handoff = state
+        .handoff
+        .as_deref()
+        .map(|h| handoff_label(h, field_copy));
+    // Viewers have no actions, so nothing can be waiting for them.
+    let (lists, calm): (Vec<AnyView>, bool) = match today.lists {
+        TodayLists::Pentester(p) => today_pentester(id, p),
+        TodayLists::Pm(pm) => today_pm(id, pm),
+        TodayLists::Viewer(v) => (today_viewer(id, v), false),
+    };
+
+    view! {
+        <section class="mb-6 flex min-w-0 flex-col gap-4" aria-labelledby="today-h">
+            <div class="flex flex-col gap-2">
+                <h2 id="today-h" class=CARD_TITLE>"Today"</h2>
+                <p class="m-0 flex flex-wrap items-center gap-2 text-sm">
+                    <StatusTag status=state.status/>
+                    {handoff.map(|label| view! { <span class="chip neutral">{label}</span> })}
+                    <span class="measure">{state.next_step}</span>
+                </p>
+            </div>
+            {calm.then(|| view! { <p class="muted m-0">"Nothing is waiting for you."</p> })}
+            {(!lists.is_empty()).then(|| view! { <div class=TODAY_GRID>{lists}</div> })}
+        </section>
+    }
+}
+
+/// The pentester's lists, and whether all of them are empty.
+fn today_pentester(id: i64, p: PentesterToday) -> (Vec<AnyView>, bool) {
+    let findings_href = format!("/engagements/{id}/findings");
+    let mut lists: Vec<AnyView> = Vec::new();
+    lists.extend(today_findings(
+        id,
+        "today-assigned-h",
+        "Assigned to you",
+        p.assigned,
+        (
+            format!("/engagements/{id}/findings?assignee=me"),
+            "All findings assigned to you",
+        ),
+    ));
+    lists.extend(today_findings(
+        id,
+        "today-changes-h",
+        "Changes the PM requested",
+        p.changes_requested,
+        (findings_href.clone(), "Open findings"),
+    ));
+    lists.extend(today_findings(
+        id,
+        "today-evidence-h",
+        "Your findings without evidence",
+        p.no_evidence,
+        (findings_href, "Open findings"),
+    ));
+    if !p.checklist.is_empty() {
+        let rows = p
+            .checklist
+            .rows
+            .iter()
+            .map(|item| {
+                view! {
+                    <li class=TODAY_ROW>
+                        <span class="mono muted text-xs">{item.item_ref.clone()}</span>
+                        <a class=TODAY_LINK href=format!("/engagements/{id}/checklist?item={}", item.id)>
+                            {item.title.clone()}
+                        </a>
+                    </li>
+                }
+            })
+            .collect_view()
+            .into_any();
+        lists.push(today_card(
+            "today-checklist-h",
+            "Checklist items you started",
+            p.checklist.total,
+            p.checklist.rows.len(),
+            (format!("/engagements/{id}/checklist"), "Open checklist"),
+            rows,
+        ));
+    }
+    let calm = lists.is_empty();
+    // The end-of-day step on a field copy.
+    if p.can_send {
+        let last = p.last_return;
+        lists.push(
+            view! {
+                <section class=CARD aria-labelledby="today-send-h">
+                    <h3 id="today-send-h" class=TODAY_TITLE>"Return to the PM"</h3>
+                    <p class="muted m-0 text-sm">
+                        {match last {
+                            Some(at) => {
+                                view! {
+                                    "Last return sent "
+                                    <time class="mono whitespace-nowrap" datetime=at.clone()>
+                                        {short_time(&at)}
+                                    </time>
+                                    " UTC."
+                                }
+                                    .into_any()
+                            }
+                            None => "No return has been sent yet.".into_any(),
+                        }}
+                    </p>
+                    <p class="m-0">
+                        <a class="btn" href=format!("/engagements/{id}/handoff")>"Send to the PM"</a>
+                    </p>
+                </section>
+            }
+                .into_any(),
+        );
+    }
+    (lists, calm)
+}
+
+/// The PM's lists, and whether nothing waits for a decision.
+fn today_pm(id: i64, pm: PmToday) -> (Vec<AnyView>, bool) {
+    let mut lists: Vec<AnyView> = Vec::new();
+    let calm = pm.review.is_empty() && pm.unassigned.is_empty();
+    if !pm.review.is_empty() {
+        let total: i64 = pm.review.iter().map(|g| g.findings.total).sum();
+        let shown: usize = pm.review.iter().map(|g| g.findings.rows.len()).sum();
+        let groups = pm
+            .review
+            .into_iter()
+            .map(|g| {
+                view! {
+                    <div class="flex flex-col">
+                        <h4 class="m-0 text-sm font-[600]">
+                            "From "
+                            {g.from}
+                            " "
+                            <span class="muted num font-[400]">{g.findings.total}</span>
+                        </h4>
+                        <ul class="plain m-0 flex flex-col">
+                            {today_finding_rows(id, g.findings.rows)}
+                        </ul>
+                    </div>
+                }
+            })
+            .collect_view();
+        lists.push(
+            view! {
+                <section class=CARD aria-labelledby="today-review-h">
+                    <h3 id="today-review-h" class=TODAY_TITLE>
+                        "Awaiting your review "
+                        <span class="muted num font-[400]">{total}</span>
+                    </h3>
+                    {groups}
+                    {(total > shown as i64)
+                        .then(|| {
+                            view! {
+                                <p class="m-0 text-sm">
+                                    <a href=format!("/engagements/{id}/findings")>"Open findings"</a>
+                                </p>
+                            }
+                        })}
+                </section>
+            }
+                .into_any(),
+        );
+    }
+    lists.extend(today_findings(
+        id,
+        "today-unassigned-h",
+        "Unassigned findings",
+        pm.unassigned,
+        (
+            format!("/engagements/{id}/findings?assignee=none"),
+            "All unassigned findings",
+        ),
+    ));
+    if !pm.progress.is_empty() {
+        let rows = pm
+            .progress
+            .into_iter()
+            .map(|m| {
+                view! {
+                    <li class=TODAY_ROW>
+                        <span class="flex min-w-[8rem] flex-1 items-center gap-2">
+                            <span class="min-w-0 truncate font-[500]">{m.name}</span>
+                            <RoleTag role=m.role/>
+                        </span>
+                        <span class="muted whitespace-nowrap">
+                            <span class="num">{m.findings}</span>
+                            {if m.findings == 1 { " finding · " } else { " findings · " }}
+                            <span class="num">{m.checklist_items}</span>
+                            {if m.checklist_items == 1 {
+                                " checklist item"
+                            } else {
+                                " checklist items"
+                            }}
+                        </span>
+                    </li>
+                }
+            })
+            .collect_view();
+        lists.push(
+            view! {
+                <section class=CARD aria-labelledby="today-progress-h">
+                    <h3 id="today-progress-h" class=TODAY_TITLE>"Progress by person"</h3>
+                    <ul class="plain m-0 flex flex-col">{rows}</ul>
+                    <p class="help m-0">"Findings created and checklist items last updated by each person."</p>
+                </section>
+            }
+                .into_any(),
+        );
+    }
+    (lists, calm)
+}
+
+/// The viewer's boxes: counts and recent changes, with nothing to act on.
+fn today_viewer(id: i64, v: ViewerToday) -> Vec<AnyView> {
+    let mut lists: Vec<AnyView> = Vec::new();
+    let total: i64 = v.severity.iter().map(|(_, n)| n).sum();
+    if total > 0 {
+        let rows = v
+            .severity
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(severity, n)| {
+                view! {
+                    <li class=TODAY_ROW>
+                        <SeverityTag severity=severity/>
+                        <span class="num ml-auto font-[600]">{n}</span>
+                    </li>
+                }
+            })
+            .collect_view();
+        lists.push(
+            view! {
+                <section class=CARD aria-labelledby="today-severity-h">
+                    <h3 id="today-severity-h" class=TODAY_TITLE>
+                        "Findings by severity "
+                        <span class="muted num font-[400]">{total}</span>
+                    </h3>
+                    <ul class="plain m-0 flex flex-col">{rows}</ul>
+                    <p class="m-0 text-sm">
+                        <a href=format!("/engagements/{id}/findings")>"Open findings"</a>
+                    </p>
+                </section>
+            }
+            .into_any(),
+        );
+    }
+    if !v.recent.is_empty() {
+        let rows = v
+            .recent
+            .into_iter()
+            .map(|a| {
+                view! {
+                    <li class=TODAY_ROW>
+                        <time class="mono muted text-xs whitespace-nowrap" datetime=a.at.clone()>
+                            {short_time(&a.at)}
+                        </time>
+                        <span class="min-w-0 flex-1 wrap-anywhere">
+                            <span class="font-[600] text-ink">{a.actor}</span>
+                            " "
+                            {a.summary.lines().next().unwrap_or_default().to_owned()}
+                        </span>
+                    </li>
+                }
+            })
+            .collect_view();
+        lists.push(
+            view! {
+                <section class=CARD aria-labelledby="today-recent-h">
+                    <h3 id="today-recent-h" class=TODAY_TITLE>"What changed recently"</h3>
+                    <ul class="plain m-0 flex flex-col">{rows}</ul>
+                    <p class="m-0 text-sm">
+                        <a href=format!("/engagements/{id}/activity")>"Open activity"</a>
+                    </p>
+                </section>
+            }
+            .into_any(),
+        );
+    }
+    lists
+}
+
 #[component]
 pub fn OverviewPage() -> impl IntoView {
     let me = expect_context::<CurrentUser>();
@@ -874,6 +1271,9 @@ pub fn OverviewPage() -> impl IntoView {
         move || id.get(),
         |id| with_id(id, |id| list_activity(id, None)),
     );
+    // What needs the signed-in person. Created here, not inside the
+    // Suspense below, so the server and the browser give it the same id.
+    let today = Resource::new(move || id.get(), |id| with_id(id, get_today));
 
     view! {
         <Suspense fallback=Loading>
@@ -895,6 +1295,8 @@ pub fn OverviewPage() -> impl IntoView {
                         .into_iter()
                         .take(6)
                         .collect();
+                    // Today is a convenience too: without it the summary still shows.
+                    let today = today.await.ok();
                     let no_evidence = findings.iter().filter(|f| f.evidence_count == 0).count();
                     let unscored = findings
                         .iter()
@@ -967,7 +1369,7 @@ pub fn OverviewPage() -> impl IntoView {
                                 {handoff_link
                                     .map(|label| {
                                         view! {
-                                            <a class="btn" href=format!("/engagements/{id}/members#handoff-heading")>
+                                            <a class="btn" href=format!("/engagements/{id}/handoff")>
                                                 {label}
                                             </a>
                                         }
@@ -977,6 +1379,8 @@ pub fn OverviewPage() -> impl IntoView {
                                 </a>
                             </div>
                         </header>
+
+                        {today.map(|today| view! { <TodaySection engagement_id=id today=today/> })}
 
                         <SeverityStrip counts=counts show_total=true/>
 

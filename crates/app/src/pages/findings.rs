@@ -10,6 +10,7 @@ use super::{
     modal::Modal, ok_version, use_engagement, use_id, with_id,
 };
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
+use crate::finding_preview_api::{FindingPreview, get_finding_preview};
 use crate::scope_api::get_scope;
 use crate::{
     api::*,
@@ -29,7 +30,41 @@ use crate::{
 /// The target cell of the findings table: one line cut short with an
 /// ellipsis, wider on large screens; once rows become cards it takes the
 /// card's full width and wraps.
-const TARGET_CELL: &str = "mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem]";
+const TARGET_CELL: &str = "sm:@max-[60rem]/list:hidden mono muted max-w-[22rem] overflow-hidden text-ellipsis whitespace-nowrap max-2xl:max-w-[12rem] max-sm:col-span-full max-sm:max-w-none max-sm:overflow-visible max-sm:text-clip max-sm:whitespace-normal 3xl:max-w-[34rem] 4xl:max-w-[48rem] sm:@max-[60rem]/list:hidden";
+/// The findings list with the preview open: one column on narrow screens
+/// (filters, then the preview, then the list), and the preview beside the
+/// filters and the list from 1280px.
+const LIST_WITH_PREVIEW: &str = "flex flex-col min-[80rem]:grid min-[80rem]:grid-cols-[minmax(0,1fr)_22rem] min-[80rem]:items-start min-[80rem]:gap-x-4 3xl:grid-cols-[minmax(0,1fr)_28rem]";
+/// "No findings match" while the preview is open: where the list would be.
+const NO_MATCH_BESIDE_PREVIEW: &str = "empty order-2 min-w-0 min-[80rem]:col-start-1";
+/// The list while the preview is open: below the preview on narrow screens.
+/// It is a size container, so the columns the preview repeats (target, last
+/// change) give way when the list is narrow.
+const LIST_BESIDE_PREVIEW: &str =
+    "table-wrap @container/list order-2 min-w-0 min-[80rem]:col-start-1";
+/// The preview pane. On narrow screens it sits between the filters and the
+/// list as part of the same panel; from 1280px it is a panel of its own that
+/// stays in view while the list scrolls.
+const PREVIEW_PANE: &str = "order-1 flex min-w-0 flex-col gap-3 border border-t-0 border-rule bg-panel p-4 min-[80rem]:sticky min-[80rem]:top-4 min-[80rem]:col-start-2 min-[80rem]:row-span-2 min-[80rem]:row-start-1 min-[80rem]:max-h-[calc(100dvh-2rem)] min-[80rem]:overflow-y-auto min-[80rem]:rounded-base min-[80rem]:border-t";
+/// The preview pane when no row matches the filters: no list to join, so it
+/// is a panel of its own on every screen.
+const PREVIEW_PANE_ALONE: &str = "order-1 mb-3 flex min-w-0 flex-col gap-3 rounded-base border border-rule bg-panel p-4 min-[80rem]:sticky min-[80rem]:top-4 min-[80rem]:col-start-2 min-[80rem]:row-span-2 min-[80rem]:row-start-1 min-[80rem]:mb-0 min-[80rem]:max-h-[calc(100dvh-2rem)] min-[80rem]:overflow-y-auto";
+/// A row of the findings table: it can be focused and selected to preview the
+/// finding. The selected row has the action wash.
+// The wash goes on the cells only. On the row as well it was laid twice, and
+// in the light theme a warning chip on the selected row fell to 4.09:1.
+const FINDING_ROW: &str = "cursor-pointer -outline-offset-2 aria-[current=true]:*:bg-action-soft";
+/// A small heading inside the preview pane, in small capitals.
+const PREVIEW_LABEL: &str =
+    "m-0 text-xs leading-[16px] font-[600] tracking-[0.06em] text-ink-muted uppercase";
+/// The first lines of a description or of captured text in the preview.
+const PREVIEW_TEXT: &str =
+    "m-0 max-h-[12rem] overflow-hidden text-sm wrap-anywhere whitespace-pre-wrap";
+/// A link in the section bar of the finding page. `tab` draws the pill; the
+/// section you are on has the action wash.
+const SECTION_TAB: &str = "tab group/tab [text-decoration:none] aria-[current=page]:border-action aria-[current=page]:bg-action-soft aria-[current=page]:text-ink";
+/// The count on a section link; filled on the section you are on.
+const SECTION_TAB_COUNT: &str = "tab-count mono group-aria-[current=page]/tab:bg-action group-aria-[current=page]/tab:text-on-action";
 /// A reviewer's or retester's note under a status chip, line breaks kept.
 const REVIEW_NOTE: &str = "mt-2 mb-0 whitespace-pre-wrap";
 /// One labelled part of HTTP evidence: a small heading over its well.
@@ -238,6 +273,248 @@ fn shown_findings(
     rows
 }
 
+/// The chip class for a fix status.
+fn fix_chip(status: FixStatus) -> &'static str {
+    match status {
+        FixStatus::PendingFix | FixStatus::PartiallyFixed => "chip warn",
+        FixStatus::NotFixed => "chip danger",
+        FixStatus::Fixed => "chip ok",
+        FixStatus::RiskAccepted => "chip neutral",
+    }
+}
+
+/// The chip class for a review state.
+fn review_chip(review: ReviewState) -> &'static str {
+    match review {
+        ReviewState::Approved => "chip ok",
+        ReviewState::ChangesRequested => "chip warn",
+        ReviewState::Pending => "chip neutral",
+    }
+}
+
+/// The finding a table row stands for, from its `data-finding` attribute.
+fn row_finding(row: &leptos::web_sys::Element) -> Option<i64> {
+    row.get_attribute("data-finding")?.parse().ok()
+}
+
+/// Moves keyboard focus to an element, when it can take it.
+fn focus(el: leptos::web_sys::Element) {
+    if let Ok(el) = leptos::wasm_bindgen::JsCast::dyn_into::<leptos::web_sys::HtmlElement>(el) {
+        let _ = el.focus();
+    }
+}
+
+/// A click in the findings table selects the row for the preview. Clicks on
+/// the title link and other controls keep their own meaning.
+fn row_clicked(ev: &leptos::ev::MouseEvent, preview: RwSignal<Option<i64>>) {
+    let target = event_target::<leptos::web_sys::Element>(ev);
+    if target.closest("a, button").ok().flatten().is_some() {
+        return;
+    }
+    if let Some(id) = target
+        .closest("tr[data-finding]")
+        .ok()
+        .flatten()
+        .as_ref()
+        .and_then(row_finding)
+    {
+        preview.set(Some(id));
+    }
+}
+
+/// Keys on a focused row of the findings table: Enter or Space selects it for
+/// the preview; Up and Down go to the next row, and take the preview along
+/// when it is open. Keys pressed on the title link inside a row are left alone.
+fn row_key(ev: &leptos::ev::KeyboardEvent, preview: RwSignal<Option<i64>>) {
+    let row = event_target::<leptos::web_sys::Element>(ev);
+    if !row.matches("tr[data-finding]").unwrap_or(false) {
+        return;
+    }
+    match ev.key().as_str() {
+        "Enter" | " " => {
+            ev.prevent_default();
+            preview.set(row_finding(&row));
+        }
+        key @ ("ArrowDown" | "ArrowUp") => {
+            ev.prevent_default();
+            let next = if key == "ArrowDown" {
+                row.next_element_sibling()
+            } else {
+                row.previous_element_sibling()
+            };
+            if let Some(next) = next {
+                if preview.with_untracked(Option::is_some) {
+                    preview.set(row_finding(&next));
+                }
+                focus(next);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Closes the preview and puts keyboard focus back on the row it showed, or
+/// on the list when that row is filtered out, so focus is never left on the
+/// removed pane.
+fn close_preview(preview: RwSignal<Option<i64>>) {
+    let Some(was) = preview.get_untracked() else {
+        return;
+    };
+    preview.set(None);
+    let found = document()
+        .get_element_by_id(&format!("finding-row-{was}"))
+        .or_else(|| document().get_element_by_id("findings-list"));
+    if let Some(el) = found {
+        focus(el);
+    }
+}
+
+/// The preview of the selected finding beside the list: enough to decide
+/// whether to open it. `data` is made by the page, outside its `Suspend`.
+#[component]
+fn PreviewPane(
+    engagement: i64,
+    selected: RwSignal<Option<i64>>,
+    data: Resource<Result<Option<FindingPreview>, ServerFnError>>,
+    /// No row matches the filters, so there is no list to sit against.
+    #[prop(into)]
+    alone: Signal<bool>,
+) -> impl IntoView {
+    view! {
+        <section
+            class=move || if alone.get() { PREVIEW_PANE_ALONE } else { PREVIEW_PANE }
+            id="finding-preview"
+            aria-label="Finding preview"
+        >
+            <div class="flex items-center justify-between gap-2">
+                <p class=PREVIEW_LABEL>"Preview"</p>
+                <button
+                    type="button"
+                    class="btn small"
+                    aria-label="Close preview"
+                    on:click=move |_| close_preview(selected)
+                >
+                    "Close"
+                </button>
+            </div>
+            <Transition fallback=|| view! { <p class="muted" role="status">"Loading…"</p> }>
+                {move || Suspend::new(async move {
+                    match data.await {
+                        Ok(Some(p)) => preview_body(engagement, p).into_any(),
+                        Ok(None) => ().into_any(),
+                        Err(_) => view! {
+                            <p class="muted" role="status">
+                                "This finding cannot be shown. It may have been deleted."
+                            </p>
+                        }
+                            .into_any(),
+                    }
+                })}
+            </Transition>
+        </section>
+    }
+}
+
+/// What the preview pane says about one finding. Captured text is a text
+/// node inside `<pre>`, so it stays inert.
+fn preview_body(engagement: i64, p: FindingPreview) -> impl IntoView {
+    let href = format!("/engagements/{engagement}/findings/{}", p.id);
+    let evidence_href = format!("{href}?tab=evidence");
+    let cut = |is_cut: bool| is_cut.then_some("\n…");
+    view! {
+        // Read out when another finding is selected; the pane itself is not
+        // a live region, so its details are not read on every change.
+        <p class="sr-only" role="status">{format!("Preview of {}", p.title)}</p>
+        <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+            <h2 class="m-0 text-md font-[600] text-balance wrap-anywhere">{p.title.clone()}</h2>
+            <SeverityTag severity=p.severity/>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+            <span class=fix_chip(p.fix_status)>{p.fix_status.label()}</span>
+            {p.review.map(|r| view! { <span class=review_chip(r)>"Review: " {r.label()}</span> })}
+            <span class="muted text-sm">
+                {match p.assignee {
+                    Some(name) => format!("Assigned to {name}"),
+                    None => "Not assigned".to_owned(),
+                }}
+            </span>
+        </div>
+        <div>
+            <h3 class=PREVIEW_LABEL>"Target"</h3>
+            {if p.target.is_empty() {
+                view! { <p class="muted text-sm">"No target recorded"</p> }.into_any()
+            } else {
+                view! { <p class="mono text-sm wrap-anywhere">{p.target}</p> }.into_any()
+            }}
+        </div>
+        <div>
+            <h3 class=PREVIEW_LABEL>"Description"</h3>
+            {if p.description.is_empty() {
+                view! { <p class="muted text-sm">"No description yet."</p> }.into_any()
+            } else {
+                view! { <p class=PREVIEW_TEXT>{p.description} {cut(p.description_cut)}</p> }.into_any()
+            }}
+        </div>
+        <div class="flex min-w-0 flex-col gap-1">
+            <h3 class=PREVIEW_LABEL>"Evidence"</h3>
+            {if p.evidence_count == 0 {
+                view! { <p><span class="chip warn">"No evidence yet"</span></p> }.into_any()
+            } else {
+                view! {
+                    <p class="text-sm">
+                        <a href=evidence_href>
+                            <span class="num">{p.evidence_count}</span>
+                            {if p.evidence_count == 1 { " item" } else { " items" }}
+                        </a>
+                        {(p.evidence_count > 1).then_some(", the first:")}
+                    </p>
+                }
+                    .into_any()
+            }}
+            {p.first_evidence.map(|ev| {
+                let shown = match ev.kind {
+                    EvidenceKind::Screenshot => view! {
+                        <img
+                            class="max-h-[12rem] max-w-full self-start rounded-base border border-rule object-contain"
+                            src=format!("/files/{}", ev.id)
+                            alt=ev.title.clone()
+                            loading="lazy"
+                        />
+                    }
+                        .into_any(),
+                    EvidenceKind::File => view! {
+                        <p class="mono text-sm wrap-anywhere">
+                            {ev.text}
+                            <span class="muted">" · download to open"</span>
+                        </p>
+                    }
+                        .into_any(),
+                    EvidenceKind::Http | EvidenceKind::Output => view! {
+                        <pre class="code max-h-[12rem] overflow-hidden text-xs">{ev.text} {cut(ev.text_cut)}</pre>
+                    }
+                        .into_any(),
+                };
+                view! {
+                    <p class="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+                        <span class="font-[500] wrap-anywhere">{ev.title}</span>
+                        <span class="chip neutral">{ev.kind.label()}</span>
+                    </p>
+                    {shown}
+                }
+            })}
+        </div>
+        <div>
+            <h3 class=PREVIEW_LABEL>"Last change"</h3>
+            <p class="mono text-sm">
+                <time datetime=p.updated_at.clone()>{p.updated_at.clone()}</time>
+            </p>
+        </div>
+        <p>
+            <a class="btn primary" href=href>"Open finding"</a>
+        </p>
+    }
+}
+
 #[component]
 pub fn FindingsPage() -> impl IntoView {
     let id = use_id("id");
@@ -303,6 +580,50 @@ pub fn FindingsPage() -> impl IntoView {
         },
         move |v| fix_filter.set(FixStatus::from_key(&v)),
     );
+    // Saved views of this page's filters. Created here, at the top of the
+    // page, so the server and the browser make its resource in the same order.
+    let saved_views = super::filter_bar::SavedViews::new("findings");
+    let current_filters = Signal::derive(move || {
+        crate::views_api::build_query([
+            ("q", query.get().trim()),
+            ("tax", tax_filter.get().trim()),
+            ("severity", severity_filter.get().map_or("", Severity::key)),
+            ("fix", fix_filter.get().map_or("", FixStatus::key)),
+            ("assignee", assignee_filter.get().trim()),
+        ])
+    });
+    let findings_path =
+        Signal::derive(move || format!("/engagements/{}/findings", id.get().unwrap_or_default()));
+    // The finding shown in the preview pane beside the list, kept in the
+    // address as `?preview=<id>`. `url_filter` applies it before the first
+    // render on the server and in the browser, and the resource is made here,
+    // not inside the `Suspend` below, so both make it in the same order.
+    let preview = RwSignal::new(None::<i64>);
+    super::url_filter(
+        "preview",
+        move || preview.get().map_or_else(String::new, |p| p.to_string()),
+        move |v| preview.set(v.parse().ok()),
+    );
+    // A memo, so the pane is built once when a finding is first selected and
+    // kept while the selection moves from row to row.
+    let preview_open = Memo::new(move |_| preview.with(Option::is_some));
+    let preview_data = Resource::new(
+        move || {
+            (
+                id.get(),
+                preview.get(),
+                ok_create.get(),
+                imported.get(),
+                live.tick(),
+            )
+        },
+        |(id, finding, ..)| async move {
+            match (id, finding) {
+                (Some(id), Some(finding)) => get_finding_preview(id, finding).await.map(Some),
+                _ => Ok(None),
+            }
+        },
+    );
     let navigate = use_navigate();
 
     Effect::new(move |_| {
@@ -320,6 +641,7 @@ pub fn FindingsPage() -> impl IntoView {
             severity_filter.set(None);
             fix_filter.set(None);
             assignee_filter.set(String::new());
+            preview.set(None);
             sort.set(SortKey::Severity);
             sort_dir.set(SortDir::Desc);
             let next_from = query_map
@@ -513,7 +835,33 @@ pub fn FindingsPage() -> impl IntoView {
                     } else {
                         view! {
                             <SeverityStrip counts=counts show_total=true/>
-                            <div class="toolbar" role="search" aria-label="Filter findings">
+                            // Filters, list and preview. Escape anywhere in the
+                            // list or the preview closes the preview.
+                            <div
+                                class=move || if preview_open.get() { LIST_WITH_PREVIEW } else { "" }
+                                on:keydown=move |ev| {
+                                    if ev.key() == "Escape" && preview.with_untracked(Option::is_some) {
+                                        let in_filters = event_target::<leptos::web_sys::Element>(&ev)
+                                            .closest(".toolbar")
+                                            .ok()
+                                            .flatten()
+                                            .is_some();
+                                        if !in_filters {
+                                            close_preview(preview);
+                                        }
+                                    }
+                                }
+                            >
+                            // Erased to AnyView, like the parts of the finding page:
+                            // it keeps the type of this page shallow for rustc.
+                            {view! {
+                            <super::filter_bar::FilterBar
+                                views=saved_views
+                                path=findings_path
+                                current=current_filters
+                                label="Filter findings"
+                                count=Signal::derive(move || format!("Showing {} of {total}", shown.with(Vec::len)))
+                            >
                                 <input
                                     class="toolbar-search"
                                     type="search"
@@ -576,14 +924,12 @@ pub fn FindingsPage() -> impl IntoView {
                                         .map(|k| view! { <option value=k.key()>{k.label()}</option> })
                                         .collect_view()}
                                 </select>
-                                <span class="toolbar-count" role="status">
-                                    {move || format!("Showing {} of {total}", shown.with(Vec::len))}
-                                </span>
-                            </div>
+                            </super::filter_bar::FilterBar>
+                            }.into_any()}
                             {move || {
                                 if shown.with(Vec::is_empty) {
                                     view! {
-                                        <div class="empty">
+                                        <div class=move || if preview_open.get() { NO_MATCH_BESIDE_PREVIEW } else { "empty" }>
                                             <h2>"No findings match"</h2>
                                             <p class="muted">
                                                 "Nothing matches the current search and filters."
@@ -606,7 +952,19 @@ pub fn FindingsPage() -> impl IntoView {
                                         .into_any()
                                 } else {
                                     view! {
-                                        <div class="table-wrap" tabindex="0" role="region" aria-label="Findings">
+                                        <div
+                                            class=move || if preview_open.get() { LIST_BESIDE_PREVIEW } else { "table-wrap" }
+                                            id="findings-list"
+                                            tabindex="0"
+                                            role="region"
+                                            aria-label="Findings"
+                                            aria-describedby="findings-list-help"
+                                        >
+                                            <p id="findings-list-help" class="sr-only">
+                                                "Select a row, or press Enter on it, to preview the finding beside the list. \
+                                                 With the preview open, the Up and Down arrow keys move to the next finding \
+                                                 and Escape closes it. The title opens the full finding."
+                                            </p>
                                             <table class="data-table findings-table">
                                                 <thead>
                                                     <tr>
@@ -615,23 +973,28 @@ pub fn FindingsPage() -> impl IntoView {
                                                                 "Severity"
                                                             </button>
                                                         </th>
-                                                        <th scope="col" class="num col-cvss" aria-sort=move || aria_sort(SortKey::Cvss)>
+                                                        <th scope="col" class="num col-cvss sm:@max-[44rem]/list:hidden" aria-sort=move || aria_sort(SortKey::Cvss)>
                                                             <button type="button" on:click=move |_| toggle_sort(SortKey::Cvss)>
                                                                 "Score"
                                                             </button>
                                                         </th>
                                                         <th scope="col" class="col-title">"Finding"</th>
                                                         <th scope="col" class="col-fix">"Status"</th>
-                                                        <th scope="col" class="col-target">"Target"</th>
+                                                        <th scope="col" class="col-target sm:@max-[60rem]/list:hidden">"Target"</th>
                                                         <th scope="col" class="num col-evidence">"Evidence"</th>
-                                                        <th scope="col" class="col-updated" aria-sort=move || aria_sort(SortKey::Updated)>
+                                                        <th scope="col" class="col-updated sm:@max-[60rem]/list:hidden" aria-sort=move || aria_sort(SortKey::Updated)>
                                                             <button type="button" on:click=move |_| toggle_sort(SortKey::Updated)>
                                                                 "Updated"
                                                             </button>
                                                         </th>
                                                     </tr>
                                                 </thead>
-                                                <tbody>
+                                                // One handler for all rows: a click on a row, or Enter
+                                                // on a focused row, selects it for the preview.
+                                                <tbody
+                                                    on:click=move |ev| row_clicked(&ev, preview)
+                                                    on:keydown=move |ev| row_key(&ev, preview)
+                                                >
                                                     {move || {
                                                         shown
                                                             .get()
@@ -645,18 +1008,20 @@ pub fn FindingsPage() -> impl IntoView {
                                                                 } else {
                                                                     view! { <span class="mono">{f.evidence_count}</span> }.into_any()
                                                                 };
-                                                                let fix_chip = match f.fix_status {
-                                                                    FixStatus::PendingFix | FixStatus::PartiallyFixed => "chip warn",
-                                                                    FixStatus::NotFixed => "chip danger",
-                                                                    FixStatus::Fixed => "chip ok",
-                                                                    FixStatus::RiskAccepted => "chip neutral",
-                                                                };
+                                                                let fix_chip = fix_chip(f.fix_status);
+                                                                let row_id = f.id;
                                                                 view! {
-                                                                    <tr>
+                                                                    <tr
+                                                                        class=FINDING_ROW
+                                                                        id=format!("finding-row-{row_id}")
+                                                                        data-finding=row_id
+                                                                        tabindex="0"
+                                                                        aria-current=move || (preview.get() == Some(row_id)).then_some("true")
+                                                                    >
                                                                         <td class="cell-severity" data-label="Severity">
                                                                             <SeverityTag severity=f.severity/>
                                                                         </td>
-                                                                        <td class="mono num cell-cvss" data-label="Score">{score}</td>
+                                                                        <td class="mono num cell-cvss sm:@max-[44rem]/list:hidden" data-label="Score">{score}</td>
                                                                         <th scope="row" class="finding-title-cell">
                                                                             <a class="font-[500] [&:hover]:underline-offset-2" href=href>{f.title}</a>
                                                                             {scope_flags.with_value(|s| super::scope::chip_for(s, f.id))}
@@ -669,7 +1034,7 @@ pub fn FindingsPage() -> impl IntoView {
                                                                             {f.target}
                                                                         </td>
                                                                         <td class="num cell-evidence" data-label="Evidence">{evidence}</td>
-                                                                        <td class="mono muted cell-updated" data-label="Updated">{f.updated_at}</td>
+                                                                        <td class="mono muted cell-updated sm:@max-[60rem]/list:hidden" data-label="Updated">{f.updated_at}</td>
                                                                     </tr>
                                                                 }
                                                             })
@@ -682,6 +1047,22 @@ pub fn FindingsPage() -> impl IntoView {
                                         .into_any()
                                 }
                             }}
+                            {move || {
+                                preview_open
+                                    .get()
+                                    .then(|| {
+                                        view! {
+                                            <PreviewPane
+                                                engagement=eid
+                                                selected=preview
+                                                data=preview_data
+                                                alone=Signal::derive(move || shown.with(Vec::is_empty))
+                                            />
+                                        }
+                                            .into_any()
+                                    })
+                            }}
+                            </div>
                         }
                             .into_any()
                     }}
@@ -2258,6 +2639,63 @@ pub(super) fn cvss_score(vector: &str) -> Option<f64> {
         .flatten()
 }
 
+/// The sections of the finding page. One shows at a time; which one is in
+/// the address as `?tab=<key>`, and the write-up is the default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Section {
+    WriteUp,
+    Evidence,
+    Review,
+    History,
+}
+
+impl Section {
+    const ALL: [Section; 4] = [
+        Section::WriteUp,
+        Section::Evidence,
+        Section::Review,
+        Section::History,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Section::WriteUp => "writeup",
+            Section::Evidence => "evidence",
+            Section::Review => "review",
+            Section::History => "history",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::WriteUp => "Write-up",
+            Section::Evidence => "Evidence",
+            Section::Review => "Review and retest",
+            Section::History => "History",
+        }
+    }
+
+    /// The section for `?tab=`. An unknown or missing key is the write-up,
+    /// or the evidence on the way back from an upload.
+    fn from_address(tab: Option<&str>, after_upload: bool) -> Self {
+        tab.and_then(|key| Self::ALL.into_iter().find(|s| s.key() == key))
+            .unwrap_or(if after_upload {
+                Section::Evidence
+            } else {
+                Section::WriteUp
+            })
+    }
+
+    /// The address of this section of a finding.
+    fn href(self, engagement: i64, finding: i64) -> String {
+        let page = format!("/engagements/{engagement}/findings/{finding}");
+        match self {
+            Section::WriteUp => page,
+            other => format!("{page}?tab={}", other.key()),
+        }
+    }
+}
+
 #[component]
 pub fn FindingPage() -> impl IntoView {
     let id = use_id("id");
@@ -2276,6 +2714,13 @@ pub fn FindingPage() -> impl IntoView {
     let query_map = use_query_map();
     let navigate = use_navigate();
     let had_upload = RwSignal::new(query_map.with_untracked(|q| q.get("upload").is_some()));
+    // The section shown, from `?tab=` in the address. Read from the router on
+    // the server and in the browser, so the first render is the same on both.
+    // Back from an upload (`?upload=`) the page opens on the evidence.
+    let section = Memo::new(move |_| {
+        query_map
+            .with(|q| Section::from_address(q.get("tab").as_deref(), q.get("upload").is_some()))
+    });
     let adding = RwSignal::new(had_upload.get_untracked());
     let link_open = RwSignal::new(false);
     let editing = RwSignal::new(false);
@@ -2408,7 +2853,7 @@ pub fn FindingPage() -> impl IntoView {
                 had_upload.set(false);
                 if let (Some(eid), Some(finding_id)) = (id.get_untracked(), fid.get_untracked()) {
                     navigate(
-                        &format!("/engagements/{eid}/findings/{finding_id}"),
+                        &Section::Evidence.href(eid, finding_id),
                         leptos_router::NavigateOptions {
                             replace: true,
                             scroll: false,
@@ -2549,7 +2994,42 @@ pub fn FindingPage() -> impl IntoView {
                         matches!(update.value().get(), Some(Ok(_)))
                             .then(|| view! { <p class="form-ok mb-5" role="status">"Finding saved."</p> })
                     }}
-                    <div class="detail-layout">
+                    // The four sections of the page. Real links, so the bar works
+                    // before the WASM loads; the section is in the address.
+                    {view! {
+                    <nav class="tabbar" aria-label="Finding sections">
+                        <div class="flex min-w-0 flex-wrap gap-2">
+                            {Section::ALL
+                                .into_iter()
+                                .map(|s| {
+                                    view! {
+                                        <a
+                                            class=SECTION_TAB
+                                            href=s.href(eid, finding_id)
+                                            aria-current=move || (section.get() == s).then_some("page")
+                                        >
+                                            {s.label()}
+                                            {(s == Section::Evidence)
+                                                .then(|| {
+                                                    view! {
+                                                        <span class=SECTION_TAB_COUNT>
+                                                            {evidence_count}
+                                                            <span class="sr-only">
+                                                                {if evidence_count == 1 { " item" } else { " items" }}
+                                                            </span>
+                                                        </span>
+                                                    }
+                                                })}
+                                        </a>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    </nav>
+                    }.into_any()}
+                    // Every section stays in the page and the ones not chosen are
+                    // hidden, so a half-filled form survives a look at another section.
+                    <div class="detail-layout" id="section-writeup" hidden=move || section.get() != Section::WriteUp>
                         {view! {
                         <div class="detail-main">
                             <section class="section" aria-labelledby="desc-h">
@@ -2568,6 +3048,136 @@ pub fn FindingPage() -> impl IntoView {
                                 editable=can_edit
                             />
                             <References refs=f.refs.clone()/>
+                        </div>
+                        }.into_any()}
+                        {view! {
+                        <aside class="detail-aside" aria-label="Finding details">
+                            <dl class="meta-list">
+                                <div>
+                                    <dt>"Severity"</dt>
+                                    <dd>
+                                        <SeverityTag severity=f.severity/>
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Risk score"</dt>
+                                    <dd>
+                                        {match crate::cvss::parse(&f.cvss_vector) {
+                                            Ok(c) if !f.cvss_vector.trim().is_empty() => view! {
+                                                <div class="flex flex-wrap items-center gap-2">
+                                                    <span class="mono num font-[600]">{format!("{:.1}", c.score)}</span>
+                                                    <span class="chip neutral">{c.label()}</span>
+                                                </div>
+                                                {c.owasp.map(|o| {
+                                                    view! {
+                                                        <span class="mono muted mt-0.5 block text-xs">
+                                                            {format!(
+                                                                "{} · L {:.3} ({}) · I {:.3} ({})",
+                                                                o.overall.label(),
+                                                                o.likelihood,
+                                                                o.likelihood_band.label(),
+                                                                o.impact,
+                                                                o.impact_band.label()
+                                                            )}
+                                                        </span>
+                                                    }
+                                                })}
+                                                <span class="mono muted mt-0.5 block text-xs wrap-anywhere">{f.cvss_vector.clone()}</span>
+                                            }
+                                                .into_any(),
+                                            _ => view! { <span class="muted">"Not scored"</span> }.into_any(),
+                                        }}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Checklist"</dt>
+                                    <dd>{checklist}</dd>
+                                </div>
+                                <div>
+                                    <dt>"Evidence"</dt>
+                                    <dd>
+                                        {if evidence_count == 0 {
+                                            view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
+                                        } else {
+                                            view! {
+                                                <a href=Section::Evidence.href(eid, finding_id)>
+                                                    <span class="num">{evidence_count}</span>
+                                                    {if evidence_count == 1 { " item" } else { " items" }}
+                                                </a>
+                                            }
+                                                .into_any()
+                                        }}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Fix status"</dt>
+                                    <dd>
+                                        <span class=fix_chip(f.fix_status)>{f.fix_status.label()}</span>
+                                        {f.retested_on.clone().map(|d| {
+                                            view! {
+                                                " "
+                                                <span class="mono muted">{d}</span>
+                                            }
+                                        })}
+                                    </dd>
+                                </div>
+                                {handoff
+                                    .clone()
+                                    .map(|h| {
+                                        view! {
+                                            <div>
+                                                <dt>"Review"</dt>
+                                                <dd>
+                                                    <span class=review_chip(h.review)>{h.review.label()}</span>
+                                                </dd>
+                                            </div>
+                                        }
+                                    })}
+                                <div>
+                                    <dt>"Updated"</dt>
+                                    <dd class="mono">{f.updated_at.clone()}</dd>
+                                </div>
+                            </dl>
+                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit state=assets/> }.into_any()}
+
+                            {(role.can_manage() && !foreign)
+                                .then(|| {
+                                    view! {
+                                        // Small text throughout, down to the confirmation dialog's title and messages.
+                                        <section
+                                            class="danger-zone mt-6 max-xl:mt-3 [&_h2]:text-md [&_p]:mt-1 [&_p]:mb-3 [&_p]:text-sm"
+                                            aria-labelledby="danger-h"
+                                        >
+                                            <h2 id="danger-h">"Delete finding"</h2>
+                                            <p class="muted">"Removes the finding and the evidence only on it. A PM can restore them from the Activity page."</p>
+                                            <ConfirmDelete
+                                                label="Delete finding"
+                                                aria_label=delete_label.clone()
+                                                close_on=ok_version(remove)
+                                                error=action_error(remove)
+                                            >
+                                                <ActionForm action=remove>
+                                                    <input type="hidden" name="id" value=eid/>
+                                                    <input type="hidden" name="finding_id" value=finding_id/>
+                                                    <button
+                                                        class="btn danger"
+                                                        type="submit"
+                                                        disabled=move || remove.pending().get()
+                                                        aria-busy=move || remove.pending().get().to_string()
+                                                    >
+                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete finding" }}
+                                                    </button>
+                                                </ActionForm>
+                                            </ConfirmDelete>
+                                        </section>
+                                    }
+                                })}
+                        </aside>
+                        }.into_any()}
+                    </div>
+                    {view! {
+                    <div id="section-evidence" hidden=move || section.get() != Section::Evidence>
+                        <div class="detail-main">
                             <section class="section finding-evidence" aria-labelledby="evidence-h">
                                 <div>
                                     <h2 id="evidence-h" class="flex items-baseline gap-2">
@@ -2644,132 +3254,50 @@ pub fn FindingPage() -> impl IntoView {
                                     }
                                 })}
                         </div>
-                        }.into_any()}
-                        {view! {
-                        <aside class="detail-aside" aria-label="Finding details">
-                            <dl class="meta-list">
-                                <div>
-                                    <dt>"Severity"</dt>
-                                    <dd>
-                                        <SeverityTag severity=f.severity/>
-                                    </dd>
-                                </div>
-                                <div>
-                                    <dt>"Risk score"</dt>
-                                    <dd>
-                                        {match crate::cvss::parse(&f.cvss_vector) {
-                                            Ok(c) if !f.cvss_vector.trim().is_empty() => view! {
-                                                <div class="flex flex-wrap items-center gap-2">
-                                                    <span class="mono num font-[600]">{format!("{:.1}", c.score)}</span>
-                                                    <span class="chip neutral">{c.label()}</span>
+                    </div>
+                    }.into_any()}
+                    {view! {
+                    <div class="detail-layout" id="section-review" hidden=move || section.get() != Section::Review>
+                        <div class="detail-main">
+                            <section class="section" aria-labelledby="state-h">
+                                <h2 id="state-h">"Review and retest"</h2>
+                                <dl class="meta-list">
+                                    <div>
+                                        <dt>"Fix status"</dt>
+                                        <dd>
+                                            <span class=fix_chip(f.fix_status)>{f.fix_status.label()}</span>
+                                            {f.retested_on.clone().map(|d| {
+                                                view! {
+                                                    " retested on "
+                                                    <span class="mono muted">{d}</span>
+                                                }
+                                            })}
+                                            {(!f.retest_note.is_empty())
+                                                .then(|| view! { <p class=REVIEW_NOTE>{f.retest_note.clone()}</p> })}
+                                        </dd>
+                                    </div>
+                                    {handoff
+                                        .clone()
+                                        .map(|h| {
+                                            view! {
+                                                <div>
+                                                    <dt>"Review"</dt>
+                                                    <dd>
+                                                        <span class=review_chip(h.review)>{h.review.label()}</span>
+                                                        {(!h.review_note.is_empty())
+                                                            .then(|| view! { <p class=REVIEW_NOTE>{h.review_note.clone()}</p> })}
+                                                    </dd>
                                                 </div>
-                                                {c.owasp.map(|o| {
-                                                    view! {
-                                                        <span class="mono muted mt-0.5 block text-xs">
-                                                            {format!(
-                                                                "{} · L {:.3} ({}) · I {:.3} ({})",
-                                                                o.overall.label(),
-                                                                o.likelihood,
-                                                                o.likelihood_band.label(),
-                                                                o.impact,
-                                                                o.impact_band.label()
-                                                            )}
-                                                        </span>
-                                                    }
-                                                })}
-                                                <span class="mono muted mt-0.5 block text-xs wrap-anywhere">{f.cvss_vector.clone()}</span>
                                             }
-                                                .into_any(),
-                                            _ => view! { <span class="muted">"Not scored"</span> }.into_any(),
-                                        }}
-                                    </dd>
-                                </div>
-                                <div>
-                                    <dt>"Checklist"</dt>
-                                    <dd>{checklist}</dd>
-                                </div>
-                                <div>
-                                    <dt>"Evidence"</dt>
-                                    <dd>
-                                        {if evidence_count == 0 {
-                                            view! { <span class="chip warn">"No evidence yet"</span> }.into_any()
-                                        } else {
-                                            view! {
-                                                <span class="num">{evidence_count}</span>
-                                                {if evidence_count == 1 { " item" } else { " items" }}
-                                            }
-                                                .into_any()
-                                        }}
-                                    </dd>
-                                </div>
-                                <div>
-                                    <dt>"Reported by"</dt>
-                                    <dd>{f.created_by.clone()}</dd>
-                                </div>
-                                <div>
-                                    <dt>"Updated"</dt>
-                                    <dd class="mono">{f.updated_at.clone()}</dd>
-                                </div>
-                                <div>
-                                    <dt>"Fix status"</dt>
-                                    <dd>
-                                        {
-                                            let fix_chip = match f.fix_status {
-                                                FixStatus::PendingFix | FixStatus::PartiallyFixed => "chip warn",
-                                                FixStatus::NotFixed => "chip danger",
-                                                FixStatus::Fixed => "chip ok",
-                                                FixStatus::RiskAccepted => "chip neutral",
-                                            };
-                                            view! {
-                                                <span class=fix_chip>{f.fix_status.label()}</span>
-                                                {f.retested_on.clone().map(|d| {
-                                                    view! {
-                                                        " "
-                                                        <span class="mono muted">{d}</span>
-                                                    }
-                                                })}
-                                                {(!f.retest_note.is_empty())
-                                                    .then(|| view! { <p class=REVIEW_NOTE>{f.retest_note.clone()}</p> })}
-                                            }
-                                        }
-                                    </dd>
-                                </div>
-                                {handoff
-                                    .clone()
-                                    .map(|h| {
-                                        let chip = match h.review {
-                                            ReviewState::Approved => "chip ok",
-                                            ReviewState::ChangesRequested => "chip warn",
-                                            ReviewState::Pending => "chip neutral",
-                                        };
-                                        view! {
-                                            <div>
-                                                <dt>"Review"</dt>
-                                                <dd>
-                                                    <span class=chip>{h.review.label()}</span>
-                                                    {(!h.review_note.is_empty())
-                                                        .then(|| view! { <p class=REVIEW_NOTE>{h.review_note.clone()}</p> })}
-                                                </dd>
-                                            </div>
-                                        }
-                                    })}
-                            </dl>
-                            {view! { <super::assets::FindingAssetsPanel engagement=eid finding=finding_id can=can_edit state=assets/> }.into_any()}
-
-                            {view! {
-                                <super::live::AssigneeField
-                                    engagement=eid
-                                    finding=finding_id
-                                    can_set=role.can_manage() && !field
-                                    state=assignee
-                                />
-                            }.into_any()}
+                                        })}
+                                </dl>
+                            </section>
                             {can_edit.then(|| {
                                 let current_status = f.fix_status;
                                 let current_date = f.retested_on.clone().unwrap_or_default();
                                 let current_note = f.retest_note.clone();
                                 view! {
-                                    <section class="section panel-static my-5" aria-labelledby="fix-h">
+                                    <section class="section panel-static max-w-[44rem]" aria-labelledby="fix-h">
                                         <h2 id="fix-h">"Retest"</h2>
                                         <ActionForm action=fix>
                                             <input type="hidden" name="id" value=eid/>
@@ -2828,7 +3356,7 @@ pub fn FindingPage() -> impl IntoView {
                                 .flatten()
                                 .map(|h| {
                                     view! {
-                                        <section class="section panel-static my-5" aria-labelledby="review-h">
+                                        <section class="section panel-static max-w-[44rem]" aria-labelledby="review-h">
                                             <h2 id="review-h">"Review"</h2>
                                             <ActionForm action=review>
                                                 <input type="hidden" name="id" value=eid/>
@@ -2872,41 +3400,69 @@ pub fn FindingPage() -> impl IntoView {
                                         </section>
                                     }
                                 })}
-                            {(role.can_manage() && !foreign)
-                                .then(|| {
+                        </div>
+                        <aside class="detail-aside" aria-label="Assignee">
+                            {view! {
+                                <super::live::AssigneeField
+                                    engagement=eid
+                                    finding=finding_id
+                                    can_set=role.can_manage() && !field
+                                    state=assignee
+                                />
+                            }.into_any()}
+                        </aside>
+                    </div>
+                    }.into_any()}
+                    {view! {
+                    <div id="section-history" hidden=move || section.get() != Section::History>
+                        <section class="section" aria-labelledby="history-h">
+                            <h2 id="history-h">"History"</h2>
+                            <dl class="meta-list max-w-[44rem]">
+                                <div>
+                                    <dt>"Reported by"</dt>
+                                    <dd>{f.created_by.clone()}</dd>
+                                </div>
+                                <div>
+                                    <dt>"Created"</dt>
+                                    <dd class="mono">
+                                        <time datetime=f.created_at.clone()>{f.created_at.clone()}</time>
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt>"Last change"</dt>
+                                    <dd class="mono">
+                                        <time datetime=f.updated_at.clone()>{f.updated_at.clone()}</time>
+                                    </dd>
+                                </div>
+                                {f.retested_on.clone().map(|d| {
                                     view! {
-                                        // Small text throughout, down to the confirmation dialog's title and messages.
-                                        <section
-                                            class="danger-zone mt-6 max-xl:mt-3 [&_h2]:text-md [&_p]:mt-1 [&_p]:mb-3 [&_p]:text-sm"
-                                            aria-labelledby="danger-h"
-                                        >
-                                            <h2 id="danger-h">"Delete finding"</h2>
-                                            <p class="muted">"Removes the finding and the evidence only on it. A PM can restore them from the Activity page."</p>
-                                            <ConfirmDelete
-                                                label="Delete finding"
-                                                aria_label=delete_label.clone()
-                                                close_on=ok_version(remove)
-                                                error=action_error(remove)
-                                            >
-                                                <ActionForm action=remove>
-                                                    <input type="hidden" name="id" value=eid/>
-                                                    <input type="hidden" name="finding_id" value=finding_id/>
-                                                    <button
-                                                        class="btn danger"
-                                                        type="submit"
-                                                        disabled=move || remove.pending().get()
-                                                        aria-busy=move || remove.pending().get().to_string()
-                                                    >
-                                                        {move || if remove.pending().get() { "Deleting…" } else { "Delete finding" }}
-                                                    </button>
-                                                </ActionForm>
-                                            </ConfirmDelete>
-                                        </section>
+                                        <div>
+                                            <dt>"Retested on"</dt>
+                                            <dd class="mono">{d}</dd>
+                                        </div>
                                     }
                                 })}
-                        </aside>
-                        }.into_any()}
+                                {handoff
+                                    .as_ref()
+                                    .map(|h| {
+                                        view! {
+                                            <div>
+                                                <dt>"Written on"</dt>
+                                                <dd>
+                                                    {if h.foreign { "Another RFWT; it came here in a handoff file." } else { "This RFWT" }}
+                                                </dd>
+                                            </div>
+                                        }
+                                    })}
+                            </dl>
+                            <p class="muted mt-4 text-sm">
+                                "Each change to this finding, with who made it and when, is on the "
+                                <a href=format!("/engagements/{eid}/activity")>"Activity page"</a>
+                                " of the engagement."
+                            </p>
+                        </section>
                     </div>
+                    }.into_any()}
                 }
                     .into_any()
             })}
@@ -3172,7 +3728,10 @@ const UPLOAD_MESSAGES: &[(&str, &str)] = &[
         "closed",
         "This engagement is closed. A PM can reopen it to make changes.",
     ),
-    ("error", "Upload failed. The server log has details."),
+    (
+        "error",
+        "The file was not saved. Try the upload again. If it fails again, RFWT could not write to its files folder: tell whoever runs this RFWT.",
+    ),
 ];
 
 #[component]

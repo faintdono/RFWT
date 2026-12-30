@@ -398,6 +398,9 @@ cores, arm64), one run each. The budget is what CI now enforces
 The two memory figures are not comparable: the second run had the example
 engagement seeded. Server render time under load is still not measured.
 
+The redesign in ADR-0004 passed both size budgets; section 6.5 says what
+was done about it.
+
 What phase 1 did differently from the plan in section 4, and why:
 
 - **`ETag` instead of hashed file names (4.1).** Each embedded file is sent
@@ -636,6 +639,38 @@ of (no size profiler was run, because nothing called for one).
 What is still large is the server binary (63 MB against a first target of
 40) and the image (140 MB against 60); section 6 lists the two options not
 tried yet: a static musl binary on an empty base image, and `opt-level = "s"`.
+
+### 6.5 After the redesign: view types erased in release builds
+
+The redesign (ADR-0004) added about 11,600 lines of view code and no
+dependency. CI then built the server at 76.9 MB (65.0 MB before, budget
+75 MB) and the WASM at 7.82 MB (6.45 MB before, budget 7 MB).
+
+The cause: in a release build Leptos compiled every nested view type in full.
+Development builds already avoided this with `--cfg erase_components`. Since
+2026-12-30 release builds use the flag too. Measured on the same laptop
+(macOS, arm64), same code, example engagement:
+
+| What | Full types | Erased |
+|---|---|---|
+| Server binary, stripped, site not embedded | 74.1 MB | 31.7 MB |
+| `rfwt.wasm` | 7.87 MB | 4.47 MB |
+| `rfwt.wasm`, brotli | 1.82 MB | 0.91 MB |
+| Server render, median of 60, Overview | 9.0 ms | 9.1 to 9.4 ms |
+| Server render, median of 60, Findings | 8.0 ms | 8.5 ms |
+| Page settled in Chrome, cold | 136 to 179 ms | 112 to 153 ms |
+| Same with the CPU slowed 4x | 540 to 563 ms | 447 to 505 ms |
+
+The server renders a page up to half a millisecond slower and the HTML is
+about 2% larger; the browser gets half the WASM and finishes sooner. No
+hydration error in 3 loads each of 8 pages.
+
+The server and the browser code must both be built with the flag or both
+without it: it changes the HTML markers hydration walks. The flag is set in
+`.cargo/config.toml`, in the Dockerfile, and in every CI release step.
+
+Not measured: the Linux binary with the site embedded (CI reports it), the
+Docker image, Windows, Firefox and Safari.
 
 ## 7. Trade-offs and open questions
 

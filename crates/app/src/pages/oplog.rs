@@ -3,6 +3,7 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
+use super::filter_bar::{FilterBar, SavedViews};
 use super::scan::ImportScan;
 use super::{
     Avatar, ConfirmDelete, Loading, action_error, error_view, findings::ok_trigger, form_status,
@@ -11,6 +12,7 @@ use super::{
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::assets_api::get_asset_matches;
 use crate::scope_api::get_scope;
+use crate::views_api::build_query;
 use crate::{
     api::*,
     model::{CurrentUser, FindingSummary, OplogEntry, Role, ScopeVerdict, Taxonomy},
@@ -34,6 +36,31 @@ fn matches(e: &OplogEntry, q: &str) -> bool {
         .iter()
         .any(|f| f.to_lowercase().contains(&q))
 }
+
+/// The filters beside the text search: one operator, a range of days (UTC,
+/// both included) and, from a link on the time line, one entry.
+#[derive(Clone, Default, PartialEq)]
+struct Narrow {
+    person: String,
+    from: String,
+    to: String,
+    entry: String,
+}
+
+impl Narrow {
+    fn shows(&self, e: &OplogEntry) -> bool {
+        // The first ten characters of an ISO time are its day.
+        let day = e.at.get(..10).unwrap_or_default();
+        (self.person.is_empty() || e.operator == self.person)
+            && (self.from.is_empty() || day >= self.from.as_str())
+            && (self.to.is_empty() || day <= self.to.as_str())
+            && (self.entry.is_empty() || e.id.to_string() == self.entry)
+    }
+}
+
+/// A day picker in the filter bar, with its label in front.
+const DATE_LABEL: &str =
+    "inline-flex items-center gap-1.5 text-sm whitespace-nowrap text-ink-muted";
 
 #[component]
 pub fn OplogPage() -> impl IntoView {
@@ -80,6 +107,33 @@ pub fn OplogPage() -> impl IntoView {
     // ATT&CK technique id (or name) of the entries, matched in the browser.
     let tax_filter = RwSignal::new(String::new());
     super::url_filter("tax", move || tax_filter.get(), move |v| tax_filter.set(v));
+    let person = RwSignal::new(String::new());
+    super::url_filter("person", move || person.get(), move |v| person.set(v));
+    let from = RwSignal::new(String::new());
+    super::url_filter("from", move || from.get(), move |v| from.set(v));
+    let to = RwSignal::new(String::new());
+    super::url_filter("to", move || to.get(), move |v| to.set(v));
+    // One entry by id: where a link from the time line lands.
+    let entry = RwSignal::new(String::new());
+    super::url_filter("entry", move || entry.get(), move |v| entry.set(v));
+    let narrow = Memo::new(move |_| Narrow {
+        person: person.get(),
+        from: from.get(),
+        to: to.get(),
+        entry: entry.get(),
+    });
+    // Saved views and the filters as they stand in the address.
+    let views = SavedViews::new("oplog");
+    let current = Signal::derive(move || {
+        build_query([
+            ("q", query.get().trim()),
+            ("tax", tax_filter.get().trim()),
+            ("person", person.get().as_str()),
+            ("from", from.get().as_str()),
+            ("to", to.get().as_str()),
+            ("entry", entry.get().as_str()),
+        ])
+    });
     let taxonomy = Resource::new(
         move || (id.get(), ok_add.get(), ok_remove.get(), imported.get()),
         |(id, ..)| with_id(id, crate::taxonomy_api::get_taxonomy),
@@ -92,6 +146,10 @@ pub fn OplogPage() -> impl IntoView {
         if prev.is_some_and(|p| p != cur) {
             query.set(String::new());
             tax_filter.set(String::new());
+            person.set(String::new());
+            from.set(String::new());
+            to.set(String::new());
+            entry.set(String::new());
             adding.set(false);
             add.clear();
             remove.clear();
@@ -152,9 +210,15 @@ pub fn OplogPage() -> impl IntoView {
                                         })
                                     })
                                 };
-                                let shows = move |e: &OplogEntry, q: &str, tax: &str| {
-                                    matches(e, q) && super::taxonomy::tags_match(tags_of(e.id).as_ref(), tax)
+                                let shows = move |e: &OplogEntry, q: &str, tax: &str, narrow: &Narrow| {
+                                    narrow.shows(e)
+                                        && matches(e, q)
+                                        && super::taxonomy::tags_match(tags_of(e.id).as_ref(), tax)
                                 };
+                                // Everyone who logged an entry, for the person filter.
+                                let mut operators: Vec<String> = list.iter().map(|e| e.operator.clone()).collect();
+                                operators.sort_by_key(|o| o.to_lowercase());
+                                operators.dedup();
                                 let empty = list.is_empty();
                                 let total = list.len();
                                 let list = StoredValue::new(list);
@@ -233,7 +297,17 @@ pub fn OplogPage() -> impl IntoView {
                                             .into_any()
                                     } else {
                                         view! {
-                                            <div class="toolbar" role="search" aria-label="Filter operation log">
+                                            <FilterBar
+                                                views=views
+                                                path=format!("/engagements/{eid}/oplog")
+                                                current=current
+                                                label="Filter operation log"
+                                                count=Signal::derive(move || {
+                                                    let (q, tax, narrow) = (query.get(), tax_filter.get(), narrow.get());
+                                                    let n = list.with_value(|l| l.iter().filter(|e| shows(e, &q, &tax, &narrow)).count());
+                                                    format!("Showing {n} of {total}")
+                                                })
+                                            >
                                                 <input
                                                     id="oplog-q"
                                                     class="toolbar-search"
@@ -245,22 +319,57 @@ pub fn OplogPage() -> impl IntoView {
                                                     on:input=move |ev| query.set(event_target_value(&ev))
                                                 />
                                                 <super::taxonomy::TaxonomyFilter value=tax_filter label="ATT&CK technique…"/>
-                                                <span class="toolbar-count" role="status">
-                                                    {move || {
-                                                        let (q, tax) = (query.get(), tax_filter.get());
-                                                        let n = list.with_value(|l| l.iter().filter(|e| shows(e, &q, &tax)).count());
-                                                        format!("Showing {n} of {total}")
-                                                    }}
-                                                </span>
-                                            </div>
+                                                <select
+                                                    class="toolbar-select"
+                                                    aria-label="Filter by person"
+                                                    prop:value=move || person.get()
+                                                    on:change=move |ev| person.set(event_target_value(&ev))
+                                                >
+                                                    <option value="">"Person: Anyone"</option>
+                                                    {operators
+                                                        .into_iter()
+                                                        .map(|o| {
+                                                            let name = o.clone();
+                                                            view! {
+                                                                <option value=o.clone() selected=move || person.with(|p| *p == name)>
+                                                                    {o.clone()}
+                                                                </option>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                </select>
+                                                <label class=DATE_LABEL>
+                                                    "From"
+                                                    <input
+                                                        class="toolbar-select"
+                                                        type="date"
+                                                        value=move || from.get()
+                                                        prop:value=move || from.get()
+                                                        on:change=move |ev| from.set(event_target_value(&ev))
+                                                    />
+                                                </label>
+                                                <label class=DATE_LABEL>
+                                                    "To"
+                                                    <input
+                                                        class="toolbar-select"
+                                                        type="date"
+                                                        value=move || to.get()
+                                                        prop:value=move || to.get()
+                                                        on:change=move |ev| to.set(event_target_value(&ev))
+                                                    />
+                                                </label>
+                                                <Show when=move || !entry.with(String::is_empty)>
+                                                    <span class="chip action">"One entry, from a link"</span>
+                                                </Show>
+                                            </FilterBar>
                                             {move || {
-                                                let (q, tax) = (query.get(), tax_filter.get());
-                                                let shown: Vec<OplogEntry> = list.with_value(|l| l.iter().filter(|e| shows(e, &q, &tax)).cloned().collect());
+                                                let (q, tax, narrow) = (query.get(), tax_filter.get(), narrow.get());
+                                                let shown: Vec<OplogEntry> = list.with_value(|l| l.iter().filter(|e| shows(e, &q, &tax, &narrow)).cloned().collect());
                                                 if shown.is_empty() {
                                                     return view! {
                                                         <div class="empty">
                                                             <h2>"No entries match"</h2>
-                                                            <p class="muted">"Try a host name, tool, operator or part of the command."</p>
+                                                            <p class="muted">"Try a host name, tool, operator or part of the command, or clear the person and dates."</p>
                                                         </div>
                                                     }
                                                         .into_any();
