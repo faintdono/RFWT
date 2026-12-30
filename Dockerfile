@@ -21,6 +21,10 @@ RUN rustup target add wasm32-unknown-unknown \
     && rm -rf /tmp/cargo-leptos /tmp/cargo-leptos.tar.gz \
     && cargo leptos --version
 COPY . .
+# Leptos view types are erased, as in development (.cargo/config.toml is not
+# in the build context): the binary and the WASM come out less than half the
+# size and no slower. Server and browser must both be built with the flag.
+ENV RUSTFLAGS="--cfg erase_components"
 # The crate downloads and compiled dependencies are kept between builds on the
 # same machine, so a rebuild only compiles what changed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -367,7 +367,7 @@ To build it yourself on Windows:
 ```powershell
 cargo leptos build --release
 $env:LEPTOS_OUTPUT_NAME = "rfwt"; $env:RFWT_EMBED_SITE = "target/site"
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
+$env:RUSTFLAGS = "-C target-feature=+crt-static --cfg erase_components"
 cargo build -p rfwt-server --release --target x86_64-pc-windows-msvc
 ```
 

@@ -11,7 +11,7 @@ target/
 .git/
 .claude/
 .impeccable/
-# Dev-only compiler flags; release images build without them.
+# Local compiler flags; the Dockerfile sets the one it needs itself.
 .cargo/config.toml
 .env
 **/*.pem

@@ -1,9 +1,15 @@
-# Dev builds only. Release builds must not use this flag: the Docker build
-# context leaves this file out, and CI release steps set an empty RUSTFLAGS.
-# For a local release build, run it with RUSTFLAGS="" as well.
+# Every build, development and release, erases Leptos view types. cargo-leptos
+# passes this flag in dev mode; setting it here makes plain `cargo build`,
+# `cargo test` and release builds match.
 #
-# cargo-leptos passes this flag in dev mode; setting it here makes plain
-# `cargo build` and `cargo test` match. Without it the debug info spells out
-# every nested Leptos view type and the rfwt-server rlib grows past 10 GB.
+# Without it the debug info spells out every nested Leptos view type and the
+# rfwt-server rlib grows past 10 GB; in release the server came out at 74 MB
+# instead of 32 MB and the WASM at 7.9 MB instead of 4.5 MB, with no gain in
+# render time (docs/system-design.md, section 6.5).
+#
+# The server and the browser code must both be built with it or both without:
+# the flag changes the HTML markers that hydration walks. The Docker build
+# context leaves this file out, so the Dockerfile and the CI release steps
+# set the flag themselves; a step that sets RUSTFLAGS must include it.
 [build]
 rustflags = ["--cfg", "erase_components"]
