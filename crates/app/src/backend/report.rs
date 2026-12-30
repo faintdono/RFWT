@@ -229,7 +229,13 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
             .iter()
             .filter(|r| owner(r.9, r.10))
             .map(|r| {
-                let red = redactions.get(&r.0);
+                // Redacted text for text evidence, a redacted copy for a
+                // screenshot; a redaction of the other shape is not applied.
+                let red = redactions.get(&r.0).filter(|x| match r.1.as_str() {
+                    "screenshot" => x.file_name.is_some(),
+                    "file" => false,
+                    _ => x.file_name.is_none(),
+                });
                 Evidence {
                     id: r.0,
                     kind: r.1.clone(),
@@ -677,6 +683,21 @@ fn inline(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Text on one line with the characters Markdown and HTML act on escaped.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    for c in inline(text).chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '!' | '&'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Text as inline code. A backtick inside would end the code span.
 fn code(text: &str) -> String {
     format!("`{}`", inline(text).replace('`', "'"))
@@ -701,7 +722,13 @@ pub fn sysreptor_json(export: &Export) -> Result<String, AppError> {
                 if !details.is_empty() {
                     details.push_str("\n\n");
                 }
-                details.push_str(&format!("**{}**\n\n", e.title.trim()));
+                // Titles and file names are typed by people: kept from
+                // acting as Markdown in the report field they land in.
+                details.push_str(&format!(
+                    "**{}**{}\n\n",
+                    plain(&e.title),
+                    if e.redacted { " (redacted copy)" } else { "" }
+                ));
                 match e.kind.as_str() {
                     "http" => {
                         details.push_str(&fenced("http", &e.body));
@@ -712,8 +739,8 @@ pub fn sysreptor_json(export: &Export) -> Result<String, AppError> {
                     }
                     "output" => details.push_str(&fenced("text", &e.body)),
                     _ => details.push_str(&format!(
-                        "File `{}`, SHA-256 `{}` (not included; add it in SysReptor).",
-                        e.file_name.as_deref().unwrap_or("screenshot"),
+                        "File {}, SHA-256 `{}` (not included; add it in SysReptor).",
+                        code(e.file_name.as_deref().unwrap_or("screenshot")),
                         e.sha256
                     )),
                 }

@@ -3708,3 +3708,286 @@ async fn evidence_and_log_entries_keep_their_asset_links_in_handoff_files() {
     .unwrap();
     assert_eq!(links(&field).await, (0, 1));
 }
+
+/// The start of a PNG that says it is `w` by `h` pixels.
+fn sized_png(w: u32, h: u32, tag: u8) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&[tag; 16]);
+    v
+}
+
+#[tokio::test]
+async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
+    use crate::backend::{AppError, redaction};
+    use crate::model::Region;
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("imgred-hub");
+    let field_dir = TempDir::new("imgred-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let shot = one(
+        &hub,
+        "SELECT MIN(id) FROM evidence WHERE engagement_id = ? AND kind = 'screenshot'",
+        hub_eid,
+    )
+    .await;
+    let boxes = [Region {
+        x: 10,
+        y: 10,
+        w: 20,
+        h: 20,
+    }];
+    let copy = sized_png(100, 50, 7);
+    let tess = user(2, "tess");
+
+    // Refused: no box, a box outside the image, something that is no PNG.
+    for (bytes, regions) in [
+        (copy.clone(), vec![]),
+        (
+            copy.clone(),
+            vec![Region {
+                x: 90,
+                y: 10,
+                w: 20,
+                h: 20,
+            }],
+        ),
+        (b"GIF89a not a png".to_vec(), boxes.to_vec()),
+    ] {
+        assert!(matches!(
+            redaction::save_image(
+                &hub,
+                &hub_dir.0,
+                hub_eid,
+                &pm(),
+                true,
+                shot,
+                &bytes,
+                &regions
+            )
+            .await,
+            Err(AppError::Invalid(_))
+        ));
+    }
+    assert_eq!(redaction::shown_file(&hub, shot).await.unwrap(), None);
+
+    let info = redaction::save_image(&hub, &hub_dir.0, hub_eid, &pm(), true, shot, &copy, &boxes)
+        .await
+        .unwrap();
+    assert_eq!(info.spans, 1);
+    let (name, mime) = redaction::shown_file(&hub, shot).await.unwrap().unwrap();
+    assert_eq!(mime, "image/png");
+    assert_eq!(std::fs::read(hub_dir.0.join(&name)).unwrap(), copy);
+    // The original file and its hash are as they were.
+    let (original_sha,): (String,) = sqlx::query_as("SELECT sha256 FROM evidence WHERE id = ?")
+        .bind(shot)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    assert_eq!(info.original_sha256, original_sha);
+    assert_ne!(info.redacted_sha256, original_sha);
+
+    // The original: the PM and the person who made the copy, nobody else.
+    redaction::allow_original_file(&hub, hub_eid, &pm(), true, true, shot)
+        .await
+        .unwrap();
+    assert!(matches!(
+        redaction::allow_original_file(&hub, hub_eid, &tess, false, true, shot).await,
+        Err(AppError::Forbidden)
+    ));
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM activity WHERE engagement_id = ?
+             AND action = 'redaction.original_viewed'",
+            hub_eid
+        )
+        .await,
+        1
+    );
+
+    // The copy travels in the handoff file, and the field copy shows it.
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let opened = open(&issue.file, PASS).unwrap();
+    let sent = opened
+        .contents
+        .redactions
+        .iter()
+        .find(|r| r.image.is_some())
+        .expect("the redaction of the screenshot");
+    assert_eq!(sent.image.as_ref().unwrap().regions, boxes);
+    assert_eq!(opened.contents.blobs[&sent.redacted_sha256], copy);
+    let field = empty_instance().await;
+    let eid = import_issue(&field, &field_dir.0, &opened, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let field_shot = one(
+        &field,
+        "SELECT MIN(id) FROM evidence WHERE engagement_id = ? AND kind = 'screenshot'",
+        eid,
+    )
+    .await;
+    let (field_name, _) = redaction::shown_file(&field, field_shot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(field_dir.0.join(&field_name)).unwrap(), copy);
+
+    // A copy with boxes belongs to a screenshot. Pointed at text evidence
+    // (or an attached file) it would swap what is served for that evidence
+    // without the pages saying so: the whole package is refused.
+    let mut wrong = open(&issue.file, PASS).unwrap();
+    let text_evidence = wrong
+        .contents
+        .evidence
+        .iter()
+        .find(|e| !matches!(e.kind.as_str(), "screenshot" | "file"))
+        .expect("the example has text evidence")
+        .uuid
+        .clone();
+    wrong
+        .contents
+        .redactions
+        .iter_mut()
+        .find(|r| r.image.is_some())
+        .unwrap()
+        .evidence_uuid = text_evidence;
+    let other_dir = TempDir::new("imgred-wrong");
+    let other = empty_instance().await;
+    assert!(
+        import_issue(&other, &other_dir.0, &wrong, "tess", true)
+            .await
+            .is_err()
+    );
+    // So is a copy whose boxes lie outside it.
+    let mut outside = open(&issue.file, PASS).unwrap();
+    outside
+        .contents
+        .redactions
+        .iter_mut()
+        .find(|r| r.image.is_some())
+        .unwrap()
+        .image
+        .as_mut()
+        .unwrap()
+        .regions[0]
+        .w = 5_000;
+    let outside_dir = TempDir::new("imgred-outside");
+    let fresh = empty_instance().await;
+    assert!(
+        import_issue(&fresh, &outside_dir.0, &outside, "tess", true)
+            .await
+            .is_err()
+    );
+
+    // A package whose copy was taken out does not open.
+    let mut without = entries_of(&issue.file);
+    without.remove(&format!("blobs/{}", sent.redacted_sha256));
+    assert!(open(&repack(&without), PASS).is_err());
+
+    // Made again, the old copy's file goes; removed, the original shows again
+    // and the next file takes the redaction away on the field copy too.
+    let second = sized_png(100, 50, 8);
+    redaction::save_image(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        &pm(),
+        true,
+        shot,
+        &second,
+        &boxes,
+    )
+    .await
+    .unwrap();
+    assert!(!hub_dir.0.join(&name).exists());
+    let (second_name, _) = redaction::shown_file(&hub, shot).await.unwrap().unwrap();
+    redaction::remove(&hub, hub_eid, &pm(), true, shot)
+        .await
+        .unwrap();
+    redaction::sweep(&hub, &hub_dir.0).await.unwrap();
+    assert!(!hub_dir.0.join(&second_name).exists());
+    assert_eq!(redaction::shown_file(&hub, shot).await.unwrap(), None);
+
+    let next = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&next.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        redaction::shown_file(&field, field_shot).await.unwrap(),
+        None
+    );
+    assert!(!field_dir.0.join(&field_name).exists());
+}
+
+#[tokio::test]
+async fn a_return_cannot_write_into_another_rfwts_history() {
+    use import::apply;
+
+    let hub_dir = TempDir::new("history-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let field_dir = TempDir::new("history-field");
+    let (_field, _, mut opened) =
+        stranger_return(&hub, &hub_dir.0, hub_eid, &field_dir.0, "Real work").await;
+
+    // The field copy adds an entry to a chain that is not its own: here a
+    // made-up RFWT, in practice another pentester's. Stored, the real
+    // packages of that RFWT would be refused for differing from it.
+    let other = "0123456789abcdef0123456789abcdef";
+    let own = opened
+        .contents
+        .activity
+        .iter()
+        .find(|a| a.instance_id == opened.manifest.signer.instance_id)
+        .expect("the field copy has history of its own")
+        .clone();
+    let mut forged = own.clone();
+    forged.uuid = "99999999-9999-4999-8999-999999999999".into();
+    forged.instance_id = other.into();
+    forged.lseq = 1;
+    forged.summary = "Something the other pentester never did".into();
+    opened.contents.activity.push(forged);
+
+    let applied = apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    let (planted,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ? AND instance_id = ?")
+            .bind(hub_eid)
+            .bind(other)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert_eq!(
+        planted, 0,
+        "an entry was written into another RFWT's history"
+    );
+    assert!(
+        applied
+            .changes
+            .warnings
+            .iter()
+            .any(|w| w.contains("another RFWT")),
+        "{:?}",
+        applied.changes.warnings
+    );
+    // Its own history still arrives.
+    let (arrived,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM activity WHERE engagement_id = ? AND uuid = ?")
+            .bind(hub_eid)
+            .bind(&own.uuid)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert_eq!(arrived, 1);
+}

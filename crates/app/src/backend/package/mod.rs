@@ -423,6 +423,18 @@ pub struct RedactionData {
     /// Instance that owns this row (only it changes or deletes it).
     #[serde(default)]
     pub origin: String,
+    /// Set for the redacted copy of a screenshot: the copy is the file
+    /// `blobs/<redacted_sha256>`, and `body`, `body2` and `spans` are empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<RedactionImageData>,
+}
+
+/// What is recorded about the redacted copy of a screenshot.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RedactionImageData {
+    pub mime: String,
+    /// The boxes drawn over the original, in its pixels.
+    pub regions: Vec<crate::model::Region>,
 }
 
 // Taxonomy -------------------------------------------------------------
@@ -663,7 +675,9 @@ fn chain_heads(
 }
 
 /// Checks that every evidence file is either in the package exactly once
-/// or named in `omitted`, and that nothing else is.
+/// or named in `omitted`, that the redacted copy of every redacted
+/// screenshot is in the package (a copy is never left out: without it the
+/// receiver would show the original), and that nothing else is.
 fn check_blobs(contents: &Contents, omitted: &[String]) -> Result<(), PackageError> {
     let needed: BTreeSet<&str> = contents
         .evidence
@@ -671,8 +685,19 @@ fn check_blobs(contents: &Contents, omitted: &[String]) -> Result<(), PackageErr
         .filter(|e| matches!(e.kind.as_str(), "screenshot" | "file"))
         .map(|e| e.sha256.as_str())
         .collect();
+    let copies: BTreeSet<&str> = contents
+        .redactions
+        .iter()
+        .filter(|r| r.image.is_some())
+        .map(|r| r.redacted_sha256.as_str())
+        .collect();
+    if let Some(missing) = copies.iter().find(|s| !contents.blobs.contains_key(**s)) {
+        return Err(PackageError::tampered(format!(
+            "redacted copy {missing} is missing"
+        )));
+    }
     for (sha, bytes) in &contents.blobs {
-        if !needed.contains(sha.as_str()) {
+        if !needed.contains(sha.as_str()) && !copies.contains(sha.as_str()) {
             return Err(PackageError::tampered(format!(
                 "unreferenced file blobs/{sha}"
             )));

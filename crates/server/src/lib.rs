@@ -19,7 +19,7 @@ mod embedded_site {
 use axum::{
     Form, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -33,11 +33,12 @@ use rfwt_app::{
         auth::{MSG_CLOSED, Need, authorize, user_from_headers},
         capture, checklists,
         files::{
-            MAX_LOGO_BYTES, max_attachment_bytes, owner_engagement, store_brand_logo, store_upload,
+            MAX_LOGO_BYTES, MAX_UPLOAD_BYTES, max_attachment_bytes, owner_engagement,
+            store_brand_logo, store_upload,
         },
-        report,
+        redaction, report,
     },
-    model::EvidenceOwner,
+    model::{EvidenceOwner, Region},
     shell,
 };
 
@@ -126,6 +127,11 @@ pub fn router_with_setup(
         .route(
             "/capture",
             post(capture_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
+        )
+        // The redacted copy of a screenshot, drawn in the browser.
+        .route(
+            "/redact-image",
+            post(redact_image).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
         )
         .route("/files/{id}", get(evidence_file))
         .route("/files/{id}/download", get(evidence_download))
@@ -525,6 +531,77 @@ async fn capture_file(
     .await
     {
         Ok(saved) => axum::Json(saved).into_response(),
+        Err(e) => fail(e),
+    }
+}
+
+/// `POST /redact-image`: the redacted copy of a screenshot, drawn by the
+/// page's script and answered with JSON. Fields: `id` (the engagement),
+/// `evidence_id`, `regions` (JSON: the boxes, in the original's pixels) and
+/// `file` (the copy, a PNG). The original is not touched.
+async fn redact_image(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    mut form: Multipart,
+) -> Response {
+    let app = &state.app;
+    let user = match user_from_headers(&app.pool, &headers).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return fail(AppError::Unauthorized),
+        Err(e) => return fail(e),
+    };
+    let (mut engagement_id, mut evidence_id, mut regions, mut bytes) = (None, None, None, None);
+    loop {
+        match form.next_field().await {
+            Ok(Some(field)) => match field.name() {
+                Some("id") => {
+                    engagement_id = field.text().await.ok().and_then(|v| v.parse::<i64>().ok())
+                }
+                Some("evidence_id") => {
+                    evidence_id = field.text().await.ok().and_then(|v| v.parse::<i64>().ok())
+                }
+                Some("regions") => {
+                    regions = field
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_str::<Vec<Region>>(&v).ok())
+                }
+                Some("file") => match field.bytes().await {
+                    Ok(b) => bytes = Some(b),
+                    // 413 when the body is over the limit, else 400.
+                    Err(e) => return e.status().into_response(),
+                },
+                _ => {}
+            },
+            Ok(None) => break,
+            Err(e) => return e.status().into_response(),
+        }
+    }
+    let (Some(engagement_id), Some(evidence_id), Some(regions), Some(bytes)) =
+        (engagement_id, evidence_id, regions, bytes)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // The role is checked on the engagement named in the form; evidence of
+    // any other engagement is then refused as not found.
+    let role = match authorize(&app.pool, &user, engagement_id, Need::Contribute).await {
+        Ok(role) => role,
+        Err(e) => return fail(e),
+    };
+    match redaction::save_image(
+        &app.pool,
+        &app.files_dir,
+        engagement_id,
+        &user,
+        role.can_manage(),
+        evidence_id,
+        &bytes,
+        &regions,
+    )
+    .await
+    {
+        Ok(info) => axum::Json(info).into_response(),
         Err(e) => fail(e),
     }
 }
@@ -1358,8 +1435,30 @@ async fn evidence_file(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    Query(query): Query<FileQuery>,
 ) -> Response {
-    file_response(&state.app, &headers, id, Disposition::Inline).await
+    file_response(
+        &state.app,
+        &headers,
+        id,
+        Disposition::Inline,
+        query.original(),
+    )
+    .await
+}
+
+/// `?original=1` asks for the original of a screenshot that has a redacted
+/// copy. Only a PM, or the person who made the copy, gets it, and it is logged.
+#[derive(serde::Deserialize, Default)]
+struct FileQuery {
+    #[serde(default)]
+    original: Option<String>,
+}
+
+impl FileQuery {
+    fn original(&self) -> bool {
+        self.original.as_deref() == Some("1")
+    }
 }
 
 /// `GET /files/{id}/download`: the same file, saved under the uploader's file name.
@@ -1367,8 +1466,16 @@ async fn evidence_download(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    Query(query): Query<FileQuery>,
 ) -> Response {
-    file_response(&state.app, &headers, id, Disposition::Download).await
+    file_response(
+        &state.app,
+        &headers,
+        id,
+        Disposition::Download,
+        query.original(),
+    )
+    .await
 }
 
 async fn file_response(
@@ -1376,8 +1483,9 @@ async fn file_response(
     headers: &HeaderMap,
     id: i64,
     disposition: Disposition,
+    original: bool,
 ) -> Response {
-    match serve_file(app, headers, id, disposition).await {
+    match serve_file(app, headers, id, disposition, original).await {
         Ok(response) => response,
         Err(e) => (e.status(), e.to_string()).into_response(),
     }
@@ -1419,11 +1527,12 @@ async fn serve_file(
     headers: &HeaderMap,
     id: i64,
     disposition: Disposition,
+    want_original: bool,
 ) -> Result<Response, AppError> {
     let user = user_from_headers(&app.pool, headers)
         .await?
         .ok_or(AppError::Unauthorized)?;
-    let (engagement_id, file_name, mime, original): (
+    let (engagement_id, file_name, mime, mut original): (
         i64,
         Option<String>,
         Option<String>,
@@ -1434,11 +1543,29 @@ async fn serve_file(
     .bind(id)
     .fetch_one(&app.pool)
     .await?;
-    authorize(&app.pool, &user, engagement_id, Need::Read).await?;
+    let role = authorize(&app.pool, &user, engagement_id, Need::Read).await?;
 
-    let (Some(file_name), Some(mime)) = (file_name, mime) else {
+    let (Some(mut file_name), Some(mut mime)) = (file_name, mime) else {
         return Err(AppError::NotFound);
     };
+    // A screenshot with a redacted copy is sent as that copy to everyone.
+    // The original goes only to who may see it, on request.
+    if want_original {
+        redaction::allow_original_file(
+            &app.pool,
+            engagement_id,
+            &user,
+            role.can_manage(),
+            role.can_contribute(),
+            id,
+        )
+        .await?;
+    } else if let Some((copy, copy_mime)) = redaction::shown_file(&app.pool, id).await? {
+        file_name = copy;
+        mime = copy_mime;
+        // Saved under a name that says what it is, and with the right ending.
+        original = original.map(|name| format!("{name}.redacted.png"));
+    }
     let (mime, disposition) = safe_type(mime, disposition);
     if disposition == Disposition::Download {
         let label = activity::evidence_label(&app.pool, id).await?;

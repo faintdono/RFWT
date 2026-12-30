@@ -98,6 +98,8 @@ pub struct UpdateFindingInput {
     /// The `revision` the caller last read. When present, the update is
     /// refused if the finding's text changed since, so nobody's edit is
     /// overwritten unseen. Without it the update is applied as before.
+    /// It covers the text fields only: `cwe`, `attack` and `owasp` replace
+    /// whatever ids the finding has, and are saved after the text.
     pub revision: Option<String>,
 }
 
@@ -1163,9 +1165,15 @@ pub async fn evidence_file(
     .bind(engagement_id)
     .fetch_optional(pool)
     .await?;
-    let Some((Some(file_name), Some(mime), original)) = row else {
+    let Some((Some(mut file_name), Some(mut mime), mut original)) = row else {
         return Err(AppError::NotFound);
     };
+    // A token always gets the redacted copy of a screenshot that has one.
+    if let Some((copy, copy_mime)) = super::redaction::shown_file(pool, evidence_id).await? {
+        file_name = copy;
+        mime = copy_mime;
+        original = original.map(|name| format!("{name}.redacted.png"));
+    }
     let label = activity::evidence_label(pool, evidence_id).await?;
     activity::record(
         pool,

@@ -33,7 +33,7 @@ Done: any file can be attached as evidence (50 MB by default, download only), th
 
 ## Phase 3: accounts and data protection
 
-Done: two-step sign-in with time-based codes ([ADR-0003](adr/0003-two-step-sign-in.md)); redacted copies of text evidence, with the original and its hash kept.
+Done: two-step sign-in with time-based codes ([ADR-0003](adr/0003-two-step-sign-in.md)); redacted copies of text evidence and of screenshots (boxes drawn over the image in the browser), with the original and its hash kept and the original shown only to a PM, on request and logged.
 
 Each of the first two items needs an architecture decision record in `docs/adr/`.
 
@@ -41,7 +41,8 @@ Each of the first two items needs an architecture decision record in `docs/adr/`
 |---|---|---|---|---|
 | OIDC or LDAP | None | A firm's directory can sign users in; engagement roles stay in RFWT | L | |
 | Encryption at rest | Handoff files are encrypted and signed; the database and files folder are not encrypted by the application. A local workspace on a laptop or a USB stick relies on an encrypted disk, and its first-run page says so | Decided: require an encrypted volume, or encrypt in the application. If the second: database and files are unreadable without the key | M | |
-| Redaction of images | Text evidence only | A screenshot can be redacted the same way | M | |
+| Redaction survives the trash | Restoring deleted evidence brings back the original without its redaction, and nothing says so (PM only) | The redaction is kept with the deleted item, or the restore says the original shows again | S | |
+| Redaction of images, checked harder | A screenshot is redacted with boxes drawn in the browser, which sends the copy. The server checks type, size and that it differs from the original, not what the boxes cover; a JPEG, GIF or WebP original is not compared for size. Titles and other attached files are not redacted | The copy is made or verified on the server, if a small enough image library is acceptable | M | |
 
 ## Phase 4: team and structure
 
@@ -66,6 +67,7 @@ Done (see [system-design.md](system-design.md) and [field-mode.md](field-mode.md
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
+| A replaced field copy stays trusted | Once one file of a field copy was accepted for an engagement, later ones need no proof, also after a new handoff replaced that copy; a lost laptop could still send returns, or a final return that closes the handoff | A copy that a new handoff replaced is retired for that engagement and its files are refused | S–M | |
 | Large packages | A package is held in memory (512 MB); with files left out this covers one day's new evidence | Packages are written and read in pieces | M–L | A new file format |
 | Acknowledgement without an update | A side learns what the other holds only from a file that comes back, so before the PM's first update a pentester's earlier files travel again | The first import produces a small receipt the PM can send back, or the same effect by another means | S–M | |
 | Tried on more systems | Chrome on macOS and Linux containers | Windows, Firefox and Safari, and a workspace on a FAT or exFAT stick | S | |

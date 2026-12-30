@@ -84,7 +84,9 @@ pub async fn remove_redaction(id: i64, evidence_id: i64) -> Result<(), ServerFnE
     run(async move {
         let (state, user) = auth::require_user().await?;
         let role = auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
-        backend::redaction::remove(&state.pool, id, &user, role.can_manage(), evidence_id).await
+        backend::redaction::remove(&state.pool, id, &user, role.can_manage(), evidence_id).await?;
+        // The file of a screenshot's redacted copy goes with it.
+        backend::redaction::sweep(&state.pool, &state.files_dir).await
     })
     .await
 }

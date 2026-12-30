@@ -3578,6 +3578,16 @@ pub(super) fn EvidenceBlock(
     let heading_id = format!("evidence-{}-h", ev.id);
     let labelled_by = heading_id.clone();
     let delete_label = format!("Delete evidence {}", ev.title);
+    // A redacted copy gets an address of its own, so a browser that still
+    // holds the original under the plain address does not show it.
+    let shown = match &ev.redaction {
+        Some(r) => format!(
+            "/files/{}?v={}",
+            ev.id,
+            r.redacted_sha256.get(..12).unwrap_or_default()
+        ),
+        None => format!("/files/{}", ev.id),
+    };
     let body = match ev.kind {
         EvidenceKind::Http => view! {
             <div class=PART>
@@ -3603,8 +3613,8 @@ pub(super) fn EvidenceBlock(
         .into_any(),
         EvidenceKind::Screenshot => view! {
             <figure class="screenshot">
-                <a href=format!("/files/{}", ev.id) target="_blank" rel="noopener">
-                    <img class="max-md:max-h-[24rem]" src=format!("/files/{}", ev.id) alt=ev.title.clone() loading="lazy"/>
+                <a href=shown.clone() target="_blank" rel="noopener">
+                    <img class="max-md:max-h-[24rem]" src=shown.clone() alt=ev.title.clone() loading="lazy"/>
                 </a>
                 {ev.original_name
                     .as_deref()
