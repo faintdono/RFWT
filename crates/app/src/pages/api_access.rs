@@ -510,6 +510,24 @@ fn ApiReferenceSection() -> impl IntoView {
         ),
         (
             "GET",
+            "/api/v1/engagements/{id}/infrastructure",
+            "read",
+            "List the team's own redirectors, domains, C2 servers and implants with their status",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/infrastructure",
+            "read-write",
+            "Record a piece of the team's own infrastructure",
+        ),
+        (
+            "PATCH",
+            "/api/v1/engagements/{id}/infrastructure/{item_id}",
+            "read-write",
+            "Change its status (planned, active, burned, retired) or other fields",
+        ),
+        (
+            "GET",
             "/api/v1/engagements/{id}/activity",
             "read",
             "List append-only activity log (?limit=)",
@@ -607,6 +625,7 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"get_checklist"</code> ", "
                         <code class="mono">"get_oplog"</code> ", "
                         <code class="mono">"get_activity"</code> ", "
+                        <code class="mono">"get_infrastructure"</code> ", "
                         <code class="mono">"export_engagement"</code> ", "
                         <code class="mono">"list_finding_library"</code>
                     </p>
@@ -616,6 +635,8 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"update_finding"</code> ", "
                         <code class="mono">"add_evidence"</code> ", "
                         <code class="mono">"update_checklist_item"</code> ", "
+                        <code class="mono">"add_infrastructure"</code> ", "
+                        <code class="mono">"update_infrastructure"</code> ", "
                         <code class="mono">"add_oplog_entry"</code>
                     </p>
                     <h3 class="mt-3">"Exposed MCP resources"</h3>

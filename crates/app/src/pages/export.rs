@@ -39,7 +39,7 @@ pub fn ExportPage() -> impl IntoView {
                     <section class=CARD aria-labelledby="export-full-h">
                         <h2 id="export-full-h">"Full technical record"</h2>
                         <p>
-                            "For whoever writes the report, and for other tools. Everything on the engagement: findings with their write-ups and evidence, checklist results, the operation log, cleanup, assets and scope."
+                            "For whoever writes the report, and for other tools. Everything on the engagement: findings with their write-ups and evidence, checklist results, the operation log, cleanup, assets and scope. The JSON also has the time line by ATT&CK technique and the path through the assets. The team's own infrastructure is in the full JSON export only: not in the Markdown draft, the SysReptor file, the summary or the defenders' list."
                         </p>
                         <div class=DOWNLOADS>
                             <a class="btn" href=format!("/engagements/{id}/report.md") download="">
@@ -73,7 +73,7 @@ pub fn ExportPage() -> impl IntoView {
                     <section class=CARD aria-labelledby="export-defenders-h">
                         <h2 id="export-defenders-h">"For the client's defenders"</h2>
                         <p>
-                            "For the client's security team, to match their alerts to the test. The time line of the operation log (time in UTC, source, destination, tool and command), then every target and address touched, from the assets, the log and the findings' targets."
+                            "For the client's security team, to match their alerts to the test. The time line of the operation log (time in UTC, source, destination, tool and command), then every target and address touched, from the assets, the log and the findings' targets. After that the activity counted by ATT&CK tactic and technique, and the assets in the order they were first touched."
                         </p>
                         <div class=DOWNLOADS>
                             <a class="btn" href=format!("/engagements/{id}/defenders.md") download="">
@@ -84,7 +84,7 @@ pub fn ExportPage() -> impl IntoView {
                             </a>
                         </div>
                         <p class="help">
-                            "Leaves out who ran each command, its output and note, and everything written on findings. Commands are exported as they were logged: read them for passwords and tokens before you send the file."
+                            "Leaves out who ran each command, its output and note, and everything written on findings and evidence. The order of the assets is an order in time; where it says an action ran from another asset, that is inferred from the source of a log entry. Commands are exported as they were logged: read them for passwords and tokens before you send the file."
                         </p>
                     </section>
 

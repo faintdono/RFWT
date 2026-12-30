@@ -14,8 +14,9 @@ use rfwt_app::{
         files::max_attachment_bytes,
         mcp,
         rest_api::{
-            self, AddAssetInput, AddCleanupInput, AddEvidenceInput, AddOplogInput, AssetLinkInput,
-            CreateFindingInput, UpdateChecklistItemInput, UpdateCleanupInput, UpdateFindingInput,
+            self, AddAssetInput, AddCleanupInput, AddEvidenceInput, AddInfrastructureInput,
+            AddOplogInput, AssetLinkInput, CreateFindingInput, UpdateChecklistItemInput,
+            UpdateCleanupInput, UpdateFindingInput, UpdateInfrastructureInput,
         },
         tokens::authenticate_bearer,
     },
@@ -65,6 +66,14 @@ pub fn router() -> Router<ServerState> {
         .route(
             "/api/v1/engagements/{id}/assets/{asset_id}/links",
             post(link_asset).delete(unlink_asset),
+        )
+        .route(
+            "/api/v1/engagements/{id}/infrastructure",
+            get(list_infrastructure).post(add_infrastructure),
+        )
+        .route(
+            "/api/v1/engagements/{id}/infrastructure/{item_id}",
+            patch(update_infrastructure),
         )
         .route(
             "/api/v1/engagements/{id}/cleanup",
@@ -732,6 +741,59 @@ async fn asset_link(
     let result = async {
         let tok = auth(&state.app, &headers).await?;
         rest_api::set_asset_link(&state.app.pool, &tok, id, asset_id, input, linked).await
+    }
+    .await;
+    match result {
+        Ok(()) => json_ok(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => api_error(e),
+    }
+}
+
+// Infrastructure ---------------------------------------------------------
+
+async fn list_infrastructure(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_infrastructure(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn add_infrastructure(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<AddInfrastructureInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::add_infrastructure(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(item) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": item })),
+        Err(e) => api_error(e),
+    }
+}
+
+/// Changes the fields that are given, most often the status.
+async fn update_infrastructure(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, item_id)): Path<(i64, i64)>,
+    Json(input): Json<UpdateInfrastructureInput>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::update_infrastructure(&state.app.pool, &tok, id, item_id, input).await
     }
     .await;
     match result {

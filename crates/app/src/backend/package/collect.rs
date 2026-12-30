@@ -781,10 +781,12 @@ pub async fn collect_without(
     };
 
     let assets = assets(&mut *conn, engagement_id).await?;
+    let infrastructure = infrastructure(&mut *conn, engagement_id).await?;
 
     tx.commit().await?;
     Ok(Contents {
         assets,
+        infrastructure,
         taxonomy,
         scope: roe,
         assignees,
@@ -1231,4 +1233,53 @@ async fn assets(
             })
             .collect(),
     })
+}
+
+// Infrastructure ---------------------------------------------------------
+
+/// The team's own infrastructure. Rows made here are owned by this instance;
+/// the asset an implant runs on is named by its uuid.
+async fn infrastructure(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+) -> Result<Vec<super::InfrastructureData>, PackageError> {
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT i.uuid, i.kind, i.name, i.address, i.status, i.notes, a.uuid, i.added_by,
+                i.created_at, i.updated_at,
+                COALESCE(i.origin_instance, (SELECT id FROM instance))
+         FROM infrastructure i LEFT JOIN assets a ON a.id = i.asset_id
+         WHERE i.engagement_id = ? ORDER BY i.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| super::InfrastructureData {
+            uuid: r.0,
+            kind: r.1,
+            name: r.2,
+            address: r.3,
+            status: r.4,
+            notes: r.5,
+            asset: r.6,
+            added_by: r.7,
+            created_at: r.8,
+            updated_at: r.9,
+            origin: r.10,
+        })
+        .collect())
 }

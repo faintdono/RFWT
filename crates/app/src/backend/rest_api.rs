@@ -1391,6 +1391,98 @@ pub async fn set_asset_link(
     }
 }
 
+// Infrastructure ---------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct AddInfrastructureInput {
+    /// `redirector`, `domain`, `c2_server`, `implant` or `other`.
+    pub kind: String,
+    pub name: String,
+    /// Host, IP address, domain or implant id.
+    #[serde(default)]
+    pub address: String,
+    /// `planned` (the default), `active`, `burned` or `retired`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub notes: String,
+    /// The asset an implant runs on.
+    #[serde(default)]
+    pub asset_id: Option<i64>,
+}
+
+/// What to change; a field that is left out stays as it is.
+#[derive(Deserialize, Default)]
+pub struct UpdateInfrastructureInput {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub status: Option<String>,
+    pub notes: Option<String>,
+    /// The asset an implant runs on; 0 takes it off.
+    pub asset_id: Option<i64>,
+}
+
+pub async fn list_infrastructure(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<Vec<crate::model::InfraItem>, AppError> {
+    token.require_engagement(engagement_id)?;
+    ensure_engagement_exists(pool, engagement_id).await?;
+    super::infrastructure::list(pool, engagement_id).await
+}
+
+pub async fn add_infrastructure(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    input: AddInfrastructureInput,
+) -> Result<i64, AppError> {
+    writable(pool, token, engagement_id).await?;
+    super::infrastructure::add(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        super::infrastructure::NewItem {
+            kind: &input.kind,
+            name: &input.name,
+            address: &input.address,
+            status: &input.status,
+            notes: &input.notes,
+            asset_id: input.asset_id,
+        },
+    )
+    .await
+}
+
+/// Changes an item, most often its status. Every change is written to the
+/// activity log, a new status with the one before it.
+pub async fn update_infrastructure(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    item_id: i64,
+    input: UpdateInfrastructureInput,
+) -> Result<(), AppError> {
+    writable(pool, token, engagement_id).await?;
+    super::infrastructure::update(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        item_id,
+        super::infrastructure::Change {
+            kind: input.kind.as_deref(),
+            name: input.name.as_deref(),
+            address: input.address.as_deref(),
+            status: input.status.as_deref(),
+            notes: input.notes.as_deref(),
+            asset_id: input.asset_id.map(|id| (id != 0).then_some(id)),
+        },
+    )
+    .await
+}
+
 // Helpers --------------------------------------------------------------------
 
 async fn ensure_engagement_exists(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {

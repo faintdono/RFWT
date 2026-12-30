@@ -113,6 +113,7 @@ pub struct Changes {
     pub oplog: Count,
     pub cleanup: Count,
     pub assets: Count,
+    pub infrastructure: Count,
     pub assignees: Count,
     pub scope: Count,
     /// CWE and ATT&CK ids on findings and log entries.
@@ -136,6 +137,7 @@ impl fmt::Display for Changes {
             ("log entries", self.oplog),
             ("cleanup items", self.cleanup),
             ("assets", self.assets),
+            ("infrastructure items", self.infrastructure),
             ("assignees", self.assignees),
             ("scope entries", self.scope),
             ("CWE/ATT&CK ids", self.taxonomy),
@@ -587,6 +589,8 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE assets SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE infrastructure SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE finding_assets SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
@@ -1018,6 +1022,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.oplog().await?;
         self.cleanup().await?;
         self.assets().await?;
+        self.infrastructure().await?;
         self.taxonomy().await?;
         self.deletions(files).await?;
         // After the findings exist (and the removed ones are gone).
@@ -1870,6 +1875,106 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    // Infrastructure ---------------------------------------------------------
+
+    /// The team's own infrastructure, after the assets an implant can name.
+    /// The same rules as for every owned row: the signer adds and changes
+    /// its own, the PM also passes on other people's, and nothing a package
+    /// says changes a row this RFWT owns. An asset that is not here, or a
+    /// kind other than an implant naming one, leaves the item without it.
+    async fn infrastructure(&mut self) -> Result<(), PackageError> {
+        use crate::model::{InfraKind, InfraStatus};
+        let pkg = self.pkg;
+        for i in &pkg.contents.infrastructure {
+            let Some(kind) = InfraKind::from_key(&i.kind) else {
+                return Err(PackageError::format(format!(
+                    "unknown infrastructure kind {}",
+                    i.kind
+                )));
+            };
+            if InfraStatus::from_key(&i.status).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown infrastructure status {}",
+                    i.status
+                )));
+            }
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM infrastructure
+                     WHERE uuid = ? AND engagement_id = ?",
+                    &i.uuid,
+                )
+                .await?;
+            let owner = self.owner(&i.origin).to_owned();
+            let act = self.decide(
+                &format!("infrastructure item \"{}\"", i.name),
+                local,
+                &i.origin,
+            );
+            if matches!(act, Act::Skip) {
+                continue;
+            }
+            let asset: Option<(i64,)> = match &i.asset {
+                Some(uuid) if kind == InfraKind::Implant => {
+                    sqlx::query_as("SELECT id FROM assets WHERE uuid = ? AND engagement_id = ?")
+                        .bind(uuid)
+                        .bind(self.eid)
+                        .fetch_optional(&mut *self.conn)
+                        .await?
+                }
+                _ => None,
+            };
+            let asset = asset.map(|(id,)| id);
+            match act {
+                Act::Insert => {
+                    sqlx::query(
+                        "INSERT INTO infrastructure (uuid, engagement_id, kind, name, address,
+                                                     status, notes, asset_id, added_by,
+                                                     created_at, updated_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&i.uuid)
+                    .bind(self.eid)
+                    .bind(&i.kind)
+                    .bind(&i.name)
+                    .bind(&i.address)
+                    .bind(&i.status)
+                    .bind(&i.notes)
+                    .bind(asset)
+                    .bind(&i.added_by)
+                    .bind(&i.created_at)
+                    .bind(&i.updated_at)
+                    .bind(&owner)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.infrastructure.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE infrastructure SET kind = ?1, name = ?2, address = ?3,
+                                status = ?4, notes = ?5, asset_id = ?6, updated_at = ?7
+                         WHERE id = ?8 AND (kind IS NOT ?1 OR name IS NOT ?2
+                             OR address IS NOT ?3 OR status IS NOT ?4 OR notes IS NOT ?5
+                             OR asset_id IS NOT ?6)",
+                    )
+                    .bind(&i.kind)
+                    .bind(&i.name)
+                    .bind(&i.address)
+                    .bind(&i.status)
+                    .bind(&i.notes)
+                    .bind(asset)
+                    .bind(&i.updated_at)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?;
+                    self.changes.infrastructure.changed += changed.rows_affected() as u32;
+                }
+                Act::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
     // Assets ----------------------------------------------------------------
 
     /// Assets and their links to findings, after the findings they refer to.
@@ -2209,6 +2314,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         let oplog = keep(c.oplog.iter().map(|o| &o.uuid).collect());
         let cleanup = keep(c.cleanup.iter().map(|x| &x.uuid).collect());
         let assets = keep(c.assets.assets.iter().map(|x| &x.uuid).collect());
+        let infrastructure = keep(c.infrastructure.iter().map(|x| &x.uuid).collect());
         let asset_links: BTreeSet<String> = c
             .assets
             .links
@@ -2244,7 +2350,14 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 11] = [
+        let plan: [Step; 12] = [
+            (
+                "SELECT id, uuid FROM infrastructure
+                 WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM infrastructure WHERE id = ?",
+                &infrastructure,
+                Some(|c| &mut c.infrastructure.removed),
+            ),
             (
                 "SELECT l.rowid, v.uuid || '/' || a.uuid FROM evidence_assets l
                  JOIN evidence v ON v.id = l.evidence_id JOIN assets a ON a.id = l.asset_id

@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod assets;
 pub mod assignee;
+pub mod attack;
 pub mod attention;
 pub mod auth;
 pub mod capture;
@@ -14,6 +15,7 @@ pub mod example;
 pub mod files;
 pub mod findings;
 pub mod identity;
+pub mod infrastructure;
 pub mod mcp;
 pub mod oplog;
 pub mod package;

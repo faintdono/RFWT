@@ -613,7 +613,7 @@ fn AssetRow(
                             <ActionForm action=remove>
                                 <input type="hidden" name="id" value=engagement/>
                                 <input type="hidden" name="asset_id" value=asset_id/>
-                                <p class="help">"Findings and log entries stay; only the asset and its links to findings are removed."</p>
+                                <p class="help">"Findings and log entries stay; only the asset and its links to findings are removed. An implant that runs on it stays in the infrastructure list, without the asset."</p>
                                 <button class="btn danger small" type="submit">"Delete asset"</button>
                             </ActionForm>
                         </ConfirmDelete>

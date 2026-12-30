@@ -11,6 +11,7 @@ pub mod capture_api;
 pub mod checks_api;
 pub mod cvss;
 pub mod finding_preview_api;
+pub mod infrastructure_api;
 pub mod live_api;
 pub mod model;
 mod pages;
@@ -146,6 +147,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("cleanup") view=CleanupPage/>
                         <Route path=path!("scope") view=pages::ScopePage/>
                         <Route path=path!("assets") view=pages::AssetsPage/>
+                        <Route path=path!("infrastructure") view=pages::InfrastructurePage/>
                         <Route path=path!("activity") view=ActivityPage/>
                         <Route path=path!("export") view=pages::ExportPage/>
                         <Route path=path!("checks") view=pages::ChecksPage/>

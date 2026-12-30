@@ -40,6 +40,7 @@ fn category(action: &str) -> &'static str {
         "cleanup" => "Cleanup",
         "scope" => "Scope",
         "asset" => "Asset",
+        "infrastructure" => "Infrastructure",
         "import" => "Import",
         _ => "Other",
     }

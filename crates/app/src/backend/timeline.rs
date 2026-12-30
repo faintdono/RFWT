@@ -119,7 +119,7 @@ impl Filter {
 }
 
 /// Position of a kind among entries with the same time.
-fn rank(kind: TimelineKind) -> i64 {
+pub(super) fn rank(kind: TimelineKind) -> i64 {
     match kind {
         TimelineKind::Log => 0,
         TimelineKind::Evidence => 1,
@@ -288,7 +288,7 @@ async fn asset_scope(
 }
 
 /// A long command or sentence, cut at `MAX_WHAT` characters.
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
     match line.char_indices().nth(MAX_WHAT) {
         Some((cut, _)) => format!("{}…", &line[..cut]),

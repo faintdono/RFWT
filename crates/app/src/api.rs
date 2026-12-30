@@ -966,6 +966,7 @@ pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), Serv
         count("DELETE FROM scope_entries WHERE engagement_id = ?").execute(&mut *tx).await?;
         count("DELETE FROM scope_rules WHERE engagement_id = ?").execute(&mut *tx).await?;
         // Links to findings go with them (ON DELETE CASCADE).
+        count("DELETE FROM infrastructure WHERE engagement_id = ?").execute(&mut *tx).await?;
         count("DELETE FROM assets WHERE engagement_id = ?").execute(&mut *tx).await?;
         count(
             "UPDATE api_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')

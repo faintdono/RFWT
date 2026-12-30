@@ -545,6 +545,28 @@ pub struct AssetLinkData {
     pub origin: String,
 }
 
+// Infrastructure ---------------------------------------------------------
+
+/// A redirector, domain, C2 server, implant or other piece of the team's own
+/// infrastructure, in `infrastructure.json`. Each has an owner, like the
+/// rows of the other lists.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct InfrastructureData {
+    pub uuid: String,
+    pub kind: String,
+    pub name: String,
+    pub address: String,
+    pub status: String,
+    pub notes: String,
+    /// The uuid of the asset an implant runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub origin: String,
+}
+
 /// Everything a package carries about one engagement.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Contents {
@@ -563,6 +585,10 @@ pub struct Contents {
     pub scope: ScopeData,
     /// In `assets.json`, written only when there is something to carry.
     pub assets: AssetsData,
+    /// In `infrastructure.json`, written only when there is something to
+    /// carry. An RFWT from before this list existed refuses a package that
+    /// has the entry, whole, as it does any entry it does not know.
+    pub infrastructure: Vec<InfrastructureData>,
     /// In `taxonomy.json`, written only when there is something to carry.
     pub taxonomy: Vec<TaxonomyData>,
     pub activity: Vec<ActivityData>,
@@ -858,6 +884,12 @@ pub fn build_sealed(
     if contents.assets != AssetsData::default() {
         entries.push(("assets.json".into(), to_json(&contents.assets)?));
     }
+    if !contents.infrastructure.is_empty() {
+        entries.push((
+            "infrastructure.json".into(),
+            to_json(&contents.infrastructure)?,
+        ));
+    }
     if !contents.taxonomy.is_empty() {
         entries.push(("taxonomy.json".into(), to_json(&contents.taxonomy)?));
     }
@@ -1053,6 +1085,7 @@ pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError
             && name != "redactions.json"
             && name != "scope.json"
             && name != "assets.json"
+            && name != "infrastructure.json"
             && name != "taxonomy.json"
         {
             return Err(PackageError::format(format!("unknown entry {name}")));
@@ -1078,11 +1111,16 @@ pub fn open_with(file: &[u8], unlock: Unlock<'_>) -> Result<Opened, PackageError
         Some(bytes) => from_json("assets.json", bytes)?,
         None => AssetsData::default(),
     };
+    let infrastructure = match entries.get("infrastructure.json") {
+        Some(bytes) => from_json("infrastructure.json", bytes)?,
+        None => Vec::new(),
+    };
     let taxonomy = match entries.get("taxonomy.json") {
         Some(bytes) => from_json("taxonomy.json", bytes)?,
         None => Vec::new(),
     };
     let contents = Contents {
+        infrastructure,
         taxonomy,
         scope,
         assets,

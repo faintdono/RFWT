@@ -114,7 +114,7 @@ pub fn HelpPage() -> impl IntoView {
                 </dd>
                 <dt>"Context"</dt>
                 <dd>
-                    "Scope: targets, testing windows, contacts and rules. Assets: hosts and applications with their addresses. Team: who is on the engagement, and as what."
+                    "Scope: targets, testing windows, contacts and rules. Assets: hosts and applications with their addresses. Infrastructure: the team's own redirectors, domains, C2 servers and implants, each with its status; it is in the JSON export and in handoff files, and in nothing written for the client. Team: who is on the engagement, and as what."
                 </dd>
                 <dt>"Deliver"</dt>
                 <dd>
@@ -122,7 +122,7 @@ pub fn HelpPage() -> impl IntoView {
                 </dd>
                 <dt>"Record"</dt>
                 <dd>
-                    "Activity: who changed what; it cannot be edited. Time line: everything on the engagement in time order."
+                    "Activity: who changed what; it cannot be edited. Time line: everything on the engagement in time order, by ATT&CK technique, or as the path through the assets."
                 </dd>
             </dl>
         </section>
