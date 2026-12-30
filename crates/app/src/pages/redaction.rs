@@ -279,7 +279,7 @@ pub(super) fn RedactionPanel(
                             </p>
                             <p class=HELP_TEXT>
                                 "Not covered: the activity log is append-only and keeps what it recorded, and copies kept "
-                                "in Deleted items keep the original text (evidence restored from there comes back without "
+                                "in Deleted items keep the original text (evidence restored from there comes back with "
                                 "its redaction). Titles are not redacted. Screenshots are redacted with boxes, from their own Redact button; other attached files cannot be redacted."
                             </p>
                         </div>

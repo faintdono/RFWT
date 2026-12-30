@@ -522,6 +522,25 @@ The rest of section 4.5, built afterwards:
   comes back. Until the PM sends an update, the pentester's own files from
   earlier returns travel again. Every return can still be imported on its
   own, so a lost return is still replaced by the next.
+- **A receipt, without a new step.** After the PM imports a return that
+  carried evidence files, the page offers a receipt for the person whose
+  copy sent it. The receipt is an ordinary update package for that person,
+  in the same format, signed and encrypted to their copy: importing it
+  records what the PM holds, and later returns leave those files out. It is
+  optional, and not offered after a final return, where an update would
+  hand the engagement back.
+- **A replaced copy is retired.** Trust was per engagement and never ended:
+  a copy whose file was accepted once needed no proof again, also after a
+  new handoff replaced it. Now a new handoff file for a person retires the
+  copy of theirs that had answered (`handoff_pairings.retired_at`), when
+  the file is made and not when the new copy first returns, so a lost
+  laptop has no days left in which to send a return or the final return.
+  Its files are refused with a message of their own, a fingerprint
+  confirmed again does not bring it back, and no update is encrypted to
+  it. It is accepted again only by answering a newer handoff. The rule is
+  per person, so another pentester's copy is untouched. Not covered: a copy
+  accepted by fingerprint answered no handoff and belongs to no person, and
+  a handoff that was opened but never answered stays open.
 - **What came back.** The handoff box lists findings from field copies that
   wait for the PM's review, with severity and whose copy they came from; on
   a field copy it lists findings the PM asked to change, with the note.

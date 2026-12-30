@@ -146,7 +146,9 @@ async fn restore_finding(
     forget(conn, id).await
 }
 
-/// Re-inserts the evidence row under its original uuid, without links.
+/// Re-inserts the evidence row under its original uuid, without links, and
+/// its redaction if it had one (kept by a trigger, migration 0034): what was
+/// hidden before the delete is hidden again as soon as the evidence is back.
 async fn revive_evidence(
     conn: &mut SqliteConnection,
     engagement_id: i64,
@@ -166,6 +168,25 @@ async fn revive_evidence(
     .bind(engagement_id)
     .fetch_one(&mut *conn)
     .await?;
+    // Not `OR IGNORE`: if the redaction cannot be put back the restore fails,
+    // so the original never shows where the redacted copy did.
+    sqlx::query(
+        "INSERT INTO evidence_redactions (evidence_id, uuid, body, body2, original_sha256,
+             redacted_sha256, spans, created_by, created_at, origin_instance, file_name, mime,
+             regions)
+         SELECT ?1, r->>'uuid', r->>'body', r->>'body2', r->>'original_sha256',
+             r->>'redacted_sha256', r->>'spans', r->>'created_by', r->>'created_at',
+             r->>'origin_instance', r->>'file_name', r->>'mime', r->>'regions'
+         FROM (SELECT data->'$.redaction' AS r FROM deleted_items
+               WHERE uuid = ?2 AND engagement_id = ?3 AND kind = 'evidence'
+               ORDER BY id DESC LIMIT 1)
+         WHERE r IS NOT NULL",
+    )
+    .bind(id)
+    .bind(uuid)
+    .bind(engagement_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(id)
 }
 
@@ -177,7 +198,8 @@ async fn forget(conn: &mut SqliteConnection, id: i64) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Removes a deleted item for good, with its file. Returns kind and title.
+/// Removes a deleted item for good, with its file and the redacted copy of
+/// a screenshot kept with it. Returns kind and title.
 pub async fn purge(
     pool: &SqlitePool,
     files_dir: &Path,

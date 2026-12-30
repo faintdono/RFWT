@@ -1103,7 +1103,8 @@ async fn make_package(
 /// on the PM's RFWT) or a newer issue package from the PM (the pentester, on
 /// a field copy). Multipart: `file`, `passphrase`, and `fingerprint` once the
 /// user confirmed a new sender's fingerprint. Redirects back to the Handoff
-/// page with `?import=<code>` (and `&fp=<fingerprint>` to confirm one).
+/// page with `?import=<code>` (and `&fp=<fingerprint>` to confirm one, or
+/// `&receipt=<user id>` when a receipt can be sent back to that person).
 async fn import_package(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1237,6 +1238,7 @@ async fn import_package(
                 eprintln!("preview for engagement {id}: {e}");
                 back(match e {
                     PackageError::MissingFile(_) => "missing-file",
+                    PackageError::Rejected(m) if m == import::MSG_RETIRED => "retired",
                     PackageError::Rejected(_) => "rejected",
                     PackageError::Invalid(_) => "invalid",
                     _ => "error",
@@ -1259,7 +1261,15 @@ async fn import_package(
                 ),
             )
             .await;
-            back("ok")
+            // After a return that carried evidence files, the page offers a
+            // receipt for the person whose field copy sent it.
+            match applied.receipt_for {
+                Some(person) => Redirect::to(&format!(
+                    "/engagements/{id}/handoff?import=ok&receipt={person}"
+                ))
+                .into_response(),
+                None => back("ok"),
+            }
         }
         Err(PackageError::Unconfirmed(fp)) => {
             Redirect::to(&format!("/engagements/{id}/handoff?import=confirm&fp={fp}"))
@@ -1270,6 +1280,8 @@ async fn import_package(
             back(match e {
                 // The sender left out a file this RFWT turned out not to have.
                 PackageError::MissingFile(_) => "missing-file",
+                // A field copy that a newer handoff replaced.
+                PackageError::Rejected(m) if m == import::MSG_RETIRED => "retired",
                 PackageError::Rejected(_) => "rejected",
                 PackageError::Invalid(_) => "invalid",
                 _ => "error",

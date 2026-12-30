@@ -75,9 +75,16 @@ Both sides:
 7. **Send feedback and changes down.** Once a person's first return is in,
    their row shows **Download update for them**. That file is encrypted to
    their RFWT; there is no code. Your review notes, scope, checklist changes
-   and team changes arrive, and their work is not touched. If they lost
-   their copy or changed machine, open *They lost their copy or changed
-   machine* for a new handoff file and a new code.
+   and team changes arrive, and their work is not touched. After you import
+   a return that carried evidence files, the page also offers **Download
+   receipt for** that person: the same update file, offered so that their
+   next returns stay small (see "Smaller files"). Sending it is optional.
+   If they lost their copy or changed machine, open *They lost their copy
+   or changed machine* for a new handoff file and a new code. That retires
+   their old copy at once: files it sends afterwards are refused and say
+   why. Another pentester's copy of the same engagement is not affected. If
+   the old copy is in fact still in use, its owner imports the new handoff
+   file into it with the code, and it is accepted again.
 8. **End.** When the pentester sends their final return and you import it,
    the handoff is closed on your side: later returns are refused, and the
    findings and evidence now belong to your RFWT, so you can edit them.
@@ -141,8 +148,13 @@ are left out of the files you exchange, so a daily return carries about that
 day's new evidence, not the whole engagement.
 
 - RFWT knows what the other side has from the files that came back from it.
-  Before the PM has sent a first update, the pentester's own earlier files
-  travel again; after it, only new ones do.
+  Until the PM sends a file back, the pentester's own earlier evidence
+  files travel again in each return. After importing a return that carried
+  evidence files, the PM's Handoff page offers a receipt for that person:
+  an ordinary update file, which the pentester imports like any file from
+  the PM. From then on their returns leave out what the PM already holds.
+  The receipt is optional; without it nothing is lost, the returns are only
+  larger.
 - Nothing is taken on trust: on import, a left-out file is read from this
   RFWT's own copy and checked against its hash.
 - If an import says an evidence file is missing (for example after
@@ -176,7 +188,7 @@ to lock a file with a passphrase that has the shape of a code.
   fingerprints with the PM.
 - When the PM's RFWT accepts a field copy by its handoff proof, the
   activity log records it, and records when a person's field copy is
-  replaced by a new one.
+  retired because a new handoff file was made for them.
 
 - A file from an RFWT that this engagement has not accepted a file from, with
   no handoff behind it, is not imported until you confirm its fingerprint.
@@ -203,6 +215,11 @@ What packages protect against:
   one-time secret. A return is accepted without a fingerprint check only if
   it proves its maker holds that secret, and the first copy that does so is
   the only one the secret ever admits.
+- **A lost or replaced field copy.** Making a new handoff file for a person
+  retires the copy of theirs that had answered: its later files, a final
+  return included, are refused, and no update is encrypted to it any more.
+  It is accepted again only by answering a newer handoff, which takes the
+  new file and its code.
 - **A package altered in transit.** Every package is signed with the Ed25519
   key of the RFWT that made it, and each file inside is listed by SHA-256 in
   the signed manifest. Any change fails the import.
@@ -235,6 +252,12 @@ What packages do not protect against:
   read that file and can answer in the pentester's place, until the real
   pentester's return arrives first. Give the code by voice or in person,
   never in the same message as the file.
+- A lost copy nobody told the PM about. A field copy is retired when the PM
+  makes a new handoff file for that person, not before. A copy that was
+  accepted by comparing fingerprints (a passphrase package) answered no
+  handoff, is tied to no person, and is not retired this way. A handoff
+  file that was opened but never answered stays open: a new file for the
+  same person does not close it.
 - A stolen workspace. Files sent to an RFWT are only as safe as its
   workspace folder, which holds the key that opens them, including every
   file sent to it earlier (there is no forward secrecy). Keep it on an

@@ -142,6 +142,9 @@ fn import_message(code: &str) -> Option<Result<&'static str, &'static str>> {
         "tampered" => Err("The package failed its signature or integrity check. \
                            Do not use it; ask the sender for a new one."),
         "other-engagement" => Err("This package belongs to a different engagement."),
+        "retired" => Err(
+            "This file comes from a field copy that was replaced: a newer handoff file was made for the same person, so files from the old copy are no longer accepted. Nothing was imported. If that copy is still in use, send its owner the newest handoff file and code; they import it into that copy and send the return again.",
+        ),
         "rejected" => Err(
             "The package was refused: it was imported already, is older than \
                            one imported before, comes from an RFWT this engagement does not \
@@ -246,6 +249,21 @@ fn OfflineHandoff(
                 let _ = form.request_submit();
             }
         }
+    };
+    // After a return with evidence files was imported: the person a receipt
+    // can go back to, if their copy still stands.
+    let receipt_people: Vec<(i64, String)> = people
+        .iter()
+        .filter(|p| p.paired)
+        .map(|p| (p.user_id, p.name.clone()))
+        .collect();
+    let receipt = move || {
+        query.with(|q| {
+            (q.get("import").as_deref() == Some("ok"))
+                .then(|| q.get("receipt").and_then(|id| id.parse::<i64>().ok()))
+                .flatten()
+                .and_then(|id| receipt_people.iter().find(|(user, _)| *user == id).cloned())
+        })
     };
     let returned = state.as_deref() == Some("returned");
     let (intro, send_title, import_title) = if field {
@@ -383,6 +401,9 @@ fn OfflineHandoff(
                                 let action = action.clone();
                                 let again = action.clone();
                                 let status = match (&p.last_return, p.paired) {
+                                    _ if p.replaced => {
+                                        "Their earlier copy is retired; no return from the new copy so far".to_owned()
+                                    }
                                     (Some(at), _) => {
                                         format!("Last return {}", at.replace('T', " ").replace('Z', ""))
                                     }
@@ -428,6 +449,9 @@ fn OfflineHandoff(
                                                 </form>
                                                 <details class="mt-2">
                                                     <summary>"They lost their copy or changed machine"</summary>
+                                                    <p class="muted my-2">
+                                                        "A new handoff file retires their current copy: files it sends afterwards are refused. If that copy is still in use, they import the new file into it with the code."
+                                                    </p>
                                                     {code_form(again, p.code.clone(), "Download new handoff file")}
                                                 </details>
                                             }
@@ -452,6 +476,23 @@ fn OfflineHandoff(
                     <h3 class=HANDOFF_TITLE>{import_title}</h3>
                     {import_hint.map(|h| view! { <p class="muted">{h}</p> })}
                     {import_status}
+                    {move || {
+                        receipt()
+                            .map(|(user_id, name)| {
+                                view! {
+                                    <form method="post" action=format!("/engagements/{engagement}/package")>
+                                        <input type="hidden" name="user_id" value=user_id/>
+                                        <p class="muted my-2">
+                                            "Optional: send " {name.clone()}
+                                            " a receipt. It is an ordinary update file that tells their RFWT which evidence files arrived, so their next returns carry only new ones. They import it like any file from you."
+                                        </p>
+                                        <div class="form-actions">
+                                            <button class="btn" type="submit">"Download receipt for " {name}</button>
+                                        </div>
+                                    </form>
+                                }
+                            })
+                    }}
                     {move || {
                         preview_result()
                             .map(|what| {

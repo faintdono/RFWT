@@ -782,18 +782,22 @@ pub async fn handoff_people(id: i64) -> Result<Vec<HandoffPerson>, ServerFnError
         {
             return Ok(Vec::new());
         }
-        /// id, name, username, the field copy that answered, last return.
-        type Row = (i64, String, String, Option<String>, Option<String>);
+        /// id, name, username, the field copy that answered and still
+        /// stands, last return, whether a copy of theirs was retired.
+        type Row = (i64, String, String, Option<String>, Option<String>, bool);
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT u.id, u.display_name, u.username,
                     (SELECT h.peer_instance_id FROM handoff_pairings h
                      WHERE h.engagement_id = m.engagement_id AND h.user_id = u.id
-                       AND h.peer_instance_id IS NOT NULL
+                       AND h.peer_instance_id IS NOT NULL AND h.retired_at IS NULL
                      ORDER BY h.id DESC LIMIT 1),
                     (SELECT MAX(p.at) FROM packages p
                      JOIN handoff_pairings h ON h.peer_instance_id = p.signer_instance_id
                      WHERE p.engagement_id = m.engagement_id AND p.direction = 'in'
-                       AND h.engagement_id = m.engagement_id AND h.user_id = u.id)
+                       AND h.engagement_id = m.engagement_id AND h.user_id = u.id),
+                    EXISTS (SELECT 1 FROM handoff_pairings h
+                            WHERE h.engagement_id = m.engagement_id AND h.user_id = u.id
+                              AND h.retired_at IS NOT NULL)
              FROM members m
              JOIN users u ON u.id = m.user_id
              JOIN engagements e ON e.id = m.engagement_id
@@ -804,12 +808,13 @@ pub async fn handoff_people(id: i64) -> Result<Vec<HandoffPerson>, ServerFnError
         .fetch_all(&state.pool)
         .await?;
         rows.into_iter()
-            .map(|(user_id, name, username, peer, last_return)| {
+            .map(|(user_id, name, username, peer, last_return, retired)| {
                 Ok(HandoffPerson {
                     user_id,
                     name,
                     username,
                     paired: peer.is_some(),
+                    replaced: retired && peer.is_none(),
                     last_return,
                     code: crate::backend::package::pairing::new_code()
                         .map_err(|_| AppError::Internal)?,

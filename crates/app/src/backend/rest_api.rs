@@ -96,10 +96,9 @@ pub struct UpdateFindingInput {
     /// Replaces the finding's OWASP categories when present.
     pub owasp: Option<Vec<String>>,
     /// The `revision` the caller last read. When present, the update is
-    /// refused if the finding's text changed since, so nobody's edit is
-    /// overwritten unseen. Without it the update is applied as before.
-    /// It covers the text fields only: `cwe`, `attack` and `owasp` replace
-    /// whatever ids the finding has, and are saved after the text.
+    /// refused if the finding's text or its CWE, ATT&CK or OWASP ids changed
+    /// since, so nobody's edit is overwritten unseen. Without it the update
+    /// is applied as before.
     pub revision: Option<String>,
 }
 

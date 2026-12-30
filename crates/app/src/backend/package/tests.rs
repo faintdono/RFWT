@@ -3991,3 +3991,332 @@ async fn a_return_cannot_write_into_another_rfwts_history() {
             .unwrap();
     assert_eq!(arrived, 1);
 }
+
+// Retired field copies and receipts ------------------------------------------
+
+/// The PM's RFWT makes a handoff file for `user_id`; returns it with its code.
+async fn hand_off(
+    hub: &SqlitePool,
+    dir: &std::path::Path,
+    eid: i64,
+    user_id: i64,
+) -> (Built, String) {
+    let code = pairing::new_code().unwrap();
+    let built = collect::make_for(
+        hub,
+        dir,
+        eid,
+        Kind::Issue,
+        collect::Lock::Handoff {
+            code: &code,
+            params: FAST,
+            user_id,
+        },
+    )
+    .await
+    .unwrap();
+    (built, code)
+}
+
+/// A new field copy made from a handoff file: its database, engagement id
+/// and the pentester's user id there.
+async fn field_copy_from(
+    handoff: &(Built, String),
+    dir: &std::path::Path,
+    username: &str,
+) -> (SqlitePool, i64, i64) {
+    let field = empty_instance().await;
+    let opened = open(&handoff.0.file, &handoff.1).unwrap();
+    let done = import::import_issue(&field, dir, &opened, username, false)
+        .await
+        .unwrap();
+    (field, done.engagement_id, done.user_id)
+}
+
+/// A return (or final return) of a field copy, as the PM's RFWT opens it.
+async fn return_of(
+    field: &SqlitePool,
+    dir: &std::path::Path,
+    eid: i64,
+    kind: Kind,
+    hub_key: &SigningKey,
+) -> Opened {
+    let built = collect::make_for(field, dir, eid, kind, collect::Lock::Manager)
+        .await
+        .unwrap();
+    open_with(&built.file, Unlock::Key(hub_key)).unwrap()
+}
+
+async fn has_finding(pool: &SqlitePool, eid: i64, title: &str) -> bool {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM findings WHERE engagement_id = ? AND title = ?")
+            .bind(eid)
+            .bind(title)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    n > 0
+}
+
+#[tokio::test]
+async fn a_replaced_field_copy_is_retired_and_other_copies_are_not() {
+    use collect::{Lock, make_for};
+    use import::{MSG_RETIRED, apply, preview};
+
+    let hub_dir = TempDir::new("retire-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let hub_key = key_of(&hub).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('bob', 'Bob', 'x')",
+    )
+    .execute(&hub)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, 3, 'pentester')")
+        .bind(hub_eid)
+        .execute(&hub)
+        .await
+        .unwrap();
+
+    // Tess and Bob each get the engagement and send a first return.
+    let old_dir = TempDir::new("retire-old");
+    let first = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let (old, old_eid, tess) = field_copy_from(&first, &old_dir.0, "tess").await;
+    new_finding(&old, old_eid, tess, "Before the laptop was lost").await;
+    let ret = return_of(&old, &old_dir.0, old_eid, Kind::Return, &hub_key).await;
+    let old_id = ret.manifest.signer.instance_id.clone();
+    apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+
+    let bob_dir = TempDir::new("retire-bob");
+    let for_bob = hand_off(&hub, &hub_dir.0, hub_eid, 3).await;
+    let (bobs, bobs_eid, bob) = field_copy_from(&for_bob, &bob_dir.0, "bob").await;
+    new_finding(&bobs, bobs_eid, bob, "Bob day one").await;
+    let ret = return_of(&bobs, &bob_dir.0, bobs_eid, Kind::Return, &hub_key).await;
+    apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+
+    // Tess's laptop is lost: the PM makes a new handoff file for her. That
+    // retires her old copy at once, and the record says so.
+    let second = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let note = text(
+        &hub,
+        "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'handoff.retired'",
+        hub_eid,
+    )
+    .await
+    .unwrap();
+    assert!(note.contains(&old_id) && note.contains("tess"), "{note}");
+    // No update is encrypted to the retired copy's key any more.
+    assert!(matches!(
+        make_for(
+            &hub,
+            &hub_dir.0,
+            hub_eid,
+            Kind::Issue,
+            Lock::Person { user_id: 2 }
+        )
+        .await,
+        Err(PackageError::Invalid(_))
+    ));
+
+    // Whoever has the old laptop sends a return: refused with a message that
+    // says why, in a preview too, and also if a person confirms the
+    // fingerprint again. Nothing of it is merged.
+    new_finding(&old, old_eid, tess, "From the lost laptop").await;
+    let ret = return_of(&old, &old_dir.0, old_eid, Kind::Return, &hub_key).await;
+    for confirmed in [false, true] {
+        assert_eq!(
+            apply(&hub, &hub_dir.0, &ret, confirmed).await.unwrap_err(),
+            PackageError::Rejected(MSG_RETIRED.into())
+        );
+        assert_eq!(
+            preview(&hub, &hub_dir.0, &ret, confirmed)
+                .await
+                .unwrap_err(),
+            PackageError::Rejected(MSG_RETIRED.into())
+        );
+    }
+    assert!(!has_finding(&hub, hub_eid, "From the lost laptop").await);
+    assert!(
+        PackageError::Rejected(MSG_RETIRED.into())
+            .to_string()
+            .contains("replaced")
+    );
+    // A final return from it does not close the handoff either.
+    let last = return_of(&old, &old_dir.0, old_eid, Kind::Final, &hub_key).await;
+    assert_eq!(
+        apply(&hub, &hub_dir.0, &last, false).await.unwrap_err(),
+        PackageError::Rejected(MSG_RETIRED.into())
+    );
+    assert_ne!(
+        text(
+            &hub,
+            "SELECT handoff_state FROM engagements WHERE id = ?",
+            hub_eid
+        )
+        .await
+        .as_deref(),
+        Some("returned")
+    );
+
+    // The new copy's return is accepted, and updates for tess go to it.
+    let new_dir = TempDir::new("retire-new");
+    let (new, new_eid, tess_new) = field_copy_from(&second, &new_dir.0, "tess").await;
+    new_finding(&new, new_eid, tess_new, "From the new laptop").await;
+    let ret = return_of(&new, &new_dir.0, new_eid, Kind::Return, &hub_key).await;
+    let new_id = ret.manifest.signer.instance_id.clone();
+    apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "From the new laptop").await);
+    let update = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Person { user_id: 2 },
+    )
+    .await
+    .unwrap();
+    assert!(open_with(&update.file, Unlock::Key(&key_of(&new).await)).is_ok());
+    assert!(open_with(&update.file, Unlock::Key(&key_of(&old).await)).is_err());
+
+    // Bob's copy of the same engagement was never touched.
+    new_finding(&bobs, bobs_eid, bob, "Bob day two").await;
+    let ret = return_of(&bobs, &bob_dir.0, bobs_eid, Kind::Return, &hub_key).await;
+    apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "Bob day two").await);
+
+    // The old copy stays refused after the new one has answered.
+    let ret = return_of(&old, &old_dir.0, old_eid, Kind::Final, &hub_key).await;
+    assert_eq!(
+        apply(&hub, &hub_dir.0, &ret, true).await.unwrap_err(),
+        PackageError::Rejected(MSG_RETIRED.into())
+    );
+
+    // The way back for a copy that is still in use: it imports a newer
+    // handoff file with its code, and its next return answers that handoff.
+    // The copy the file replaced is retired in turn.
+    let third = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    apply(
+        &old,
+        &old_dir.0,
+        &open(&third.0.file, &third.1).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ret = return_of(&old, &old_dir.0, old_eid, Kind::Return, &hub_key).await;
+    apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "From the lost laptop").await);
+    new_finding(&new, new_eid, tess_new, "After being replaced").await;
+    let ret = return_of(&new, &new_dir.0, new_eid, Kind::Return, &hub_key).await;
+    assert_eq!(ret.manifest.signer.instance_id, new_id);
+    assert_eq!(
+        apply(&hub, &hub_dir.0, &ret, false).await.unwrap_err(),
+        PackageError::Rejected(MSG_RETIRED.into())
+    );
+    assert!(!has_finding(&hub, hub_eid, "After being replaced").await);
+}
+
+#[tokio::test]
+async fn a_receipt_after_a_return_keeps_later_returns_small() {
+    use collect::{Lock, make_for};
+    use import::apply;
+
+    let hub_dir = TempDir::new("receipt-hub");
+    let field_dir = TempDir::new("receipt-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let hub_key = key_of(&hub).await;
+    let handoff = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let (field, eid, tess) = field_copy_from(&handoff, &field_dir.0, "tess").await;
+    let finding = field_finding(&field, eid, tess, "Stored XSS").await;
+    let shot = |tag: u8, title: &'static str| {
+        let (field, dir) = (field.clone(), field_dir.0.clone());
+        async move {
+            files::store_screenshot(
+                &field,
+                &dir,
+                eid,
+                EvidenceOwner::Finding(finding),
+                tess,
+                title,
+                "shot.png",
+                &png(tag),
+            )
+            .await
+            .unwrap();
+            sha256_hex(&png(tag))
+        }
+    };
+    let carried = |pkg: &Opened| pkg.contents.blobs.keys().cloned().collect::<Vec<_>>();
+
+    // Day one: the return carries its screenshot, and importing it names
+    // tess as the person a receipt can go back to.
+    let day_one = shot(7, "Day one").await;
+    let ret = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    assert_eq!(carried(&ret), vec![day_one.clone()]);
+    let applied = apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert_eq!(applied.receipt_for, Some(2));
+
+    // Without a receipt the field copy does not know that file arrived: day
+    // two's return carries day one's screenshot again.
+    let day_two = shot(8, "Day two").await;
+    let ret = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    let mut both = vec![day_one.clone(), day_two.clone()];
+    both.sort();
+    assert_eq!(carried(&ret), both);
+    let applied = apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert_eq!(applied.receipt_for, Some(2));
+
+    // The receipt is an ordinary update for that person, in the same signed
+    // and encrypted format. It carries no evidence file here: everything the
+    // PM holds, tess's copy has.
+    let receipt = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Person { user_id: 2 },
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.manifest.kind, Kind::Issue);
+    assert_eq!(crypto::mode(&receipt.file).unwrap(), crypto::Mode::Key);
+    let opened = open_with(&receipt.file, Unlock::Key(&key_of(&field).await)).unwrap();
+    assert!(opened.contents.blobs.is_empty());
+    apply(&field, &field_dir.0, &opened, false).await.unwrap();
+
+    // After it, a return leaves out what the PM already holds.
+    let day_three = shot(9, "Day three").await;
+    let ret = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    assert_eq!(carried(&ret), vec![day_three.clone()]);
+    for held in [&day_one, &day_two] {
+        assert!(ret.manifest.omitted.contains(held));
+    }
+    let applied = apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert_eq!(applied.receipt_for, Some(2));
+
+    // Nothing to acknowledge, no receipt: a return that carried no file, and
+    // a final return, after which an update would hand the engagement back.
+    let opened = {
+        let receipt = make_for(
+            &hub,
+            &hub_dir.0,
+            hub_eid,
+            Kind::Issue,
+            Lock::Person { user_id: 2 },
+        )
+        .await
+        .unwrap();
+        open_with(&receipt.file, Unlock::Key(&key_of(&field).await)).unwrap()
+    };
+    apply(&field, &field_dir.0, &opened, false).await.unwrap();
+    new_finding(&field, eid, tess, "No screenshot today").await;
+    let ret = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    assert!(carried(&ret).is_empty());
+    let applied = apply(&hub, &hub_dir.0, &ret, false).await.unwrap();
+    assert_eq!(applied.receipt_for, None);
+    shot(10, "Last day").await;
+    let last = return_of(&field, &field_dir.0, eid, Kind::Final, &hub_key).await;
+    assert_eq!(carried(&last).len(), 1);
+    let applied = apply(&hub, &hub_dir.0, &last, false).await.unwrap();
+    assert_eq!(applied.receipt_for, None);
+}
