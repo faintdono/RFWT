@@ -340,6 +340,11 @@ pub async fn apply(
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let (applied, _) = merge_existing(&mut tx, &mut files, pkg, confirmed).await?;
         tx.commit().await?;
+        // Files of redacted copies that this package replaced or took away.
+        // A failure here leaves a stray file, not a wrong import.
+        if let Err(e) = crate::backend::redaction::sweep(pool, files_dir).await {
+            eprintln!("could not remove old redacted copies: {e}");
+        }
         Ok(applied)
     }
     .await;
@@ -980,7 +985,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.findings().await?;
         self.checklist().await?;
         self.evidence(files).await?;
-        self.redactions().await?;
+        self.redactions(files).await?;
         self.oplog().await?;
         self.cleanup().await?;
         self.assets().await?;
@@ -1621,14 +1626,40 @@ impl<'c, 'p> Merge<'c, 'p> {
 
     /// Redacted copies, once the evidence they belong to is in place. The
     /// original always arrives with the evidence itself.
-    async fn redactions(&mut self) -> Result<(), PackageError> {
+    async fn redactions(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
         let pkg = self.pkg;
         for r in &pkg.contents.redactions {
-            if r.redacted_sha256 != crate::backend::evidence::text_digest(&r.body, &r.body2) {
+            // The copy of a screenshot is a file in the package, checked
+            // against its name when the package was opened; it must be the
+            // one type the pages show as a redacted copy.
+            let copy: Option<&[u8]> = match &r.image {
+                None => None,
+                Some(_) => {
+                    let bytes = pkg.contents.blobs.get(&r.redacted_sha256).ok_or_else(|| {
+                        PackageError::format(format!("missing file {}", r.redacted_sha256))
+                    })?;
+                    if files::sniff_image(bytes) != Some("image/png")
+                        || !r.body.is_empty()
+                        || !r.body2.is_empty()
+                    {
+                        return Err(PackageError::tampered(
+                            "the redacted copy of a screenshot is not a PNG image",
+                        ));
+                    }
+                    Some(bytes.as_slice())
+                }
+            };
+            if copy.is_none()
+                && r.redacted_sha256 != crate::backend::evidence::text_digest(&r.body, &r.body2)
+            {
                 return Err(PackageError::tampered(
                     "a redaction does not match its recorded hash",
                 ));
             }
+            let regions = match &r.image {
+                Some(i) => serde_json::to_string(&i.regions).map_err(|_| PackageError::Internal)?,
+                None => "[]".to_owned(),
+            };
             let evidence: Option<(i64,)> =
                 sqlx::query_as("SELECT id FROM evidence WHERE uuid = ? AND engagement_id = ?")
                     .bind(&r.evidence_uuid)
@@ -1663,11 +1694,15 @@ impl<'c, 'p> Merge<'c, 'p> {
                         );
                         continue;
                     }
+                    let file_name = match copy {
+                        Some(bytes) => Some(files.write(bytes).await?),
+                        None => None,
+                    };
                     sqlx::query(
                         "INSERT INTO evidence_redactions (uuid, evidence_id, body, body2,
                              original_sha256, redacted_sha256, spans, created_by, created_at,
-                             origin_instance)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             origin_instance, file_name, mime, regions)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(&r.uuid)
                     .bind(evidence_id)
@@ -1679,15 +1714,38 @@ impl<'c, 'p> Merge<'c, 'p> {
                     .bind(self.person(&r.created_by)?)
                     .bind(&r.created_at)
                     .bind(&owner)
+                    .bind(file_name)
+                    .bind(copy.map(|_| "image/png"))
+                    .bind(&regions)
                     .execute(&mut *self.conn)
                     .await?;
                     self.changes.redactions.added += 1;
                 }
                 Act::Update(id) => {
+                    // Only a changed redaction is written again; for a
+                    // screenshot that means a new file, and the old one is
+                    // noted for removal by the table's trigger.
+                    let (same,): (bool,) = sqlx::query_as(
+                        "SELECT redacted_sha256 IS ?1 AND original_sha256 IS ?2
+                         FROM evidence_redactions WHERE id = ?3",
+                    )
+                    .bind(&r.redacted_sha256)
+                    .bind(&r.original_sha256)
+                    .bind(id)
+                    .fetch_one(&mut *self.conn)
+                    .await?;
+                    if same {
+                        continue;
+                    }
+                    let file_name = match copy {
+                        Some(bytes) => Some(files.write(bytes).await?),
+                        None => None,
+                    };
                     let changed = sqlx::query(
                         "UPDATE evidence_redactions SET body = ?1, body2 = ?2, original_sha256 = ?3,
-                                redacted_sha256 = ?4, spans = ?5, created_by = ?6, created_at = ?7
-                         WHERE id = ?8 AND (redacted_sha256 IS NOT ?4 OR original_sha256 IS NOT ?3)",
+                                redacted_sha256 = ?4, spans = ?5, created_by = ?6, created_at = ?7,
+                                file_name = ?9, mime = ?10, regions = ?11
+                         WHERE id = ?8",
                     )
                     .bind(&r.body)
                     .bind(&r.body2)
@@ -1697,6 +1755,9 @@ impl<'c, 'p> Merge<'c, 'p> {
                     .bind(self.person(&r.created_by)?)
                     .bind(&r.created_at)
                     .bind(id)
+                    .bind(file_name)
+                    .bind(copy.map(|_| "image/png"))
+                    .bind(&regions)
                     .execute(&mut *self.conn)
                     .await?;
                     self.changes.redactions.changed += changed.rows_affected() as u32;

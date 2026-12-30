@@ -211,7 +211,8 @@ pub async fn remove_unkept(
             files::remove(files_dir, [name]).await;
         }
     }
-    Ok(())
+    // The redacted copies of screenshots that went with the deleted evidence.
+    super::redaction::sweep(pool, files_dir).await
 }
 
 #[cfg(test)]

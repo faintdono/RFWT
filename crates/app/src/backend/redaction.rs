@@ -1,10 +1,18 @@
-//! Redacted copies of text evidence (migration 0025).
+//! Redacted copies of text evidence (migration 0025) and of screenshots (0033).
 //!
-//! The evidence row, its text and its SHA-256 are never changed. A redaction is
-//! a derived copy in its own table: the redacted text, the hash of the original
-//! it was made from, who made it and when, and the regions removed (offsets
-//! into the original, never the removed text). Every region is replaced by a
-//! visible marker.
+//! The evidence row, its text or file and its SHA-256 are never changed. A
+//! redaction is a derived copy in its own table: the redacted text, the hash
+//! of the original it was made from, who made it and when, and the regions
+//! removed (offsets into the original, never the removed text). Every region
+//! is replaced by a visible marker.
+//!
+//! For a screenshot the copy is a second image file with boxes drawn over
+//! what must not be seen. The browser draws the boxes and sends the copy:
+//! the server never decodes an image. It checks that the copy is a PNG of
+//! the original's size (when the original is a PNG too), that it differs
+//! from the original, and records the boxes it was told about. It cannot
+//! check that the boxes cover what they should; the person who makes the
+//! copy answers for that, by name, in the activity log.
 //!
 //! Who sees what, enforced here and in the callers:
 //! - Everyone who can read the engagement, and every API token, MCP client,
@@ -16,9 +24,10 @@
 //! Not covered: the activity log is append-only and hash-chained and is left
 //! alone; copies kept in `deleted_items` keep the original text; evidence
 //! restored from there comes back without its redaction; titles are not
-//! redacted; images and attached files cannot be redacted.
+//! redacted; attached files other than screenshots cannot be redacted.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use sqlx::SqlitePool;
 
@@ -28,7 +37,7 @@ use super::{
     evidence,
 };
 use crate::{
-    model::{CurrentUser, Evidence, EvidenceKind, OriginalText, RedactionInfo},
+    model::{CurrentUser, Evidence, EvidenceKind, OriginalText, RedactionInfo, Region},
     redact::{self, Rules, Span},
 };
 
@@ -46,6 +55,8 @@ pub struct Stored {
     pub made_at: String,
     /// Written on another RFWT; read-only here.
     pub foreign: bool,
+    /// The redacted copy of a screenshot: its stored file. `None` for text.
+    pub file_name: Option<String>,
 }
 
 impl Stored {
@@ -64,7 +75,7 @@ impl Stored {
 }
 
 /// evidence_id, body, body2, original_sha256, redacted_sha256, spans, created_by,
-/// author name, created_at, origin_instance
+/// author name, created_at, origin_instance, file_name, regions
 type Row = (
     i64,
     String,
@@ -76,6 +87,8 @@ type Row = (
     String,
     String,
     Option<String>,
+    Option<String>,
+    String,
 );
 
 /// The columns of [`Row`], then `$tail`, as one static string.
@@ -83,7 +96,8 @@ macro_rules! select {
     ($tail:literal) => {
         concat!(
             "SELECT r.evidence_id, r.body, r.body2, r.original_sha256, r.redacted_sha256,
-                    r.spans, r.created_by, u.display_name, r.created_at, r.origin_instance
+                    r.spans, r.created_by, u.display_name, r.created_at, r.origin_instance,
+                    r.file_name, r.regions
              FROM evidence_redactions r JOIN users u ON u.id = r.created_by ",
             $tail
         )
@@ -97,11 +111,17 @@ fn stored(r: Row) -> Stored {
         body2: r.2,
         original_sha256: r.3,
         redacted_sha256: r.4,
-        spans: serde_json::from_str::<Vec<Span>>(&r.5).map_or(0, |s| s.len()),
+        // Boxes on an image, or regions of text.
+        spans: if r.10.is_some() {
+            serde_json::from_str::<Vec<Region>>(&r.11).map_or(0, |b| b.len())
+        } else {
+            serde_json::from_str::<Vec<Span>>(&r.5).map_or(0, |s| s.len())
+        },
         author_id: r.6,
         made_by: r.7,
         made_at: r.8,
         foreign: r.9.is_some(),
+        file_name: r.10,
     }
 }
 
@@ -135,7 +155,12 @@ pub async fn overlay<'a>(
     pool: &SqlitePool,
     list: impl IntoIterator<Item = &'a mut Evidence>,
 ) -> Result<(), AppError> {
-    let mut list: Vec<&mut Evidence> = list.into_iter().filter(|e| !e.kind.has_file()).collect();
+    // Screenshots too: their file is swapped where it is served, and here
+    // the evidence only learns that a redacted copy exists.
+    let mut list: Vec<&mut Evidence> = list
+        .into_iter()
+        .filter(|e| e.kind != EvidenceKind::File)
+        .collect();
     if list.is_empty() {
         return Ok(());
     }
@@ -155,10 +180,16 @@ pub async fn overlay<'a>(
     let mut found: HashMap<i64, Stored> = rows.into_iter().map(|r| (r.0, stored(r))).collect();
     for e in &mut list {
         if let Some(r) = found.remove(&e.id) {
+            // A text redaction on a screenshot, or the reverse, is not shown.
+            if e.kind.has_file() != r.file_name.is_some() {
+                continue;
+            }
             e.redaction = Some(r.info(&e.sha256));
             e.redacted = true;
-            e.body = r.body;
-            e.body2 = r.body2;
+            if !e.kind.has_file() {
+                e.body = r.body;
+                e.body2 = r.body2;
+            }
         }
     }
     Ok(())
@@ -193,7 +224,10 @@ async fn source(
     })
 }
 
-const MSG_FILES: &str = "Images and attached files cannot be redacted, only text evidence.";
+const MSG_FILES: &str = "This is done on text evidence. A screenshot is redacted with boxes drawn over it; other files cannot be redacted.";
+const MSG_NOT_IMAGE: &str = "Only screenshots are redacted with boxes.";
+/// Most boxes on one screenshot.
+const MAX_REGIONS: usize = 200;
 const MSG_OWNER: &str = "Only a PM, or the person who made this redaction, can change it.";
 
 /// The original text, for the viewer's "Show original" (PMs only) and for the
@@ -312,6 +346,220 @@ pub async fn save(
         made_at,
         stale: false,
     })
+}
+
+/// Width and height from a PNG's first chunk, when `bytes` starts like one.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let n =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some((n(16), n(20)))
+}
+
+/// Makes (or replaces) the redacted copy of a screenshot. `bytes` is the copy
+/// the browser drew: the original with `regions` painted over. The caller has
+/// authorized `Need::Contribute`.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_image(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    user: &CurrentUser,
+    is_pm: bool,
+    evidence_id: i64,
+    bytes: &[u8],
+    regions: &[Region],
+) -> Result<RedactionInfo, AppError> {
+    let src = source(pool, engagement_id, evidence_id).await?;
+    if src.kind != EvidenceKind::Screenshot {
+        return Err(AppError::invalid(MSG_NOT_IMAGE));
+    }
+    auth::ensure_local(pool, Owned::Evidence, evidence_id).await?;
+    let existing = get(pool, evidence_id).await?;
+    if let Some(r) = &existing {
+        if r.foreign {
+            return Err(AppError::invalid(auth::MSG_FOREIGN));
+        }
+        if !is_pm && r.author_id != user.id {
+            return Err(AppError::invalid(MSG_OWNER));
+        }
+    }
+    if regions.is_empty() {
+        return Err(AppError::invalid("Draw at least one box first."));
+    }
+    if regions.len() > MAX_REGIONS {
+        return Err(AppError::invalid(format!(
+            "At most {MAX_REGIONS} boxes on one screenshot."
+        )));
+    }
+    if bytes.len() > super::files::MAX_UPLOAD_BYTES {
+        return Err(AppError::invalid("The redacted copy is too large."));
+    }
+    let (width, height) = png_size(bytes)
+        .ok_or_else(|| AppError::invalid("The redacted copy must be a PNG image."))?;
+    if regions.iter().any(|r| {
+        r.w == 0
+            || r.h == 0
+            || r.x.checked_add(r.w).is_none_or(|right| right > width)
+            || r.y.checked_add(r.h).is_none_or(|bottom| bottom > height)
+    }) {
+        return Err(AppError::invalid("A box lies outside the image."));
+    }
+    let (original_file,): (Option<String>,) =
+        sqlx::query_as("SELECT file_name FROM evidence WHERE id = ?")
+            .bind(evidence_id)
+            .fetch_one(pool)
+            .await?;
+    let original_file = original_file.ok_or(AppError::Internal)?;
+    if !original_file.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Internal);
+    }
+    let original = tokio::fs::read(files_dir.join(&original_file)).await?;
+    // A PNG original must keep its size, so the boxes mean what they say.
+    // Other formats would need decoding, which the server does not do.
+    if let Some(size) = png_size(&original)
+        && size != (width, height)
+    {
+        return Err(AppError::invalid(
+            "The redacted copy must have the size of the original.",
+        ));
+    }
+    let redacted_sha256 = super::files::sha256_hex(bytes);
+    if redacted_sha256 == src.sha256 {
+        return Err(AppError::invalid(
+            "The copy is the same as the original: nothing was redacted.",
+        ));
+    }
+    let file_name = super::files::random_name()?;
+    tokio::fs::write(files_dir.join(&file_name), bytes).await?;
+    let boxes = serde_json::to_string(regions).map_err(|_| AppError::Internal)?;
+    let saved: Result<(String,), sqlx::Error> = sqlx::query_as(
+        "INSERT INTO evidence_redactions
+             (evidence_id, body, body2, original_sha256, redacted_sha256, spans, created_by,
+              file_name, mime, regions)
+         VALUES (?, '', '', ?, ?, '[]', ?, ?, 'image/png', ?)
+         ON CONFLICT (evidence_id) DO UPDATE SET
+             body = '', body2 = '', spans = '[]',
+             original_sha256 = excluded.original_sha256,
+             redacted_sha256 = excluded.redacted_sha256,
+             created_by = excluded.created_by,
+             file_name = excluded.file_name, mime = excluded.mime,
+             regions = excluded.regions,
+             created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         RETURNING created_at",
+    )
+    .bind(evidence_id)
+    .bind(&src.sha256)
+    .bind(&redacted_sha256)
+    .bind(user.id)
+    .bind(&file_name)
+    .bind(&boxes)
+    .fetch_one(pool)
+    .await;
+    let (made_at,) = match saved {
+        Ok(row) => row,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(files_dir.join(&file_name)).await;
+            return Err(e.into());
+        }
+    };
+    sweep(pool, files_dir).await?;
+    let label = activity::evidence_label(pool, evidence_id).await?;
+    let short: String = redacted_sha256.chars().take(12).collect();
+    let (action, verb) = if existing.is_some() {
+        ("redaction.replaced", "Replaced the redaction of")
+    } else {
+        ("redaction.created", "Redacted")
+    };
+    activity::record(
+        pool,
+        engagement_id,
+        user,
+        action,
+        format!(
+            "{verb} {label}: {} boxes drawn, redacted copy sha256 {short}…",
+            regions.len()
+        ),
+    )
+    .await?;
+    Ok(RedactionInfo {
+        original_sha256: src.sha256,
+        redacted_sha256,
+        spans: regions.len(),
+        made_by: user.display_name.clone(),
+        made_at,
+        stale: false,
+    })
+}
+
+/// The file to send in place of a screenshot: its redacted copy, when it has
+/// one. (stored file name, content type)
+pub async fn shown_file(
+    pool: &SqlitePool,
+    evidence_id: i64,
+) -> Result<Option<(String, String)>, AppError> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT file_name, mime FROM evidence_redactions
+         WHERE evidence_id = ? AND file_name IS NOT NULL",
+    )
+    .bind(evidence_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(name, mime)| (name, mime.unwrap_or_else(|| "image/png".to_owned()))))
+}
+
+/// Checks that `user` may fetch the original file of a screenshot, and logs
+/// it when the screenshot has a redacted copy: a PM, or the person who made
+/// the copy (to make it again). With no redacted copy there is nothing to
+/// protect and nothing is logged.
+pub async fn allow_original_file(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    user: &CurrentUser,
+    is_pm: bool,
+    evidence_id: i64,
+) -> Result<(), AppError> {
+    let Some(r) = get(pool, evidence_id).await? else {
+        return Ok(());
+    };
+    if r.file_name.is_none() {
+        return Ok(());
+    }
+    if !is_pm && r.author_id != user.id {
+        return Err(AppError::Forbidden);
+    }
+    let label = activity::evidence_label(pool, evidence_id).await?;
+    activity::record(
+        pool,
+        engagement_id,
+        user,
+        "redaction.original_viewed",
+        format!("Viewed the original of redacted {label}"),
+    )
+    .await
+}
+
+/// Removes the files of redacted copies that are gone (see migration 0033).
+/// A name still used by a redaction or by evidence is left alone.
+pub async fn sweep(pool: &SqlitePool, files_dir: &Path) -> Result<(), AppError> {
+    let names: Vec<(String,)> = sqlx::query_as(
+        "SELECT file_name FROM redaction_files_to_remove
+         WHERE NOT EXISTS (SELECT 1 FROM evidence_redactions r WHERE r.file_name = redaction_files_to_remove.file_name)
+           AND NOT EXISTS (SELECT 1 FROM evidence v WHERE v.file_name = redaction_files_to_remove.file_name)",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (name,) in &names {
+        if name.bytes().all(|b| b.is_ascii_hexdigit()) && !name.is_empty() {
+            let _ = tokio::fs::remove_file(files_dir.join(name)).await;
+        }
+    }
+    sqlx::query("DELETE FROM redaction_files_to_remove")
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Deletes the redaction, so the original is shown again. PM or its author.

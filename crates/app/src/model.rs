@@ -1239,6 +1239,15 @@ pub struct RedactionInfo {
     pub stale: bool,
 }
 
+/// One box drawn over a screenshot, in the pixels of the original image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// The original text of redacted evidence, shown to PMs on request.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct OriginalText {

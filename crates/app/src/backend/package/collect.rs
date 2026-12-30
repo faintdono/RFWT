@@ -472,10 +472,15 @@ pub async fn collect_without(
         i64,
         String,
         String,
+        // The redacted copy of a screenshot: file, type and boxes.
+        Option<String>,
+        Option<String>,
+        String,
     );
     let redaction_rows: Vec<RedactionRow> = sqlx::query_as(
         "SELECT r.uuid, v.uuid, r.body, r.body2, r.original_sha256, r.redacted_sha256, r.spans,
-                r.created_by, r.created_at, COALESCE(r.origin_instance, (SELECT id FROM instance))
+                r.created_by, r.created_at, COALESCE(r.origin_instance, (SELECT id FROM instance)),
+                r.file_name, r.mime, r.regions
          FROM evidence_redactions r JOIN evidence v ON v.id = r.evidence_id
          WHERE v.engagement_id = ? ORDER BY r.id",
     )
@@ -484,6 +489,36 @@ pub async fn collect_without(
     .await?;
     let mut redactions = Vec::new();
     for r in redaction_rows {
+        // The redacted copy of a screenshot always travels: a receiver that
+        // had the redaction without the copy would show the original.
+        let image = match &r.10 {
+            None => None,
+            Some(file_name) => {
+                if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(PackageError::Internal);
+                }
+                let bytes = tokio::fs::read(files_dir.join(file_name))
+                    .await
+                    .map_err(|e| {
+                        eprintln!("redacted copy {file_name}: {e}");
+                        PackageError::Invalid(
+                            "The redacted copy of a screenshot is missing from the files folder."
+                                .into(),
+                        )
+                    })?;
+                if sha256_hex(&bytes) != r.5 {
+                    return Err(PackageError::Invalid(
+                        "The redacted copy of a screenshot no longer matches its recorded hash."
+                            .into(),
+                    ));
+                }
+                blobs.insert(r.5.clone(), bytes);
+                Some(super::RedactionImageData {
+                    mime: r.11.clone().unwrap_or_else(|| "image/png".to_owned()),
+                    regions: serde_json::from_str(&r.12).map_err(|_| PackageError::Internal)?,
+                })
+            }
+        };
         redactions.push(super::RedactionData {
             uuid: r.0,
             evidence_uuid: r.1,
@@ -495,6 +530,7 @@ pub async fn collect_without(
             created_by: people.uuid(r.7)?,
             created_at: r.8,
             origin: r.9,
+            image,
         });
     }
 

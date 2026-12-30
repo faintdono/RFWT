@@ -978,6 +978,8 @@ pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), Serv
         .await?;
         tx.commit().await?;
         backend::files::remove(&state.files_dir, files.into_iter().map(|(f,)| f)).await;
+        // The redacted copies of its screenshots.
+        backend::redaction::sweep(&state.pool, &state.files_dir).await?;
         backend::activity::record(
             &state.pool,
             id,

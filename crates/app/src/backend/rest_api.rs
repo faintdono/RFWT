@@ -1163,9 +1163,14 @@ pub async fn evidence_file(
     .bind(engagement_id)
     .fetch_optional(pool)
     .await?;
-    let Some((Some(file_name), Some(mime), original)) = row else {
+    let Some((Some(mut file_name), Some(mut mime), original)) = row else {
         return Err(AppError::NotFound);
     };
+    // A token always gets the redacted copy of a screenshot that has one.
+    if let Some((copy, copy_mime)) = super::redaction::shown_file(pool, evidence_id).await? {
+        file_name = copy;
+        mime = copy_mime;
+    }
     let label = activity::evidence_label(pool, evidence_id).await?;
     activity::record(
         pool,

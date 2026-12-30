@@ -33,7 +33,7 @@ Done: any file can be attached as evidence (50 MB by default, download only), th
 
 ## Phase 3: accounts and data protection
 
-Done: two-step sign-in with time-based codes ([ADR-0003](adr/0003-two-step-sign-in.md)); redacted copies of text evidence, with the original and its hash kept.
+Done: two-step sign-in with time-based codes ([ADR-0003](adr/0003-two-step-sign-in.md)); redacted copies of text evidence and of screenshots (boxes drawn over the image in the browser), with the original and its hash kept and the original shown only to a PM, on request and logged.
 
 Each of the first two items needs an architecture decision record in `docs/adr/`.
 
@@ -41,7 +41,7 @@ Each of the first two items needs an architecture decision record in `docs/adr/`
 |---|---|---|---|---|
 | OIDC or LDAP | None | A firm's directory can sign users in; engagement roles stay in RFWT | L | |
 | Encryption at rest | Handoff files are encrypted and signed; the database and files folder are not encrypted by the application. A local workspace on a laptop or a USB stick relies on an encrypted disk, and its first-run page says so | Decided: require an encrypted volume, or encrypt in the application. If the second: database and files are unreadable without the key | M | |
-| Redaction of images | Text evidence only | A screenshot can be redacted the same way | M | |
+| Redaction of images, checked harder | A screenshot is redacted with boxes drawn in the browser, which sends the copy. The server checks type, size and that it differs from the original, not what the boxes cover; a JPEG, GIF or WebP original is not compared for size. Titles and other attached files are not redacted | The copy is made or verified on the server, if a small enough image library is acceptable | M | |
 
 ## Phase 4: team and structure
 
