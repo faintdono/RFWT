@@ -51,7 +51,9 @@ const PREVIEW_PANE: &str = "order-1 flex min-w-0 flex-col gap-3 border border-t-
 const PREVIEW_PANE_ALONE: &str = "order-1 mb-3 flex min-w-0 flex-col gap-3 rounded-base border border-rule bg-panel p-4 min-[80rem]:sticky min-[80rem]:top-4 min-[80rem]:col-start-2 min-[80rem]:row-span-2 min-[80rem]:row-start-1 min-[80rem]:mb-0 min-[80rem]:max-h-[calc(100dvh-2rem)] min-[80rem]:overflow-y-auto";
 /// A row of the findings table: it can be focused and selected to preview the
 /// finding. The selected row has the action wash.
-const FINDING_ROW: &str = "cursor-pointer -outline-offset-2 aria-[current=true]:bg-action-soft aria-[current=true]:*:bg-action-soft";
+// The wash goes on the cells only. On the row as well it was laid twice, and
+// in the light theme a warning chip on the selected row fell to 4.09:1.
+const FINDING_ROW: &str = "cursor-pointer -outline-offset-2 aria-[current=true]:*:bg-action-soft";
 /// A small heading inside the preview pane, in small capitals.
 const PREVIEW_LABEL: &str =
     "m-0 text-xs leading-[16px] font-[600] tracking-[0.06em] text-ink-muted uppercase";

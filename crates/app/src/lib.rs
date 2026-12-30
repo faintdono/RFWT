@@ -50,8 +50,9 @@ use pages::{
 /// `group/sidebar` lets the parts inside hide while the phone menu is closed.
 const SIDEBAR: &str = "sidebar group/sidebar sticky top-0 flex h-dvh flex-col gap-3 bg-panel max-md:overflow-y-auto px-3 pt-5 pb-4 md:border-r md:border-r-rule max-md:z-30 max-md:h-auto max-md:max-h-dvh max-md:gap-3 max-md:overscroll-contain max-md:border-b max-md:border-b-rule max-md:pt-[max(--spacing(3),env(safe-area-inset-top))] max-md:pr-[max(--spacing(4),env(safe-area-inset-right))] max-md:pb-3 max-md:pl-[max(--spacing(4),env(safe-area-inset-left))] max-md:[&.menu-open]:[box-shadow:var(--shadow-float)]";
 /// A link in the sidebar. The page you are on has the action wash and a thin
-/// edge, and does not change on hover.
-const NAV_LINK: &str = "flex min-w-0 items-center gap-2 rounded-base px-2.5 py-1 text-md leading-[20px] text-ink-muted [text-decoration:none] max-md:px-3 max-md:py-2.5 pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease,border-color_120ms_ease,color_120ms_ease,transform_120ms_ease] aria-[current=page]:bg-action-soft aria-[current=page]:text-ink aria-[current=page]:[box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-action)_45%,transparent)] [&:hover]:text-ink [&:hover:not([aria-current=page])]:bg-raised";
+/// edge, and does not change on hover. Its count is in ink: the count's own
+/// wash on top of the link's left blue on blue at 4.22:1 in the dark theme.
+const NAV_LINK: &str = "flex min-w-0 items-center gap-2 rounded-base px-2.5 py-1 text-md leading-[20px] text-ink-muted [text-decoration:none] max-md:px-3 max-md:py-2.5 pointer-coarse:min-h-[44px] motion-safe:[transition:background-color_120ms_ease,border-color_120ms_ease,color_120ms_ease,transform_120ms_ease] aria-[current=page]:bg-action-soft aria-[current=page]:text-ink aria-[current=page]:[&_.chip]:text-ink aria-[current=page]:[box-shadow:inset_0_0_0_1px_color-mix(in_srgb,var(--color-action)_45%,transparent)] [&:hover]:text-ink [&:hover:not([aria-current=page])]:bg-raised";
 /// A labelled set of links in the sidebar.
 const NAV_GROUP: &str =
     "mx-0 mt-2 flex flex-col gap-0.5 border-t border-t-rule pt-2 pointer-coarse:gap-2";
