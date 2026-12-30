@@ -12,6 +12,10 @@
 //!    hash of the secret, the field copy's public key and the engagement. The
 //!    PM's RFWT recomputes it and pins the field copy's key.
 //! 4. From then on each side encrypts to the other's pinned key.
+//! 5. A new handoff file for a person whose copy has answered **retires**
+//!    that copy: the PM made the new file because the copy was lost or its
+//!    machine changed, so files from the old copy are refused from then on
+//!    (see [`start`] and [`retired`]). Other people's copies are not touched.
 //!
 //! What the code protects: the first file in transit, and the claim "this
 //! file is from your PM". Someone who has both the file and the code can read
@@ -105,6 +109,12 @@ const OPEN_HANDOFFS: i64 = 5;
 /// PM's RFWT: starts a handoff to `user_id` and returns what the handoff
 /// file's manifest must carry. Earlier unanswered handoffs to the same
 /// person stay valid, up to the newest few.
+///
+/// A field copy of that person that has already answered is retired here,
+/// not when the new copy first returns: a lost laptop must not be able to
+/// send a return, or the final return that closes the handoff, in the days
+/// between. A copy that is still in use comes back by importing the new
+/// handoff file with its code; its next return then answers the new handoff.
 pub async fn start(
     conn: &mut SqliteConnection,
     engagement_id: i64,
@@ -112,6 +122,31 @@ pub async fn start(
     username: &str,
 ) -> Result<Pairing, PackageError> {
     let secret = new_secret()?;
+    let retired: Vec<(String,)> = sqlx::query_as(
+        "UPDATE handoff_pairings SET retired_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE engagement_id = ? AND user_id = ? AND peer_instance_id IS NOT NULL
+           AND retired_at IS NULL
+         RETURNING peer_instance_id",
+    )
+    .bind(engagement_id)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let retired: std::collections::BTreeSet<String> = retired.into_iter().map(|(p,)| p).collect();
+    for old in retired {
+        crate::backend::activity::append(
+            conn,
+            engagement_id,
+            None,
+            "RFWT",
+            "handoff.retired",
+            &format!(
+                "Retired RFWT {old} as {username}'s field copy: a new handoff file was made \
+                 for {username}. Files from the old copy are refused from now on"
+            ),
+        )
+        .await?;
+    }
     sqlx::query("INSERT INTO handoff_pairings (engagement_id, user_id, secret) VALUES (?, ?, ?)")
         .bind(engagement_id)
         .bind(user_id)
@@ -188,7 +223,7 @@ pub async fn for_return(
 /// PM's RFWT: whether `pkg` (a return) proves it comes from a field copy
 /// that opened one of this engagement's handoff files. On the first valid
 /// proof the handoff is bound to that field copy; afterwards only that copy
-/// matches it.
+/// matches it. A retired handoff matches nothing.
 pub async fn accept(
     conn: &mut SqliteConnection,
     engagement_id: i64,
@@ -200,7 +235,7 @@ pub async fn accept(
     let signer = &pkg.manifest.signer;
     let open: Vec<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, secret, peer_instance_id FROM handoff_pairings
-         WHERE engagement_id = ? AND user_id IS NOT NULL
+         WHERE engagement_id = ? AND user_id IS NOT NULL AND retired_at IS NULL
            AND (peer_instance_id IS NULL OR peer_instance_id = ?)",
     )
     .bind(engagement_id)
@@ -260,8 +295,50 @@ pub async fn accept(
     Ok(false)
 }
 
+/// PM's RFWT: whether the field copy `instance_id` was retired for this
+/// engagement: every handoff it answered has been replaced by a newer one to
+/// the same person. A copy that never answered a handoff (it was accepted by
+/// its fingerprint) is not tied to a person and is never retired this way.
+pub async fn retired(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+    instance_id: &str,
+) -> Result<bool, PackageError> {
+    let (retired, live): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(retired_at IS NOT NULL), 0), COALESCE(SUM(retired_at IS NULL), 0)
+         FROM handoff_pairings
+         WHERE engagement_id = ? AND user_id IS NOT NULL AND peer_instance_id = ?",
+    )
+    .bind(engagement_id)
+    .bind(instance_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(retired > 0 && live == 0)
+}
+
+/// PM's RFWT: the person whose field copy `instance_id` is, if it answered a
+/// handoff that still stands.
+pub async fn person(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+    instance_id: &str,
+) -> Result<Option<i64>, PackageError> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT user_id FROM handoff_pairings
+         WHERE engagement_id = ? AND peer_instance_id = ? AND user_id IS NOT NULL
+           AND retired_at IS NULL
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(engagement_id)
+    .bind(instance_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(id,)| id))
+}
+
 /// PM's RFWT: the public key of the field copy that answered the handoff to
-/// `user_id`, to encrypt the next file for that person to.
+/// `user_id`, to encrypt the next file for that person to. A retired copy
+/// gets no more files.
 pub async fn peer_key(
     conn: &mut SqliteConnection,
     engagement_id: i64,
@@ -270,7 +347,8 @@ pub async fn peer_key(
     let key: Option<(Vec<u8>,)> = sqlx::query_as(
         "SELECT p.public_key FROM handoff_pairings h
          JOIN peers p ON p.instance_id = h.peer_instance_id
-         WHERE h.engagement_id = ? AND h.user_id = ? ORDER BY h.id DESC LIMIT 1",
+         WHERE h.engagement_id = ? AND h.user_id = ? AND h.retired_at IS NULL
+         ORDER BY h.id DESC LIMIT 1",
     )
     .bind(engagement_id)
     .bind(user_id)

@@ -22,9 +22,13 @@
 //! - Packages carry both, so a field copy loses nothing.
 //!
 //! Not covered: the activity log is append-only and hash-chained and is left
-//! alone; copies kept in `deleted_items` keep the original text; evidence
-//! restored from there comes back without its redaction; titles are not
-//! redacted; attached files other than screenshots cannot be redacted.
+//! alone; copies kept in `deleted_items` keep the original text; titles are
+//! not redacted; attached files other than screenshots cannot be redacted.
+//!
+//! Deleted evidence keeps its redaction with its copy in `deleted_items`
+//! (migration 0034), and `trash::restore` puts it back, so the redacted copy
+//! is what shows again. The file of a screenshot's copy stays on disk for as
+//! long as the deleted item does.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -562,13 +566,17 @@ pub async fn allow_original_file(
 }
 
 /// Removes the files of redacted copies that are gone (see migration 0033).
-/// A name still used by a redaction or by evidence is left alone.
+/// A name still used by a redaction or by evidence is left alone, and so is
+/// one kept with deleted evidence, which a restore would need (0034).
 pub async fn sweep(pool: &SqlitePool, files_dir: &Path) -> Result<(), AppError> {
     let names: Vec<(String, bool)> = sqlx::query_as(
         "SELECT t.file_name,
                 EXISTS (SELECT 1 FROM evidence_redactions r WHERE r.file_name = t.file_name)
              OR EXISTS (SELECT 1 FROM evidence v WHERE v.file_name = t.file_name)
              OR EXISTS (SELECT 1 FROM deleted_items d WHERE d.file_name = t.file_name)
+             OR EXISTS (SELECT 1 FROM deleted_items d
+                        WHERE d.kind = 'evidence'
+                          AND d.data ->> '$.redaction.file_name' = t.file_name)
          FROM redaction_files_to_remove t",
     )
     .fetch_all(pool)
@@ -956,5 +964,154 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// The start of a PNG that says it is `w` by `h` pixels.
+    fn sized_png(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[7; 16]);
+        v
+    }
+
+    #[tokio::test]
+    async fn a_redaction_survives_the_trash_and_goes_with_a_purge() {
+        use crate::backend::trash;
+        let f = setup().await;
+        let dir = std::env::temp_dir().join(format!("rfwt-redaction-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0a1b"), b"the original screenshot").unwrap();
+        let (shot,): (i64,) = sqlx::query_as(
+            "INSERT INTO evidence (engagement_id, kind, title, file_name, mime, sha256, created_by)
+             VALUES (?, 'screenshot', 'Admin page', '0a1b', 'image/png', 'orig', ?) RETURNING id",
+        )
+        .bind(f.engagement)
+        .bind(f.user.id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let copy = sized_png(100, 50);
+        let boxes = [Region {
+            x: 1,
+            y: 2,
+            w: 30,
+            h: 4,
+        }];
+        save_image(
+            &f.pool,
+            &dir,
+            f.engagement,
+            &f.user,
+            false,
+            shot,
+            &copy,
+            &boxes,
+        )
+        .await
+        .unwrap();
+        save(&f.pool, f.engagement, &f.user, false, f.evidence, &rules())
+            .await
+            .unwrap();
+        let text_before = get(&f.pool, f.evidence).await.unwrap().unwrap();
+        let image_before = get(&f.pool, shot).await.unwrap().unwrap();
+        let copy_file = image_before.file_name.clone().unwrap();
+        let uuids = async || -> Vec<(String,)> {
+            sqlx::query_as("SELECT uuid FROM evidence_redactions ORDER BY uuid")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap()
+        };
+        let uuids_before = uuids().await;
+
+        // Deleted: the copy's file is kept for as long as the deleted item.
+        let delete_both = async || {
+            for id in [f.evidence, shot] {
+                let file = evidence::delete(&f.pool, f.engagement, id).await.unwrap();
+                trash::remove_unkept(&f.pool, &dir, file).await.unwrap();
+            }
+        };
+        delete_both().await;
+        assert!(
+            dir.join(&copy_file).exists(),
+            "kept while it can be restored"
+        );
+        assert!(dir.join("0a1b").exists());
+
+        // Restored: the redacted copy shows again, not the original.
+        for item in trash::list(&f.pool, f.engagement).await.unwrap() {
+            trash::restore(&f.pool, f.engagement, item.id)
+                .await
+                .unwrap();
+        }
+        let id_of = async |title: &'static str| -> i64 {
+            sqlx::query_as::<_, (i64,)>("SELECT id FROM evidence WHERE title = ?")
+                .bind(title)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap()
+                .0
+        };
+        let (text, shot) = (id_of("Login").await, id_of("Admin page").await);
+        let text_after = get(&f.pool, text).await.unwrap().unwrap();
+        assert_eq!(
+            Stored {
+                evidence_id: f.evidence,
+                ..text_after.clone()
+            },
+            text_before
+        );
+        assert!(!text_after.body.contains("hunter2"));
+        let image_after = get(&f.pool, shot).await.unwrap().unwrap();
+        assert_eq!(
+            Stored {
+                evidence_id: image_before.evidence_id,
+                ..image_after
+            },
+            image_before
+        );
+        assert_eq!(uuids().await, uuids_before, "the same redactions as before");
+        assert_eq!(
+            shown_file(&f.pool, shot).await.unwrap(),
+            Some((copy_file.clone(), "image/png".to_owned()))
+        );
+        sweep(&f.pool, &dir).await.unwrap();
+        assert_eq!(std::fs::read(dir.join(&copy_file)).unwrap(), copy);
+        let mut list = vec![Evidence {
+            id: text,
+            kind: EvidenceKind::Http,
+            title: "Login".into(),
+            body: "orig hunter2".into(),
+            body2: String::new(),
+            original_name: None,
+            sha256: f.sha.clone(),
+            created_by: "ann".into(),
+            created_at: String::new(),
+            links: Vec::new(),
+            redacted: false,
+            redaction: None,
+        }];
+        overlay(&f.pool, &mut list).await.unwrap();
+        assert!(list[0].redacted && !list[0].body.contains("hunter2"));
+
+        // Deleted again and removed for good: the copy's file goes too.
+        for id in [text, shot] {
+            let file = evidence::delete(&f.pool, f.engagement, id).await.unwrap();
+            trash::remove_unkept(&f.pool, &dir, file).await.unwrap();
+        }
+        assert!(dir.join(&copy_file).exists());
+        for item in trash::list(&f.pool, f.engagement).await.unwrap() {
+            trash::purge(&f.pool, &dir, f.engagement, item.id)
+                .await
+                .unwrap();
+        }
+        assert!(!dir.join(&copy_file).exists(), "the kept copy is removed");
+        assert!(!dir.join("0a1b").exists());
+        let (noted,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM redaction_files_to_remove")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(noted, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

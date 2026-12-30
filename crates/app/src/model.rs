@@ -381,6 +381,9 @@ pub struct HandoffPerson {
     pub username: String,
     /// Their field copy has sent a return, so files for them need no code.
     pub paired: bool,
+    /// A new handoff file was made for them after their copy had answered,
+    /// which retired that copy, and the new copy has not sent a return yet.
+    pub replaced: bool,
     /// When their last return was imported.
     pub last_return: Option<String>,
     /// A fresh handoff code for a first (or repeated) handoff to them. It

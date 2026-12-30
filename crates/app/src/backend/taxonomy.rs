@@ -701,6 +701,39 @@ mod tests {
             .unwrap();
         assert_eq!(saved.finding.description, "Mine, after reading theirs");
 
+        // Someone else changing only the ids counts as a change too: a caller
+        // that read before it would replace their ids unseen.
+        let read = saved.finding.revision.clone();
+        let other = rest_api::UpdateFindingInput {
+            cwe: Some(vec!["CWE-918".into()]),
+            ..Default::default()
+        };
+        let now = rest_api::update_finding(&pool, &token, 1, fid, other)
+            .await
+            .unwrap();
+        assert_ne!(now.finding.revision, read);
+        let stale = rest_api::UpdateFindingInput {
+            cwe: Some(vec![]),
+            revision: Some(read),
+            ..Default::default()
+        };
+        assert!(
+            rest_api::update_finding(&pool, &token, 1, fid, stale)
+                .await
+                .is_err()
+        );
+        let kept = rest_api::get_finding(&pool, &token, 1, fid).await.unwrap();
+        assert_eq!(kept.cwe[0].id, "CWE-918", "their ids are still there");
+        let fresh = rest_api::UpdateFindingInput {
+            cwe: Some(vec!["CWE-79".into()]),
+            revision: Some(now.finding.revision.clone()),
+            ..Default::default()
+        };
+        let saved = rest_api::update_finding(&pool, &token, 1, fid, fresh)
+            .await
+            .unwrap();
+        assert_eq!(saved.cwe[0].id, "CWE-79");
+
         let entry = rest_api::add_oplog_entry(
             &pool,
             &token,

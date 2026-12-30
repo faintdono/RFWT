@@ -42,6 +42,12 @@ pub struct Imported {
     pub changes: Changes,
 }
 
+/// Why a file from a retired field copy is refused (see [`pairing::retired`]).
+pub const MSG_RETIRED: &str = "this file comes from a field copy that was replaced: a newer \
+    handoff file was made for the same person, so files from the old copy are no longer \
+    accepted. Nothing was imported. If that copy is still in use, import the newest handoff \
+    file into it with its code and send the return again";
+
 /// What [`apply`] changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
@@ -49,6 +55,13 @@ pub struct Applied {
     pub kind: Kind,
     pub seq: i64,
     pub changes: Changes,
+    /// PM's RFWT, after a return that carried evidence files: the person
+    /// whose field copy sent it. Until that copy imports a file from here it
+    /// does not know these files arrived, and sends them again in every
+    /// return; an update made for this person now is the receipt that tells
+    /// it. `None` when there is nothing to acknowledge, after a final
+    /// return, and for a copy that answered no handoff.
+    pub receipt_for: Option<i64>,
 }
 
 /// What [`apply`] would change, from [`preview`]. Nothing was written.
@@ -328,7 +341,8 @@ pub async fn import_issue(
 /// accepted with `confirmed`, meaning a person compared its fingerprint with
 /// the sender, or with the proof of a one-code handoff; until then this
 /// returns [`PackageError::Unconfirmed`]. Having been confirmed for another
-/// engagement does not count.
+/// engagement does not count. A field copy that a newer handoff to the same
+/// person replaced is refused with [`MSG_RETIRED`], also with `confirmed`.
 pub async fn apply(
     pool: &SqlitePool,
     files_dir: &Path,
@@ -451,13 +465,22 @@ async fn merge_existing(
         }
         confirmed
     } else {
-        confirmed || pairing::accept(conn, eid, pkg).await?
+        // Asked first: a retired copy comes back only by answering a newer
+        // handoff, which this binds.
+        let proved = pairing::accept(conn, eid, pkg).await?;
+        // A field copy that a newer handoff to the same person replaced is
+        // refused whatever else speaks for it: its earlier packages, or a
+        // fingerprint a person confirmed again. It may be a lost laptop.
+        if pairing::retired(conn, eid, signer).await? {
+            return Err(PackageError::Rejected(MSG_RETIRED.into()));
+        }
+        confirmed || proved
     };
     // Trust is per engagement. The RFWT that manages this field copy, and a
     // signer whose package was already accepted for this engagement, need no
-    // new proof. Anyone else does, even a signer whose key is pinned because
-    // it was confirmed for another engagement: being trusted with that one
-    // says nothing about this one.
+    // new proof (a retired field copy was refused above). Anyone else does,
+    // even a signer whose key is pinned because it was confirmed for another
+    // engagement: being trusted with that one says nothing about this one.
     let known_here = from_manager || report.last_seq.is_some();
     if !known_here && !confirmed {
         return Err(PackageError::Unconfirmed(signer.clone()));
@@ -497,6 +520,11 @@ async fn merge_existing(
     history::record_incoming(conn, pkg, eid).await?;
     note_peer_files(conn, eid, pkg).await?;
     note(conn, pkg, &changes).await?;
+    let receipt_for = if pkg.manifest.kind == Kind::Return && !pkg.contents.blobs.is_empty() {
+        pairing::person(conn, eid, signer).await?
+    } else {
+        None
+    };
     activity::append(
         conn,
         eid,
@@ -518,6 +546,7 @@ async fn merge_existing(
             kind: pkg.manifest.kind,
             seq: pkg.manifest.seq,
             changes,
+            receipt_for,
         },
         finding_changes,
     ))

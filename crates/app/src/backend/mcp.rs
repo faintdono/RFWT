@@ -352,7 +352,7 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "cwe": { "type": "array", "items": { "type": "string" }, "description": "Replaces the CWE ids when given" },
                         "attack": { "type": "array", "items": { "type": "string" }, "description": "Replaces the ATT&CK technique ids when given" },
                         "owasp": { "type": "array", "items": { "type": "string" }, "description": "Replaces the OWASP categories when given, e.g. A01:2021 or API1:2023" },
-                        "revision": { "type": "string", "description": "The revision from get_finding. When given, the update is refused if the finding's text changed since" }
+                        "revision": { "type": "string", "description": "The revision from get_finding. When given, the update is refused if the finding's text or its CWE, ATT&CK or OWASP ids changed since" }
                     },
                     "required": ["engagement_id", "finding_id"],
                     "additionalProperties": false

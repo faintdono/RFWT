@@ -1989,6 +1989,57 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         r.headers()[header::LOCATION]
     );
 
+    // A return that carries an evidence file: the page the import lands on
+    // offers a receipt for tess, which is an ordinary update for her.
+    let (tess_field_id, finding): (i64, i64) =
+        sqlx::query_as("SELECT created_by, id FROM findings WHERE title = 'Stored XSS in search'")
+            .fetch_one(&field_pool)
+            .await
+            .unwrap();
+    rfwt_app::backend::files::store_screenshot(
+        &field_pool,
+        &field_dir.path().join("rfwt-data").join("files"),
+        field_engagement,
+        rfwt_app::model::EvidenceOwner::Finding(finding),
+        tess_field_id,
+        "Payload fires",
+        "xss.png",
+        &png(),
+    )
+    .await
+    .unwrap();
+    let r = send(
+        &field,
+        Request::post(format!("/engagements/{field_engagement}/package"))
+            .header(header::COOKIE, &tess)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let with_file = body_bytes(r).await;
+    let r = import(&hub, engagement, &pm, &with_file).await;
+    let to = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(
+        to.ends_with(&format!("import=ok&receipt={tess_id}")),
+        "{to}"
+    );
+    let html = body_string(send(&hub, get(&to, Some(&pm))).await).await;
+    assert!(html.contains("Download receipt for"), "receipt offer");
+    let r = send(&hub, hub_post(format!("user_id={tess_id}"))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let receipt = body_bytes(r).await;
+    let r = import(&field, field_engagement, &tess, &receipt).await;
+    assert!(
+        r.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .ends_with("import=ok"),
+        "{:?}",
+        r.headers()[header::LOCATION]
+    );
+
     // 6. Last day: the final return locks the copy, but can be made again
     //    with every file if the PM's RFWT reports one missing. Nothing else
     //    can be sent from a locked copy.
@@ -2022,6 +2073,33 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
         StatusCode::OK,
         "a daily return from a locked copy"
     );
+
+    // 7. Tess's laptop is lost before the PM imported that final return. The
+    //    PM makes a new handoff file for her, which retires the old copy: its
+    //    final return is refused with a message of its own and does not close
+    //    the handoff.
+    let new_code = pairing::new_code().unwrap();
+    let r = send(&hub, hub_post(format!("user_id={tess_id}&code={new_code}"))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = import(&hub, engagement, &pm, &again).await;
+    let to = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    assert!(to.ends_with("import=retired"), "{to}");
+    let html = body_string(send(&hub, get(&to, Some(&pm))).await).await;
+    assert!(
+        html.contains("comes from a field copy that was replaced"),
+        "why it was refused"
+    );
+    assert!(
+        html.contains("Their earlier copy is retired"),
+        "the person's row says so"
+    );
+    let (state,): (Option<String>,) =
+        sqlx::query_as("SELECT handoff_state FROM engagements WHERE id = ?")
+            .bind(engagement)
+            .fetch_one(&hub_pool)
+            .await
+            .unwrap();
+    assert_ne!(state.as_deref(), Some("returned"));
 }
 
 // Engagement menu and Handoff page ---------------------------------------

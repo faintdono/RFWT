@@ -967,6 +967,7 @@ pub async fn make_with(
         Lock::Person { user_id } => sqlx::query_as::<_, (String,)>(
             "SELECT peer_instance_id FROM handoff_pairings
              WHERE engagement_id = ? AND user_id = ? AND peer_instance_id IS NOT NULL
+               AND retired_at IS NULL
              ORDER BY id DESC LIMIT 1",
         )
         .bind(engagement_id)
