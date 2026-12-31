@@ -9,13 +9,17 @@
 //! The page has two more views, also chosen in the address: `?view=technique`
 //! groups the activity by ATT&CK tactic and technique, and `?view=path`
 //! orders the assets by when they were first touched (`attack_views`). They
-//! cover the whole engagement, so the filters are for the sequence only.
+//! cover the whole engagement unless they are narrowed to a person or to a
+//! range of days, with the same `person`, `from` and `to` in the address
+//! (`?view=technique&person=Ann&from=…`); kind and asset are filters of the
+//! sequence only. The two views keep their filters when you go from one to
+//! the other.
 
 use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::{components::Form, hooks::use_query_map};
 
-use super::attack_views::{path_view, technique_view};
+use super::attack_views::{Narrowed, path_view, technique_view};
 use super::filter_bar::{FilterBar, SavedViews};
 use super::{Avatar, Loading, error_view, use_engagement, use_id, with_id};
 use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
@@ -49,6 +53,15 @@ impl Asked {
             ("from", self.from.as_str()),
             ("to", self.to.as_str()),
         ])
+    }
+
+    /// What the two views by technique and by asset are narrowed to.
+    fn narrowed(&self) -> Narrowed {
+        Narrowed {
+            person: self.person.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+        }
     }
 
     /// The same filters, starting at `before`.
@@ -279,12 +292,14 @@ pub fn TimelinePage() -> impl IntoView {
         },
     );
     let attack = Resource::new(
-        move || (id.get(), shown.get()),
-        |(id, shown)| async move {
+        move || (id.get(), shown.get(), asked.with(Asked::narrowed)),
+        |(id, shown, n)| async move {
             if shown == View::Sequence {
                 return Ok(None);
             }
-            with_id(id, get_attack_views).await.map(Some)
+            with_id(id, move |id| get_attack_views(id, n.person, n.from, n.to))
+                .await
+                .map(Some)
         },
     );
     let options = Resource::new(move || id.get(), |id| with_id(id, get_timeline_options));
@@ -304,6 +319,8 @@ pub fn TimelinePage() -> impl IntoView {
                 let path = format!("/engagements/{eid}/timeline");
                 let path = StoredValue::new(path);
                 let assets = StoredValue::new(options.assets.clone());
+                // For the bar of the two other views.
+                let people = options.people.clone();
                 let asset_name = move || {
                     let asked = asked.with(|a| a.asset.clone());
                     assets.with_value(|list| {
@@ -332,7 +349,18 @@ pub fn TimelinePage() -> impl IntoView {
                             {View::ALL
                                 .into_iter()
                                 .map(|v| {
-                                    let href = with_query(&path.get_value(), &build_query([("view", v.key())]));
+                                    // The two views by technique and by
+                                    // asset share their filters, so going
+                                    // from one to the other keeps them.
+                                    let href = move || {
+                                        let keep = v != View::Sequence && shown.get() != View::Sequence;
+                                        let query = if keep {
+                                            asked.with(|a| a.narrowed().query(v.key()))
+                                        } else {
+                                            build_query([("view", v.key())])
+                                        };
+                                        with_query(&path.get_value(), &query)
+                                    };
                                     view! {
                                         <a
                                             class=VIEW_TAB
@@ -346,8 +374,8 @@ pub fn TimelinePage() -> impl IntoView {
                                 .collect_view()}
                         </div>
                     </nav>
-                    // The filters are for the sequence; the other two views
-                    // cover the whole engagement.
+                    // Kind and asset are filters of the sequence; the other
+                    // two views have their own bar, with person and days.
                     <div hidden=move || shown.get() != View::Sequence>
                     <FilterBar views=views path=path.get_value() current=current label="Filter the time line">
                         <Form method="GET" action=path.get_value() attr:class="contents">
@@ -418,18 +446,75 @@ pub fn TimelinePage() -> impl IntoView {
                         </Form>
                     </FilterBar>
                     </div>
+                    <div hidden=move || shown.get() == View::Sequence>
+                        <div class="toolbar" role="search" aria-label="Filter this view">
+                            <Form method="GET" action=path.get_value() attr:class="contents">
+                                <input type="hidden" name="view" value=move || shown.get().key()/>
+                                <select class="toolbar-select" name="person" aria-label="Filter by person">
+                                    <option value="">"Person: Anyone"</option>
+                                    {people
+                                        .into_iter()
+                                        .map(|name| {
+                                            let this = name.clone();
+                                            view! {
+                                                <option value=name.clone() selected=move || asked.with(|a| a.person == this)>
+                                                    {name.clone()}
+                                                </option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <label class=CONTROL_LABEL>
+                                    "From"
+                                    <input
+                                        class="toolbar-select"
+                                        type="date"
+                                        name="from"
+                                        value=move || asked.with(|a| a.from.clone())
+                                        prop:value=move || asked.with(|a| a.from.clone())
+                                    />
+                                </label>
+                                <label class=CONTROL_LABEL>
+                                    "To"
+                                    <input
+                                        class="toolbar-select"
+                                        type="date"
+                                        name="to"
+                                        value=move || asked.with(|a| a.to.clone())
+                                        prop:value=move || asked.with(|a| a.to.clone())
+                                    />
+                                </label>
+                                <button class="btn small" type="submit">"Apply"</button>
+                            </Form>
+                            <div class="ml-auto flex flex-wrap items-center gap-2">
+                                <Show when=move || asked.with(|a| a.narrowed().is_on())>
+                                    <a
+                                        class="btn small"
+                                        href=move || {
+                                            with_query(&path.get_value(), &build_query([("view", shown.get().key())]))
+                                        }
+                                        rel="external"
+                                    >
+                                        "Clear"
+                                        <span class="sr-only">" all filters"</span>
+                                    </a>
+                                </Show>
+                            </div>
+                        </div>
+                    </div>
                     <Transition fallback=Loading>
                         {move || Suspend::new(async move {
                             // Both are awaited so that either one changing
                             // draws this part again.
                             let (page, attack) = (page.await, attack.await);
+                            let narrowed = asked.with_untracked(Asked::narrowed);
                             match (shown.get_untracked(), attack) {
                                 (View::Sequence, _) => {}
                                 (_, Err(err)) => return error_view(err),
                                 (View::Technique, Ok(Some(views))) => {
-                                    return technique_view(eid, views.by_technique);
+                                    return technique_view(eid, views.by_technique, narrowed);
                                 }
-                                (_, Ok(Some(views))) => return path_view(eid, views.path),
+                                (_, Ok(Some(views))) => return path_view(eid, views.path, narrowed),
                                 // The address changed while this was drawn;
                                 // the resources follow and draw it again.
                                 (_, Ok(None)) => return ().into_any(),

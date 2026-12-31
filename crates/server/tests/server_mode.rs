@@ -4173,3 +4173,287 @@ async fn assets_are_linked_and_unlinked_over_the_api_and_mcp() {
     .unwrap();
     assert_eq!(left, 0);
 }
+
+// C2 log import ----------------------------------------------------------------
+
+/// A value inside a form-encoded body.
+fn form_value(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A C2 log becomes operation log entries for whoever may add entries: a
+/// contributor on the page, a read-write token over REST and MCP. A viewer, a
+/// stranger, someone signed out and a read-only token add nothing, and neither
+/// does a preview.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn c2_logs_are_imported_by_those_who_may_add_log_entries() {
+    use rfwt_app::api::{ApplyC2, PreviewC2};
+
+    // A synthetic beacon log, written from the format's layout.
+    const BEACON: &str = "\
+02/11 14:23:45 UTC [metadata] 198.51.100.20 <- 192.0.2.15; computer: ZZWS01; user: jdoe; process: rundll32.exe; pid: 4321; os: Windows; version: 10.0; beacon arch: x64 (x64)
+02/11 14:24:01 UTC [input] <zzneo> shell whoami
+02/11 14:24:01 UTC [task] <T1059> Tasked beacon to run: whoami
+02/11 14:24:05 UTC [output]
+received output:
+example\\jdoe & <b>not markup</b>
+";
+
+    let _serial = serial();
+    let dir = TempDir::new("c2-import");
+    let (router, pool, engagement) = start(dir.path()).await;
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let hash = rfwt_app::backend::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    let (vera_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('vera', 'Vera', ?)
+         RETURNING id",
+    )
+    .bind(&hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, 'viewer')")
+        .bind(engagement)
+        .bind(vera_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let admin = sign_in(&router).await;
+    let vera = sign_in_as(&router, "vera").await;
+    let imported = async || -> i64 {
+        sqlx::query_as::<_, (i64,)>(
+            "SELECT COUNT(*) FROM oplog_entries WHERE tool = 'Cobalt Strike'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .0
+    };
+    let form = |e: i64, tool: &str| {
+        format!(
+            "id={e}&tool={tool}&year=2026&file_name=beacon_77.log&content={}",
+            form_value(BEACON)
+        )
+    };
+
+    // The page: a preview and an import both need the right to contribute.
+    for path in [PreviewC2::PATH, ApplyC2::PATH] {
+        let (status, _) = call(
+            &router,
+            path,
+            Some(&vera),
+            &form(engagement, "cobalt-strike"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: a viewer");
+        let (status, _) = call(&router, path, Some(&admin), &form(other, "cobalt-strike")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: not a member");
+        let (status, _) = call(&router, path, None, &form(engagement, "cobalt-strike")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: signed out");
+    }
+    assert_eq!(imported().await, 0);
+
+    let (status, text) = call(
+        &router,
+        PreviewC2::PATH,
+        Some(&admin),
+        &form(engagement, "cobalt-strike"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let seen: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(seen["new"], 1, "{seen}");
+    assert_eq!(seen["applied"], false, "{seen}");
+    assert_eq!(seen["operators"][0], "zzneo", "{seen}");
+    assert_eq!(seen["hosts"][0], "ZZWS01", "{seen}");
+    assert_eq!(imported().await, 0, "a preview stores nothing");
+
+    // The wrong tool for the file is refused, by name.
+    let (status, text) = call(
+        &router,
+        ApplyC2::PATH,
+        Some(&admin),
+        &form(engagement, "sliver"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(
+        text.contains("looks like a Cobalt Strike beacon log"),
+        "{text}"
+    );
+    assert_eq!(imported().await, 0);
+
+    let (status, text) = call(
+        &router,
+        ApplyC2::PATH,
+        Some(&admin),
+        &form(engagement, "cobalt-strike"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(imported().await, 1);
+
+    // The entry is on the page under the operator's name from the log, marked
+    // as imported, with its output escaped like any other.
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/oplog"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for text in [
+        "Import C2 log",
+        "zzneo",
+        "Imported from Cobalt Strike beacon log beacon_77.log",
+    ] {
+        assert!(html.contains(text), "the operation log lacks {text:?}");
+    }
+    assert!(!html.contains("<b>not markup</b>"));
+
+    // REST and MCP: a read-only token gets nothing done.
+    let make = |scope| tokens::create(&pool, vera_id, "c2", scope, None, None);
+    let writer = make(TokenScope::ReadWrite).await.unwrap().token;
+    let reader = make(TokenScope::Read).await.unwrap().token;
+    let elsewhere = tokens::create(
+        &pool,
+        vera_id,
+        "c2-other",
+        TokenScope::ReadWrite,
+        Some(other),
+        None,
+    )
+    .await
+    .unwrap()
+    .token;
+    let api = |token: &str, uri: String, body: String| {
+        Request::post(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/oplog/import");
+    // The same log a day later: one more command.
+    let longer = format!("{BEACON}\n02/11 15:00:00 UTC [input] <zzneo> ps\n");
+    let body = |apply: bool| {
+        serde_json::json!({
+            "tool": "cobalt-strike", "file_name": "beacon_77.log", "content": longer,
+            "year": 2026, "apply": apply,
+        })
+        .to_string()
+    };
+    for apply in [false, true] {
+        let denied = send(&router, api(&reader, rest.clone(), body(apply))).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let denied = send(&router, api(&elsewhere, rest.clone(), body(apply))).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
+    let mcp = |apply: bool| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "import_c2_log", "arguments": {
+                "engagement_id": engagement, "tool": "cobalt-strike",
+                "file_name": "beacon_77.log", "content": longer, "year": 2026, "apply": apply,
+            } },
+        })
+        .to_string()
+    };
+    let denied = send(&router, api(&reader, "/mcp".to_owned(), mcp(true))).await;
+    let text = body_string(denied).await;
+    assert!(text.contains("\"isError\":true"), "{text}");
+    assert_eq!(imported().await, 1);
+
+    // A read-write token previews, then imports only what is new.
+    let seen = send(&router, api(&writer, rest.clone(), body(false))).await;
+    assert_eq!(seen.status(), StatusCode::OK);
+    let seen: serde_json::Value = serde_json::from_str(&body_string(seen).await).unwrap();
+    assert_eq!(
+        (&seen["new"], &seen["skipped"]),
+        (&1.into(), &1.into()),
+        "{seen}"
+    );
+    assert_eq!(imported().await, 1);
+    let done = send(&router, api(&writer, rest.clone(), body(true))).await;
+    assert_eq!(done.status(), StatusCode::OK);
+    assert_eq!(imported().await, 2);
+    let again = send(&router, api(&writer, "/mcp".to_owned(), mcp(true))).await;
+    let text = body_string(again).await;
+    assert!(!text.contains("\"isError\":true"), "{text}");
+    assert!(
+        text.contains("\\\"new\\\":0") && text.contains("\\\"skipped\\\":2"),
+        "{text}"
+    );
+    assert_eq!(imported().await, 2);
+
+    // The technique the log names is on the entry; the import is in the
+    // activity log once per file that added something.
+    let (tagged, logged): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM oplog_techniques WHERE technique = 'T1059'),
+                (SELECT COUNT(*) FROM activity WHERE action = 'import.applied')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((tagged, logged), (1, 2));
+
+    // A log larger than the usual body limit is read; one over 20 MB is not.
+    let big = format!(
+        "{BEACON}02/11 16:00:00 UTC [input] <zzneo> type big.txt\n02/11 16:00:01 UTC [output]\n{}\n",
+        "x".repeat(3 * 1024 * 1024)
+    );
+    let large =
+        serde_json::json!({ "tool": "cobalt-strike", "content": big, "year": 2026 }).to_string();
+    let seen = send(&router, api(&writer, rest.clone(), large)).await;
+    assert_eq!(seen.status(), StatusCode::OK);
+    let (status, text) = call(
+        &router,
+        PreviewC2::PATH,
+        Some(&admin),
+        &format!(
+            "id={engagement}&tool=cobalt-strike&year=2026&file_name=b.log&content={}",
+            form_value(&big)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let huge = serde_json::json!({ "tool": "sliver", "content": "x".repeat(20 * 1024 * 1024 + 1) })
+        .to_string();
+    let refused = send(&router, api(&writer, rest.clone(), huge)).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+    // A closed engagement takes no import.
+    sqlx::query("UPDATE engagements SET status = 'closed' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let closed = send(&router, api(&writer, rest, body(true))).await;
+    assert_eq!(closed.status(), StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        ApplyC2::PATH,
+        Some(&admin),
+        &form(engagement, "cobalt-strike"),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(imported().await, 2);
+}

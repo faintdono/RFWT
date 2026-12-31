@@ -3161,6 +3161,64 @@ pub async fn apply_scan(id: i64, content: String) -> Result<ScanSummary, ServerF
     .await
 }
 
+// C2 log import ----------------------------------------------------------------
+
+/// The year field of the form: blank means the year the engagement starts in.
+#[cfg(feature = "ssr")]
+fn c2_year(year: &str) -> Result<Option<i32>, AppError> {
+    match year.trim() {
+        "" => Ok(None),
+        y => y
+            .parse()
+            .map(Some)
+            .map_err(|_| AppError::invalid("Give the year of the log in four digits.")),
+    }
+}
+
+#[server(endpoint = "c2_preview")]
+pub async fn preview_c2(
+    id: i64,
+    tool: String,
+    year: String,
+    file_name: String,
+    content: String,
+) -> Result<C2Summary, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let upload = backend::c2::Upload {
+            tool: &tool,
+            file_name: &file_name,
+            content: content.as_bytes(),
+            year: c2_year(&year)?,
+        };
+        backend::c2::import(&state.pool, id, &user, upload, false).await
+    })
+    .await
+}
+
+#[server(endpoint = "c2_apply")]
+pub async fn apply_c2(
+    id: i64,
+    tool: String,
+    year: String,
+    file_name: String,
+    content: String,
+) -> Result<C2Summary, ServerFnError> {
+    run(async move {
+        let (state, user) = auth::require_user().await?;
+        auth::authorize(&state.pool, &user, id, Need::Contribute).await?;
+        let upload = backend::c2::Upload {
+            tool: &tool,
+            file_name: &file_name,
+            content: content.as_bytes(),
+            year: c2_year(&year)?,
+        };
+        backend::c2::import(&state.pool, id, &user, upload, true).await
+    })
+    .await
+}
+
 // Two-step sign-in ------------------------------------------------------------
 
 /// The caller's password, checked again before changing how they sign in.

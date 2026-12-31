@@ -1,7 +1,8 @@
 //! The two red team views of the Time line page: the engagement's activity
 //! by ATT&CK tactic and technique, and the path through the assets. Both are
 //! worked out on the server from what is already stored (see
-//! `backend::attack`); this file only lays them out.
+//! `backend::attack`); this file only lays them out, and says which
+//! filters the server applied.
 
 use leptos::prelude::*;
 
@@ -38,6 +39,91 @@ const ENTRIES: &str = "border-t border-t-rule";
 const ENTRIES_SUMMARY: &str = "cursor-pointer px-4 py-2 text-sm text-ink-muted max-md:px-3";
 /// Groups this small are open from the start.
 const OPEN_UP_TO: usize = 5;
+
+/// What a view was narrowed to: a person and a range of days, as they are
+/// in the address. Empty means "not set".
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Narrowed {
+    pub person: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl Narrowed {
+    pub fn is_on(&self) -> bool {
+        !(self.person.is_empty() && self.from.is_empty() && self.to.is_empty())
+    }
+
+    /// The query of the Time line's `view` with these filters; an empty
+    /// `view` is the sequence.
+    pub fn query(&self, view: &str) -> String {
+        build_query([
+            ("view", view),
+            ("person", self.person.as_str()),
+            ("from", self.from.as_str()),
+            ("to", self.to.as_str()),
+        ])
+    }
+
+    /// "by Ann, from 2026-01-05 to 2026-01-07"; empty when nothing is set.
+    fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.person.is_empty() {
+            parts.push(format!("by {}", self.person));
+        }
+        match (self.from.is_empty(), self.to.is_empty()) {
+            (false, false) => parts.push(format!("from {} to {}", self.from, self.to)),
+            (false, true) => parts.push(format!("from {} on", self.from)),
+            (true, false) => parts.push(format!("up to {}", self.to)),
+            (true, true) => {}
+        }
+        parts.join(", ")
+    }
+}
+
+/// The address of the Time line's `view` without filters.
+fn whole(engagement: i64, view: &str) -> String {
+    with_query(
+        &format!("/engagements/{engagement}/timeline"),
+        &build_query([("view", view)]),
+    )
+}
+
+/// The part of a count line that says a filter is on, with the way back.
+fn narrowed_note(
+    engagement: i64,
+    view: &'static str,
+    narrowed: &Narrowed,
+) -> Option<impl IntoView + use<>> {
+    narrowed.is_on().then(|| {
+        let text = format!(
+            "Filtered: {}. Counts and times are of the matching entries only.",
+            narrowed.text()
+        );
+        view! {
+            <span class="min-w-0 wrap-anywhere">{text}</span>
+            <a href=whole(engagement, view) rel="external">"Show the whole engagement"</a>
+        }
+    })
+}
+
+/// Shown when the filters leave nothing.
+fn nothing_matches(
+    engagement: i64,
+    view: &'static str,
+    narrowed: &Narrowed,
+    what: &'static str,
+) -> AnyView {
+    let text = format!("{what} ({}).", narrowed.text());
+    view! {
+        <div class="empty">
+            <h2>"Nothing matches"</h2>
+            <p class="muted wrap-anywhere">{text}</p>
+            <a class="btn" href=whole(engagement, view) rel="external">"Show the whole engagement"</a>
+        </div>
+    }
+    .into_any()
+}
 
 /// A time as the Time line writes it, with its day: `2026-01-05 09:00:00`.
 fn stamp(at: &str) -> String {
@@ -113,10 +199,14 @@ fn technique_block(engagement: i64, tactic: &str, group: TechniqueGroup) -> impl
     }
 }
 
-fn untagged_block(engagement: i64, untagged: Untagged) -> impl IntoView {
+fn untagged_block(engagement: i64, untagged: Untagged, narrowed: &Narrowed) -> impl IntoView {
     let shown = untagged.entries.len();
     let count = untagged.count;
-    let all = format!("/engagements/{engagement}/timeline");
+    // The sequence, with the same person and days.
+    let all = with_query(
+        &format!("/engagements/{engagement}/timeline"),
+        &narrowed.query(""),
+    );
     view! {
         <section class="mb-6" aria-labelledby="technique-none">
             <h2 class=GROUP_HEADING id="technique-none">"No technique recorded"</h2>
@@ -131,7 +221,7 @@ fn untagged_block(engagement: i64, untagged: Untagged) -> impl IntoView {
                         {(shown < count)
                             .then(|| format!("The oldest {shown} are listed here; the sequence has all {count}. "))}
                     </span>
-                    <a href=all>"Open the sequence"</a>
+                    <a href=all rel="external">"Open the sequence"</a>
                 </p>
                 <details class=ENTRIES open=count <= OPEN_UP_TO>
                     <summary class=ENTRIES_SUMMARY>"Entries without a technique, oldest first"</summary>
@@ -148,9 +238,18 @@ fn untagged_block(engagement: i64, untagged: Untagged) -> impl IntoView {
     }
 }
 
-/// The engagement's activity by tactic, then technique.
-pub fn technique_view(engagement: i64, view: ByTechnique) -> AnyView {
+/// The engagement's activity by tactic, then technique. `narrowed` is what
+/// the server filtered by.
+pub fn technique_view(engagement: i64, view: ByTechnique, narrowed: Narrowed) -> AnyView {
     if view.tactics.is_empty() && view.untagged.count == 0 {
+        if narrowed.is_on() {
+            return nothing_matches(
+                engagement,
+                "technique",
+                &narrowed,
+                "No log entry, evidence or finding matches these filters",
+            );
+        }
         return view! {
             <div class="empty">
                 <h2>"Nothing to group yet"</h2>
@@ -187,6 +286,7 @@ pub fn technique_view(engagement: i64, view: ByTechnique) -> AnyView {
                 <span class="num">{untagged}</span>
                 " without a technique"
             </span>
+            {narrowed_note(engagement, "technique", &narrowed)}
         </p>
         {view
             .tactics
@@ -206,7 +306,7 @@ pub fn technique_view(engagement: i64, view: ByTechnique) -> AnyView {
                 }
             })
             .collect_view()}
-        {(untagged > 0).then(|| untagged_block(engagement, view.untagged))}
+        {(untagged > 0).then(|| untagged_block(engagement, view.untagged, &narrowed))}
     }
     .into_any()
 }
@@ -303,10 +403,19 @@ fn step_block(engagement: i64, number: usize, step: PathStep) -> impl IntoView {
     }
 }
 
-/// The assets in the order they were first touched.
-pub fn path_view(engagement: i64, path: AttackPath) -> AnyView {
+/// The assets in the order they were first touched. `narrowed` is what the
+/// server filtered by.
+pub fn path_view(engagement: i64, path: AttackPath, narrowed: Narrowed) -> AnyView {
     let assets = format!("/engagements/{engagement}/assets");
     if path.steps.is_empty() {
+        if narrowed.is_on() {
+            return nothing_matches(
+                engagement,
+                "path",
+                &narrowed,
+                "No log entry, evidence or finding that matches these filters is about an asset",
+            );
+        }
         return view! {
             <div class="empty">
                 <h2>"No path yet"</h2>
@@ -334,6 +443,7 @@ pub fn path_view(engagement: i64, path: AttackPath) -> AnyView {
                 {if count == 1 { " asset touched" } else { " assets touched" }}
                 ", oldest first"
             </span>
+            {narrowed_note(engagement, "path", &narrowed)}
         </p>
         <ol class="plain">
             {path
@@ -348,7 +458,11 @@ pub fn path_view(engagement: i64, path: AttackPath) -> AnyView {
                 let names: Vec<String> = untouched.into_iter().map(|(_, name)| name).collect();
                 view! {
                     <p class="help max-w-[65ch] wrap-anywhere">
-                        "Not on the path, because no dated entry is about them: "
+                        {if narrowed.is_on() {
+                            "Not on the path, because no matching entry is about them: "
+                        } else {
+                            "Not on the path, because no dated entry is about them: "
+                        }}
                         {names.join(", ")}
                         ". "
                         <a href=assets>"Assets"</a>

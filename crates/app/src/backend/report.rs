@@ -458,7 +458,8 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
 
     let roe = super::scope::get(pool, engagement_id).await?;
     let rules_of_engagement = (!roe.rules.is_empty() || !roe.entries.is_empty()).then_some(roe);
-    let attack = super::attack::views(pool, engagement_id).await?;
+    let attack =
+        super::attack::views(pool, engagement_id, &super::attack::Filter::default()).await?;
 
     Ok(Export {
         by_technique: attack.by_technique,
@@ -728,6 +729,8 @@ pub fn markdown(export: &Export) -> String {
             ));
         }
     }
+    // The same two tables the defenders' list has: counts and times only.
+    md.push_str(&attack_sections(export));
     if let Some(roe) = &export.rules_of_engagement {
         md.push_str(&super::scope::markdown(roe));
     }
@@ -1061,6 +1064,21 @@ pub fn defenders_markdown(export: &Export) -> String {
         }
     }
 
+    md.push_str(&attack_sections(export));
+    md
+}
+
+/// The activity by ATT&CK technique and the path through the assets as two
+/// Markdown tables, for the defenders' list and the report draft. Each is
+/// left out when there is nothing in it. They hold times, counts, technique
+/// and asset names and the kind of entry a step is known from: no title, no
+/// text and no name of a person.
+fn attack_sections(export: &Export) -> String {
+    let mut md = String::new();
+    let mut line = |s: &str| {
+        md.push_str(s);
+        md.push('\n');
+    };
     let activity = &export.by_technique;
     if !no_activity(activity) {
         line("");

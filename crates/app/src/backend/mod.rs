@@ -6,6 +6,7 @@ pub mod assignee;
 pub mod attack;
 pub mod attention;
 pub mod auth;
+pub mod c2;
 pub mod capture;
 pub mod checklists;
 pub mod checks;

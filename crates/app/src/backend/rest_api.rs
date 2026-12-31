@@ -1130,6 +1130,46 @@ pub async fn add_oplog_entry(
     Ok(id)
 }
 
+/// A C2 log to read into the operation log (see `docs/c2-import.md`).
+#[derive(Deserialize)]
+pub struct ImportC2Input {
+    /// `cobalt-strike`, `sliver` or `mythic`.
+    pub tool: String,
+    #[serde(default)]
+    pub file_name: String,
+    /// The log file's text.
+    pub content: String,
+    /// The year of a Cobalt Strike log, whose lines carry none.
+    pub year: Option<i32>,
+    /// False (the default) only says what would be added.
+    #[serde(default)]
+    pub apply: bool,
+}
+
+/// Previews or imports a C2 log, with the rights adding a log entry needs.
+pub async fn import_c2(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    input: ImportC2Input,
+) -> Result<crate::model::C2Summary, AppError> {
+    writable(pool, token, engagement_id).await?;
+    let upload = super::c2::Upload {
+        tool: &input.tool,
+        file_name: &input.file_name,
+        content: input.content.as_bytes(),
+        year: input.year,
+    };
+    super::c2::import(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        upload,
+        input.apply,
+    )
+    .await
+}
+
 pub async fn list_activity(
     pool: &SqlitePool,
     token: &AuthenticatedToken,
@@ -1485,7 +1525,10 @@ pub async fn update_infrastructure(
 
 // Helpers --------------------------------------------------------------------
 
-async fn ensure_engagement_exists(pool: &SqlitePool, engagement_id: i64) -> Result<(), AppError> {
+pub(super) async fn ensure_engagement_exists(
+    pool: &SqlitePool,
+    engagement_id: i64,
+) -> Result<(), AppError> {
     let exists: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM engagements WHERE id = ? AND deleted_at IS NULL")
             .bind(engagement_id)

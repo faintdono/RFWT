@@ -4,6 +4,7 @@ mod admin;
 mod api_access;
 mod assets;
 mod attack_views;
+mod c2;
 mod capture;
 mod checklist;
 mod checks;

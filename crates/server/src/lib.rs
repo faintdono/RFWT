@@ -71,15 +71,15 @@ async fn favicon() -> Response {
 
 /// The whole HTTP application: pages, uploads, file downloads, exports,
 /// REST API and MCP, wrapped in the security headers. Used by the binary and
-/// A scan file travels inside a form-encoded server function call, which can
-/// triple its size. Only these two calls get the room.
+/// A scan file or a C2 log travels inside a form-encoded server function
+/// call, which can triple its size. Only these calls get the room.
 async fn allow_scan_upload(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     if matches!(
         request.uri().path(),
-        "/api/scan_preview" | "/api/scan_apply"
+        "/api/scan_preview" | "/api/scan_apply" | "/api/c2_preview" | "/api/c2_apply"
     ) {
         DefaultBodyLimit::max(3 * rfwt_app::backend::scan::MAX_SCAN_BYTES + 64 * 1024)
             .apply(&mut request);

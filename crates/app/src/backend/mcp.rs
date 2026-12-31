@@ -290,6 +290,39 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
+        // The two views of the Time line page (`backend::attack`).
+        json!({
+            "name": "get_activity_by_technique",
+            "description": "Get an engagement's log entries, evidence and findings grouped by MITRE ATT&CK tactic (in matrix order) and technique, with first and last time and a count for each technique, and the entries that carry no technique. Each technique lists its oldest 50 entries; the count covers all. Evidence appears by title and kind only. Optionally only one person's entries, or only a range of days.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engagement_id": { "type": "integer" },
+                    "person": { "type": "string", "description": "Only this person's entries: the name, exactly." },
+                    "from": { "type": "string", "description": "First day included, YYYY-MM-DD (UTC)." },
+                    "to": { "type": "string", "description": "Last day included, YYYY-MM-DD (UTC)." }
+                },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "get_attack_path",
+            "description": "Get the engagement's assets in the order they were first touched, with the earliest entry about each, how that is known, the techniques used on it and, marked as inferred, the assets that logged actions against it ran from. This is an order in time; RFWT does not record that one asset was used to reach another. Optionally only one person's entries, or only a range of days.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engagement_id": { "type": "integer" },
+                    "person": { "type": "string", "description": "Only this person's entries: the name, exactly." },
+                    "from": { "type": "string", "description": "First day included, YYYY-MM-DD (UTC)." },
+                    "to": { "type": "string", "description": "Last day included, YYYY-MM-DD (UTC)." }
+                },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
         json!({
             "name": "export_engagement",
             "description": "Export a complete engagement bundle as structured JSON or a Markdown report draft.",
@@ -535,6 +568,24 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
             }),
+            json!({
+                "name": "import_c2_log",
+                "description": "Read a Cobalt Strike beacon log, a Sliver audit.json or a Mythic task export into the operation log, one entry per command given to an implant (requires read-write token). Without apply it only says what would be added. Importing the same log again adds nothing twice, and existing entries are never changed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "tool": { "type": "string", "enum": ["cobalt-strike", "sliver", "mythic"] },
+                        "file_name": { "type": "string", "description": "Shown in each entry's note" },
+                        "content": { "type": "string", "description": "The log file's text" },
+                        "year": { "type": "integer", "description": "The year of a Cobalt Strike log, whose lines carry none; without it, the year the engagement starts in" },
+                        "apply": { "type": "boolean", "description": "False (the default) previews; true imports" }
+                    },
+                    "required": ["engagement_id", "tool", "content"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+            }),
         ]);
     }
 
@@ -660,6 +711,18 @@ async fn dispatch_tool(
             let entries = rest_api::list_activity(pool, token, eid, limit).await?;
             to_json(&entries)
         }
+        // The two views of the Time line page, with its person and day filters.
+        "get_activity_by_technique" | "get_attack_path" => {
+            let eid = req_i64("engagement_id")?;
+            let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+            let (person, from, to) = (text("person"), text("from"), text("to"));
+            let view = if name == "get_attack_path" {
+                super::attack::api_path(pool, token, eid, person, from, to).await?
+            } else {
+                super::attack::api_by_technique(pool, token, eid, person, from, to).await?
+            };
+            to_json(&view)
+        }
         "export_engagement" => {
             let eid = req_i64("engagement_id")?;
             let fmt = args.get("format").and_then(Value::as_str).unwrap_or("json");
@@ -757,6 +820,13 @@ async fn dispatch_tool(
                 .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
             let entry_id = rest_api::add_oplog_entry(pool, token, eid, input).await?;
             Ok(json!({ "ok": true, "id": entry_id }).to_string())
+        }
+        "import_c2_log" => {
+            let eid = req_i64("engagement_id")?;
+            let input: rest_api::ImportC2Input = serde_json::from_value(args.clone())
+                .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            let summary = rest_api::import_c2(pool, token, eid, input).await?;
+            Ok(serde_json::to_string(&summary).unwrap_or_default())
         }
         other => Err(AppError::invalid(format!("Unknown tool: {other}"))),
     }

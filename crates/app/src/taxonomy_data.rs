@@ -47,7 +47,9 @@ pub struct Entry {
 /// The ATT&CK tactics in the order of the Enterprise matrix, left to right
 /// (the order an intrusion usually runs in): short name as in `attack.tsv`,
 /// then the name shown. Kept here because the bundled list gives each
-/// technique its tactics but not their order.
+/// technique its tactics but not their order. Order and names were checked
+/// against MITRE's Enterprise matrix for ATT&CK v20
+/// (attack.mitre.org/versions/v20/matrices/enterprise/, read 2026-12-31).
 pub const ATTACK_TACTICS: [(&str, &str); 15] = [
     ("reconnaissance", "Reconnaissance"),
     ("resource-development", "Resource Development"),

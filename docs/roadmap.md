@@ -20,7 +20,7 @@ Done: licensed under Apache 2.0, deleted oplog entries are kept whole in the act
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
 | Signed macOS binaries | Unsigned; a downloaded copy is quarantined | Signed and notarised, or the manual step stays documented | S–M | A developer account |
-| Smaller image | The server is 35.9 MB on Linux since release builds erase Leptos view types (first target 40: met). The image job reports 24.5 MB, which is less than the server alone, so it is the compressed size as the CI builder stores it; the 140 MB measured earlier was unpacked on disk. The two are not comparable and the budget in CI (160 MB) compares against the compressed number | The unpacked size is measured and the budget is set against one stated kind of size; if still over 60 MB unpacked, a static musl binary on an empty base image, compared for speed before adopting | S | |
+| Smaller image | The server is 35.9 MB on Linux (first target 40: met). The image is 68 MB unpacked and 25 MB as pulled, measured by the image job on 2026-12-30; it was 140 MB unpacked. The first target of 60 MB is missed by 8 MB. The budget in CI is 80 MB, on the unpacked size | A static musl binary on an empty base image, compared for speed before adopting, if the last 8 MB matter | S | |
 
 ## Phase 2: capture during the work
 
@@ -52,13 +52,13 @@ Done: structured scope and rules of engagement, CVSS 4.0, search across engageme
 
 ## Phase 5: red team
 
-Done: the team's own infrastructure (redirectors, domains, C2 servers, implants) is recorded with a status of planned, active, burned or retired, each change kept in the activity log; it travels in handoff files and is in the REST API, MCP and the full JSON export, and in nothing written for the client. The Time line has two more views: activity by ATT&CK tactic and technique, and the path through the assets in the order they were first touched, with the entry that shows it; both are also in the JSON export and the list for the client's defenders. RFWT does not record that one host was used to reach another; the one link it infers (a logged action whose source is another asset's address) is marked as inferred.
+Done: the team's own infrastructure (redirectors, domains, C2 servers, implants) is recorded with a status of planned, active, burned or retired, each change kept in the activity log; it travels in handoff files and is in the REST API, MCP and the full JSON export, and in nothing written for the client. The Time line has two more views: activity by ATT&CK tactic and technique, and the path through the assets in the order they were first touched, with the entry that shows it; both are also in the JSON export and the list for the client's defenders. RFWT does not record that one host was used to reach another; the one link it infers (a logged action whose source is another asset's address) is marked as inferred. Both views filter by person and date, are MCP tools and are in the report draft; the order of the tactics was compared with MITRE's Enterprise matrix for version 20. Logs of Cobalt Strike (beacon logs), Sliver (audit log) and Mythic (a saved task query) are imported as operation log entries, with a preview first and without duplicates when a log is imported again ([c2-import.md](c2-import.md)).
 
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
 | Credential and loot store | None | Entries are encrypted, access is logged, and API tokens cannot read them by default | M | Encryption at rest |
-| Views by technique, finished | The two new Time line views have no filters, are not an MCP tool and are not in the report draft. The order of the tactics was written by hand for the bundled list and not compared with MITRE's matrix. They load the whole engagement on each request, not measured on a large one | The tactic order is checked against the source; filters by person and date; measured on a large engagement | S | |
-| C2 log import | None | Cobalt Strike, Sliver and Mythic logs become oplog entries | L | |
+| C2 import, tried on real logs | The three formats were written from the tools' public source and a third-party parser, and in part from memory; no real log was read. Cobalt Strike logs must be in UTC. Output is placed under the last command by position. MCP takes about 2 MB, the page and REST 20 MB | One real log of each tool imports as its operator expects; a time zone other than UTC can be given | S | Real logs |
+| Technique views, speed | On 20,000 log entries both views take about 0.5 s unfiltered in a debug build (0.19 s filtered); no release build was timed | Timed in a release build; if still slow, the path and groups are kept between requests | S | |
 
 ## Working without a shared server
 
