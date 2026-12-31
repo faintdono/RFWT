@@ -242,6 +242,17 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
+            "name": "get_infrastructure",
+            "description": "Get the red team's own infrastructure for the engagement: redirectors, domains, C2 servers and implants, each with its address, its status (planned, active, burned or retired) and, for an implant, the asset it runs on. This is the team's own; keep it out of anything written for the client.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "engagement_id": { "type": "integer" } },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
             "name": "get_scope",
             "description": "Get the rules of engagement (in-scope and out-of-scope targets, testing windows, emergency contacts, rules) and the findings and log entries outside the scope. Check it before acting on a target.",
             "inputSchema": {
@@ -430,6 +441,45 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
             }),
             json!({
+                "name": "add_infrastructure",
+                "description": "Record a redirector, domain, C2 server, implant or other piece of the red team's own infrastructure (requires read-write token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "kind": { "type": "string", "enum": ["redirector", "domain", "c2_server", "implant", "other"] },
+                        "name": { "type": "string" },
+                        "address": { "type": "string", "description": "Host, IP address, domain or implant id" },
+                        "status": { "type": "string", "enum": ["planned", "active", "burned", "retired"], "description": "planned when left out" },
+                        "notes": { "type": "string" },
+                        "asset_id": { "type": "integer", "description": "The asset an implant runs on" }
+                    },
+                    "required": ["engagement_id", "kind", "name"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
+            }),
+            json!({
+                "name": "update_infrastructure",
+                "description": "Change a piece of the red team's own infrastructure, most often its status: planned, active, burned (found or blocked by the defenders) or retired (taken down without having been found). Fields left out stay as they are; every change is written to the activity log (requires read-write token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "item_id": { "type": "integer" },
+                        "status": { "type": "string", "enum": ["planned", "active", "burned", "retired"] },
+                        "kind": { "type": "string", "enum": ["redirector", "domain", "c2_server", "implant", "other"] },
+                        "name": { "type": "string" },
+                        "address": { "type": "string" },
+                        "notes": { "type": "string" },
+                        "asset_id": { "type": "integer", "description": "The asset an implant runs on; 0 takes it off" }
+                    },
+                    "required": ["engagement_id", "item_id"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+            }),
+            json!({
                 "name": "add_cleanup_item",
                 "description": "Record something testing left on a target (account, file, persistence) so it gets removed (requires read-write token).",
                 "inputSchema": {
@@ -574,6 +624,26 @@ async fn dispatch_tool(
         "get_assets" => {
             let eid = req_i64("engagement_id")?;
             to_json(&rest_api::list_assets(pool, token, eid).await?)
+        }
+        "get_infrastructure" => {
+            let eid = req_i64("engagement_id")?;
+            to_json(&rest_api::list_infrastructure(pool, token, eid).await?)
+        }
+        "add_infrastructure" => {
+            let eid = req_i64("engagement_id")?;
+            let input: rest_api::AddInfrastructureInput = serde_json::from_value(args.clone())
+                .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            let item = rest_api::add_infrastructure(pool, token, eid, input).await?;
+            to_json(&json!({ "ok": true, "id": item }))
+        }
+        "update_infrastructure" => {
+            let eid = req_i64("engagement_id")?;
+            let item = req_i64("item_id")?;
+            let input: rest_api::UpdateInfrastructureInput =
+                serde_json::from_value(args.clone())
+                    .map_err(|e| AppError::invalid(format!("Invalid arguments: {e}")))?;
+            rest_api::update_infrastructure(pool, token, eid, item, input).await?;
+            to_json(&json!({ "ok": true, "item_id": item }))
         }
         "get_scope" => {
             let eid = req_i64("engagement_id")?;

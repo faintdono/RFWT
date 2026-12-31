@@ -1749,6 +1749,498 @@ async fn assets_and_their_links_travel_with_their_owners() {
     );
 }
 
+// Infrastructure ---------------------------------------------------------
+
+fn infra_row(uuid: &str, name: &str, origin: &str) -> InfrastructureData {
+    InfrastructureData {
+        uuid: uuid.into(),
+        kind: "redirector".into(),
+        name: name.into(),
+        address: "203.0.113.7".into(),
+        status: "active".into(),
+        notes: "Front for the C2".into(),
+        asset: None,
+        added_by: "Tess Tester".into(),
+        created_at: "2026-01-02T10:02:00Z".into(),
+        updated_at: "2026-01-02T10:03:00Z".into(),
+        origin: origin.into(),
+    }
+}
+
+#[test]
+fn infrastructure_survives_build_and_open_and_stays_out_of_empty_packages() {
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let make = |contents: &Contents| {
+        build(
+            contents,
+            Header {
+                kind: Kind::Return,
+                seq: 1,
+                parent_id: None,
+                created_at: "2026-01-02T18:00:00Z".into(),
+                schema_version: 36,
+            },
+            &key,
+            PASS,
+            FAST,
+            &Randomness {
+                salt: [1u8; 16],
+                nonce: [2u8; 24],
+            },
+        )
+        .unwrap()
+    };
+    let mut c = golden_contents();
+    c.infrastructure = vec![
+        infra_row(
+            "88888888-8888-4888-8888-888888888888",
+            "edge",
+            "tester-instance",
+        ),
+        InfrastructureData {
+            kind: "implant".into(),
+            asset: Some("77777777-7777-4777-8777-777777777777".into()),
+            ..infra_row(
+                "99999999-9999-4999-8999-999999999999",
+                "beacon",
+                "tester-instance",
+            )
+        },
+    ];
+    let built = make(&c);
+    let entries = entries_of(&built.file);
+    assert!(entries.contains_key("infrastructure.json"));
+    let opened = open(&built.file, PASS).unwrap();
+    assert_eq!(opened.contents.infrastructure, c.infrastructure);
+    assert_eq!(opened.contents, c);
+
+    // Without any there is no entry, so a package that carries none is the
+    // same bytes as before the list existed, and an older RFWT opens it.
+    c.infrastructure.clear();
+    let plain = make(&c);
+    assert!(!entries_of(&plain.file).contains_key("infrastructure.json"));
+    assert_eq!(plain.file, make(&golden_contents()).file);
+
+    // What an RFWT does with an entry it does not know, which is what one
+    // from before this list does with `infrastructure.json`: it refuses the
+    // package whole, even correctly signed.
+    let mut unknown = entries.clone();
+    let list = unknown.remove("infrastructure.json").unwrap();
+    unknown.insert("from-a-newer-rfwt.json".into(), list);
+    resign(&mut unknown, &key);
+    assert_eq!(
+        open(&repack(&unknown), PASS).unwrap_err(),
+        PackageError::format("unknown entry from-a-newer-rfwt.json")
+    );
+
+    // A changed list is a changed package: refused before anything is read.
+    let mut tampered = entries.clone();
+    edit_json(&mut tampered, "infrastructure.json", |v| {
+        v[0]["status"] = "retired".into()
+    });
+    assert_eq!(
+        open(&repack(&tampered), PASS).unwrap_err(),
+        PackageError::tampered("entry infrastructure.json was changed")
+    );
+    // So is one with the list taken out.
+    let mut removed = entries;
+    removed.remove("infrastructure.json");
+    assert!(matches!(
+        open(&repack(&removed), PASS).unwrap_err(),
+        PackageError::Tampered(_)
+    ));
+}
+
+#[tokio::test]
+async fn infrastructure_travels_with_its_owner_both_ways() {
+    use crate::backend::{
+        assets,
+        infrastructure::{self, Change, NewItem},
+    };
+    use import::{apply, import_issue};
+    let hub_dir = TempDir::new("infra-hub");
+    let field_dir = TempDir::new("infra-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let count = async |pool: &SqlitePool, sql: &'static str| {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .0
+    };
+    let status = |status: &'static str| Change {
+        status: Some(status),
+        ..Change::default()
+    };
+
+    // The PM records a redirector and an asset; both go out with the handoff.
+    let ws = assets::add(&hub, hub_eid, &pm(), "host", "WS-07", "10.0.0.7", "")
+        .await
+        .unwrap();
+    let edge = infrastructure::add(
+        &hub,
+        hub_eid,
+        &pm(),
+        NewItem {
+            kind: "redirector",
+            name: "edge",
+            address: "203.0.113.7",
+            status: "active",
+            ..NewItem::default()
+        },
+    )
+    .await
+    .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("infrastructure.json"));
+    let field = empty_instance().await;
+    let eid = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&issue.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap()
+    .engagement_id;
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM infrastructure
+             WHERE name = 'edge' AND status = 'active' AND origin_instance IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    let (tess_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = 'tess'")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    let tess = user(tess_id, "tess");
+    let (foreign_edge, field_ws): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT id FROM infrastructure WHERE name = 'edge'),
+                (SELECT id FROM assets WHERE name = 'WS-07')",
+    )
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    // The PM's item is read-only on the field copy.
+    assert!(
+        infrastructure::update(&field, eid, &tess, foreign_edge, status("burned"))
+            .await
+            .is_err()
+    );
+    assert!(
+        infrastructure::delete(&field, eid, &tess, foreign_edge)
+            .await
+            .is_err()
+    );
+
+    // The tester adds an implant on the PM's asset and sends it back.
+    let beacon = infrastructure::add(
+        &field,
+        eid,
+        &tess,
+        NewItem {
+            kind: "implant",
+            name: "beacon",
+            address: "a1b2",
+            status: "active",
+            asset_id: Some(field_ws),
+            ..NewItem::default()
+        },
+    )
+    .await
+    .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.infrastructure.added, 1);
+    assert!(
+        applied
+            .changes
+            .to_string()
+            .contains("infrastructure items +1 ~0 -0"),
+        "{}",
+        applied.changes
+    );
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM infrastructure i JOIN assets a ON a.id = i.asset_id
+             WHERE i.name = 'beacon' AND i.status = 'active' AND a.name = 'WS-07'
+               AND i.origin_instance IS NOT NULL"
+        )
+        .await,
+        1,
+        "the implant arrives under the tester's RFWT, on the PM's asset"
+    );
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM infrastructure WHERE name = 'edge' AND origin_instance IS NULL"
+        )
+        .await,
+        1,
+        "the PM's own item is not taken over by its relay"
+    );
+    assert_eq!(count(&hub, "SELECT COUNT(*) FROM infrastructure").await, 2);
+
+    // A status changed by its owner follows, with the activity log entry
+    // that says what it was; the same package again changes nothing.
+    infrastructure::update(&field, eid, &tess, beacon, status("burned"))
+        .await
+        .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.infrastructure.changed, 1);
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM infrastructure WHERE name = 'beacon' AND status = 'burned'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM activity WHERE action = 'infrastructure.status'
+               AND summary = 'Marked the Implant \"beacon\" Burned, was Active'"
+        )
+        .await,
+        1
+    );
+
+    // The PM burns the redirector and takes the asset away: the field copy
+    // follows, and the tester's implant stays there without its asset.
+    infrastructure::update(&hub, hub_eid, &pm(), edge, status("burned"))
+        .await
+        .unwrap();
+    assets::delete(&hub, hub_eid, &pm(), ws).await.unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM infrastructure WHERE name = 'edge' AND status = 'burned'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM infrastructure
+             WHERE name = 'beacon' AND status = 'burned' AND asset_id IS NULL
+               AND origin_instance IS NULL"
+        )
+        .await,
+        1,
+        "the relay of the tester's own item changed it, or it kept a deleted asset"
+    );
+
+    // Removed by its owner, an item is removed on the other side; then the
+    // final return hands what is left of the tester's to the PM.
+    infrastructure::delete(&hub, hub_eid, &pm(), edge)
+        .await
+        .unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.infrastructure.removed, 1);
+    assert_eq!(
+        count(&field, "SELECT COUNT(*) FROM infrastructure").await,
+        1
+    );
+
+    let last = make(&field, &field_dir.0, eid, Kind::Final, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&last.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    let (hub_beacon,): (i64,) = sqlx::query_as(
+        "SELECT id FROM infrastructure WHERE name = 'beacon' AND origin_instance IS NULL",
+    )
+    .fetch_one(&hub)
+    .await
+    .expect("the PM owns the tester's item after the final return");
+    infrastructure::update(&hub, hub_eid, &pm(), hub_beacon, status("retired"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_return_cannot_plant_or_change_infrastructure_it_does_not_own() {
+    use crate::backend::infrastructure::{self, NewItem};
+    use import::apply;
+
+    let hub_dir = TempDir::new("infra-foreign-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let edge = infrastructure::add(
+        &hub,
+        hub_eid,
+        &pm(),
+        NewItem {
+            kind: "redirector",
+            name: "edge",
+            address: "203.0.113.7",
+            status: "active",
+            ..NewItem::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (edge_uuid,): (String,) = sqlx::query_as("SELECT uuid FROM infrastructure WHERE id = ?")
+        .bind(edge)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    let field_dir = TempDir::new("infra-foreign-field");
+    let (_field, _, mut opened) =
+        stranger_return(&hub, &hub_dir.0, hub_eid, &field_dir.0, "Honest finding").await;
+    let signer = opened.manifest.signer.instance_id.clone();
+    let (me,): (String,) = sqlx::query_as("SELECT id FROM instance")
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    // The return already relays the PM's item, as an honest one does.
+    assert!(
+        opened
+            .contents
+            .infrastructure
+            .iter()
+            .any(|i| i.uuid == edge_uuid && i.origin == me)
+    );
+
+    // The field copy sends three more: one under a third RFWT's name, which
+    // no later import could change or remove; the PM's own item rewritten,
+    // once as the PM's and once claimed as the sender's; and an honest one.
+    for i in &mut opened.contents.infrastructure {
+        if i.uuid == edge_uuid {
+            i.status = "retired".into();
+            i.address = "198.51.100.1".into();
+        }
+    }
+    opened.contents.infrastructure.extend([
+        infra_row(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "planted",
+            "0123456789abcdef0123456789abcdef",
+        ),
+        InfrastructureData {
+            status: "retired".into(),
+            ..infra_row(&edge_uuid, "edge", &signer)
+        },
+        infra_row("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "honest", &signer),
+    ]);
+
+    let applied = apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM infrastructure WHERE engagement_id = ? AND name = 'planted'",
+            hub_eid
+        )
+        .await,
+        0,
+        "an item named as another RFWT's was added"
+    );
+    assert!(
+        applied
+            .changes
+            .warnings
+            .iter()
+            .any(|w| w.contains("another RFWT")),
+        "{:?}",
+        applied.changes.warnings
+    );
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM infrastructure
+             WHERE engagement_id = ? AND name = 'edge' AND status = 'active'
+               AND address = '203.0.113.7' AND origin_instance IS NULL",
+            hub_eid
+        )
+        .await,
+        1,
+        "a return changed or took over the PM's own item"
+    );
+    assert_eq!(
+        text(
+            &hub,
+            "SELECT origin_instance FROM infrastructure
+             WHERE engagement_id = ? AND name = 'honest'",
+            hub_eid
+        )
+        .await,
+        Some(signer),
+        "the sender's own item is added under its own name"
+    );
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM infrastructure WHERE engagement_id = ?",
+            hub_eid
+        )
+        .await,
+        2
+    );
+
+    // What is not a kind or a status refuses the package whole.
+    let (_field, _, mut bad) = stranger_return(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        &TempDir::new("infra-foreign-bad").0,
+        "Never arrives",
+    )
+    .await;
+    let bad_signer = bad.manifest.signer.instance_id.clone();
+    bad.contents.infrastructure.push(InfrastructureData {
+        status: "on fire".into(),
+        ..infra_row(
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "broken",
+            &bad_signer,
+        )
+    });
+    assert!(matches!(
+        apply(&hub, &hub_dir.0, &bad, true).await,
+        Err(PackageError::Format(_))
+    ));
+    assert!(!has_finding(&hub, hub_eid, "Never arrives").await);
+}
+
 // Live ----------------------------------------------------------------
 
 #[tokio::test]

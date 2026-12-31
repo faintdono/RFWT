@@ -44,6 +44,36 @@ pub struct Entry {
     pub tactics: &'static str,
 }
 
+/// The ATT&CK tactics in the order of the Enterprise matrix, left to right
+/// (the order an intrusion usually runs in): short name as in `attack.tsv`,
+/// then the name shown. Kept here because the bundled list gives each
+/// technique its tactics but not their order.
+pub const ATTACK_TACTICS: [(&str, &str); 15] = [
+    ("reconnaissance", "Reconnaissance"),
+    ("resource-development", "Resource Development"),
+    ("initial-access", "Initial Access"),
+    ("execution", "Execution"),
+    ("persistence", "Persistence"),
+    ("privilege-escalation", "Privilege Escalation"),
+    ("stealth", "Stealth"),
+    ("defense-impairment", "Defense Impairment"),
+    ("credential-access", "Credential Access"),
+    ("discovery", "Discovery"),
+    ("lateral-movement", "Lateral Movement"),
+    ("collection", "Collection"),
+    ("command-and-control", "Command and Control"),
+    ("exfiltration", "Exfiltration"),
+    ("impact", "Impact"),
+];
+
+/// The tactics of a technique, as short names. Empty when the bundled list
+/// does not have the id.
+pub fn tactics_of(technique: &str) -> Vec<&'static str> {
+    find(Kind::Attack, technique)
+        .map(|e| e.tactics.split(',').filter(|t| !t.is_empty()).collect())
+        .unwrap_or_default()
+}
+
 static CWE_TSV: &str = include_str!("../data/cwe.tsv");
 static ATTACK_TSV: &str = include_str!("../data/attack.tsv");
 static OWASP_TSV: &str = include_str!("../data/owasp.tsv");
@@ -235,6 +265,22 @@ pub fn search(kind: Kind, query: &str, max: usize) -> Vec<&'static Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_tactic_of_the_list_has_a_place_in_the_order() {
+        for e in list(Kind::Attack) {
+            let tactics = tactics_of(&e.id);
+            assert!(!tactics.is_empty(), "{} has no tactic", e.id);
+            for t in tactics {
+                assert!(
+                    ATTACK_TACTICS.iter().any(|(key, _)| *key == t),
+                    "{t} of {} is not in ATTACK_TACTICS",
+                    e.id
+                );
+            }
+        }
+        assert!(tactics_of("T9999").is_empty());
+    }
 
     #[test]
     fn lists_are_loaded_and_sorted() {

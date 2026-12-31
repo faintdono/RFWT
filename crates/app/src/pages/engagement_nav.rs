@@ -71,6 +71,7 @@ pub fn EngagementNav(id: i64) -> impl IntoView {
                 <p class=NAV_LABEL id="nav-area-context">"Context"</p>
                 <A href=to("scope") attr:class=NAV_LINK>"Scope"</A>
                 <A href=to("assets") attr:class=NAV_LINK>"Assets"</A>
+                <A href=to("infrastructure") attr:class=NAV_LINK>"Infrastructure"</A>
                 <A href=to("members") attr:class=NAV_LINK>"Team"</A>
             </div>
             <div class=AREA role="group" aria-labelledby="nav-area-deliver">

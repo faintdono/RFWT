@@ -7,6 +7,10 @@
 //! targets for the client's defenders ([`defenders_markdown`],
 //! [`defenders_csv`]). Neither carries evidence, so neither can carry the
 //! original of a redacted item.
+//!
+//! The time line by ATT&CK technique and the path through the assets
+//! (`backend::attack`) are part of the JSON bundle and of the defenders'
+//! list.
 
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -14,6 +18,7 @@ use sqlx::SqlitePool;
 use super::AppError;
 use crate::model::{FixStatus, ItemStatus, ScopeSection, Severity, csv_row};
 use crate::taxonomy_data::Kind;
+use crate::timeline_api::{AttackPath, ByTechnique, PathStep, TimelineKind};
 
 #[derive(Serialize)]
 pub struct Export {
@@ -28,8 +33,29 @@ pub struct Export {
     /* assets */
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<ExportAsset>,
+    /// The team's own infrastructure. Only [`json`] writes it: the Markdown
+    /// report, the SysReptor export, the summary and the list for the
+    /// client's defenders leave it out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub infrastructure: Vec<ExportInfrastructure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_of_engagement: Option<crate::model::RulesOfEngagement>,
+    /// Log entries, evidence and findings by ATT&CK tactic and technique.
+    /// Left out when the engagement has no such entry.
+    #[serde(skip_serializing_if = "no_activity")]
+    pub by_technique: ByTechnique,
+    /// The assets in the order they were first touched. Left out when the
+    /// engagement has no asset.
+    #[serde(skip_serializing_if = "no_path")]
+    pub attack_path: AttackPath,
+}
+
+fn no_activity(v: &ByTechnique) -> bool {
+    v.tactics.is_empty() && v.untagged.count == 0
+}
+
+fn no_path(v: &AttackPath) -> bool {
+    v.steps.is_empty() && v.untouched.is_empty()
 }
 
 #[derive(Serialize)]
@@ -39,6 +65,24 @@ pub struct Cleanup {
     pub detail: String,
     pub status: String,
     pub note: String,
+}
+
+/// A redirector, domain, C2 server, implant or other piece of the team's
+/// own infrastructure.
+#[derive(Serialize)]
+pub struct ExportInfrastructure {
+    pub kind: String,
+    pub name: String,
+    pub address: String,
+    /// `planned`, `active`, `burned` or `retired`.
+    pub status: String,
+    pub notes: String,
+    /// The name of the asset an implant runs on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// An asset, with the findings and evidence a person linked to it (by id).
@@ -396,13 +440,33 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         })
         .collect();
 
+    let infrastructure = super::infrastructure::list(pool, engagement_id)
+        .await?
+        .into_iter()
+        .map(|i| ExportInfrastructure {
+            kind: i.kind.key().to_owned(),
+            name: i.name,
+            address: i.address,
+            status: i.status.key().to_owned(),
+            notes: i.notes,
+            asset: i.asset.map(|a| a.name),
+            added_by: i.added_by,
+            created_at: i.created_at,
+            updated_at: i.updated_at,
+        })
+        .collect();
+
     let roe = super::scope::get(pool, engagement_id).await?;
     let rules_of_engagement = (!roe.rules.is_empty() || !roe.entries.is_empty()).then_some(roe);
+    let attack = super::attack::views(pool, engagement_id).await?;
 
     Ok(Export {
+        by_technique: attack.by_technique,
+        attack_path: attack.path,
         rules_of_engagement,
         cleanup,
         assets,
+        infrastructure,
         format: "rfwt-engagement/1",
         exported_at,
         engagement: Engagement {
@@ -996,12 +1060,116 @@ pub fn defenders_markdown(export: &Export) -> String {
             ));
         }
     }
+
+    let activity = &export.by_technique;
+    if !no_activity(activity) {
+        line("");
+        line("## Activity by ATT&CK technique");
+        line("");
+        line(
+            "Log entries, evidence and findings, counted under the technique recorded on them or \
+             on the finding they are linked to. A technique that ATT&CK lists under several \
+             tactics appears under each.",
+        );
+        line("");
+        line("| Tactic | Technique | First seen (UTC) | Last seen (UTC) | Entries |");
+        line("|---|---|---|---|---|");
+        for tactic in &activity.tactics {
+            for t in &tactic.techniques {
+                line(&format!(
+                    "| {} | {} | {} | {} | {} |",
+                    cell(&tactic.label),
+                    cell(&technique_text(&t.id, &t.name)),
+                    cell(&t.first),
+                    cell(&t.last),
+                    t.count
+                ));
+            }
+        }
+        if activity.untagged.count > 0 {
+            line(&format!(
+                "| – | No technique recorded | {} | {} | {} |",
+                cell(&activity.untagged.first),
+                cell(&activity.untagged.last),
+                activity.untagged.count
+            ));
+        }
+    }
+
+    let path = &export.attack_path;
+    if !path.steps.is_empty() {
+        line("");
+        line("## Path through the assets");
+        line("");
+        line(
+            "The assets in the order they were first touched. This is an order in time: it was \
+             not recorded that one asset was used to reach another. \"Ran from\" is inferred \
+             from the source of a logged action against the asset, where that source is an \
+             address of another asset.",
+        );
+        line("");
+        line("| # | Asset | First touched (UTC) | Known from | Techniques | Ran from (inferred) |");
+        line("|---|---|---|---|---|---|");
+        for (n, step) in path.steps.iter().enumerate() {
+            let techniques: Vec<String> = step
+                .techniques
+                .iter()
+                .map(|t| technique_text(&t.id, &t.name))
+                .collect();
+            line(&format!(
+                "| {} | {} | {} | {} | {} | {} |",
+                n + 1,
+                cell(&plain(&step.name)),
+                cell(&step.first),
+                cell(&known_from(step)),
+                cell(&techniques.join("; ")),
+                cell(&ran_from(step))
+            ));
+        }
+    }
     md
 }
 
-/// The defenders' list as CSV: one `Action` row per log entry in time order,
-/// then one `Target` row per target or address touched. Cells are written by
+/// `T1059.001 PowerShell`, or just the id.
+fn technique_text(id: &str, name: &str) -> String {
+    if name.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{id} {name}")
+    }
+}
+
+/// Where the first touch of an asset is known from, for the defenders: the
+/// kind of entry and why it counts, never its title, text or author.
+fn known_from(step: &PathStep) -> String {
+    let what = match step.known_from.kind {
+        TimelineKind::Log => "Operation log entry",
+        TimelineKind::Evidence => "Evidence",
+        TimelineKind::Finding => "Finding",
+    };
+    format!("{what}: {}", step.basis.sentence(step.known_from.kind))
+}
+
+/// The assets that logged actions against this one ran from, with the time
+/// of the first such action.
+fn ran_from(step: &PathStep) -> String {
+    step.from
+        .iter()
+        .map(|f| format!("{} (log entry at {})", inline(&f.name), f.at))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The defenders' list as CSV: one `Action` row per log entry in time order
+/// (with its techniques), one `Target` row per target or address touched,
+/// one `Technique` row per tactic and technique, then one `Path` row per
+/// asset in the order they were first touched. Cells are written by
 /// [`csv_row`], which keeps a spreadsheet from reading one as a formula.
+///
+/// On a `Technique` row the time is the first use and `Entries` the number
+/// of log entries, evidence items and findings under it. On a `Path` row the
+/// time is the first touch, `Destination` the asset, and `Source` the assets
+/// that logged actions against it ran from, which is inferred.
 pub fn defenders_csv(export: &Export) -> String {
     let mut out = csv_row([
         "Record",
@@ -1011,8 +1179,13 @@ pub fn defenders_csv(export: &Export) -> String {
         "Tool",
         "Command",
         "Known from",
+        "Tactic",
+        "Technique",
+        "Last seen (UTC)",
+        "Entries",
     ]);
     for o in &export.oplog {
+        let techniques: Vec<&str> = o.attack.iter().map(|t| t.id.as_str()).collect();
         out.push_str(&csv_row([
             "Action",
             o.at.as_str(),
@@ -1021,6 +1194,10 @@ pub fn defenders_csv(export: &Export) -> String {
             &o.tool,
             &o.command,
             "Operation log",
+            "",
+            &techniques.join("; "),
+            "",
+            "",
         ]));
     }
     for t in touched(export) {
@@ -1032,6 +1209,67 @@ pub fn defenders_csv(export: &Export) -> String {
             "",
             "",
             &t.from.join("; "),
+            "",
+            "",
+            "",
+            "",
+        ]));
+    }
+    for tactic in &export.by_technique.tactics {
+        for t in &tactic.techniques {
+            out.push_str(&csv_row([
+                "Technique",
+                t.first.as_str(),
+                "",
+                "",
+                "",
+                "",
+                "Log entries, evidence and findings",
+                &tactic.label,
+                &technique_text(&t.id, &t.name),
+                &t.last,
+                &t.count.to_string(),
+            ]));
+        }
+    }
+    let untagged = &export.by_technique.untagged;
+    if untagged.count > 0 {
+        out.push_str(&csv_row([
+            "Technique",
+            untagged.first.as_str(),
+            "",
+            "",
+            "",
+            "",
+            "Log entries, evidence and findings",
+            "",
+            "No technique recorded",
+            &untagged.last,
+            &untagged.count.to_string(),
+        ]));
+    }
+    for step in &export.attack_path.steps {
+        let techniques: Vec<String> = step
+            .techniques
+            .iter()
+            .map(|t| technique_text(&t.id, &t.name))
+            .collect();
+        let from = match ran_from(step) {
+            from if from.is_empty() => from,
+            from => format!("Inferred: {from}"),
+        };
+        out.push_str(&csv_row([
+            "Path",
+            step.first.as_str(),
+            &from,
+            &inline(&step.name),
+            "",
+            "",
+            &known_from(step),
+            "",
+            &techniques.join("; "),
+            &step.last,
+            &step.count.to_string(),
         ]));
     }
     out
@@ -1138,7 +1376,10 @@ mod tests {
             oplog: vec![],
             cleanup: vec![],
             assets: vec![],
+            infrastructure: vec![],
             rules_of_engagement: None,
+            by_technique: ByTechnique::default(),
+            attack_path: AttackPath::default(),
         };
         let j = json(&export).unwrap();
         assert!(j.contains("\"fix_status\": \"pending_fix\""), "{j}");
@@ -1273,8 +1514,48 @@ mod tests {
                 evidence: vec![],
                 linked_log_entries: 0,
             }],
+            infrastructure: vec![ExportInfrastructure {
+                kind: "redirector".into(),
+                name: "SECRET edge".into(),
+                address: "203.0.113.77".into(),
+                status: "burned".into(),
+                notes: "SECRET infrastructure notes".into(),
+                asset: Some("web01".into()),
+                added_by: "Tester".into(),
+                created_at: "2026-12-01T08:00:00Z".into(),
+                updated_at: "2026-12-01T08:30:00Z".into(),
+            }],
             rules_of_engagement: None,
+            by_technique: ByTechnique::default(),
+            attack_path: AttackPath::default(),
         }
+    }
+
+    #[test]
+    fn infrastructure_is_in_the_json_and_in_nothing_written_for_the_client() {
+        let export = sample();
+        let j: serde_json::Value = serde_json::from_str(&json(&export).unwrap()).unwrap();
+        assert_eq!(j["infrastructure"][0]["name"], "SECRET edge");
+        assert_eq!(j["infrastructure"][0]["address"], "203.0.113.77");
+        assert_eq!(j["infrastructure"][0]["status"], "burned");
+        assert_eq!(j["infrastructure"][0]["asset"], "web01");
+
+        for (what, text) in [
+            ("Markdown report", markdown(&export)),
+            ("SysReptor export", sysreptor_json(&export).unwrap()),
+            ("summary", summary_markdown(&export)),
+            ("defenders list", defenders_markdown(&export)),
+            ("defenders CSV", defenders_csv(&export)),
+        ] {
+            for own in ["203.0.113.77", "SECRET edge", "infrastructure notes"] {
+                assert!(!text.contains(own), "{own} is in the {what}:\n{text}");
+            }
+        }
+
+        // Without any, the key is left out, as before.
+        let mut none = sample();
+        none.infrastructure.clear();
+        assert!(!json(&none).unwrap().contains("\"infrastructure\""));
     }
 
     #[test]
@@ -1329,16 +1610,16 @@ mod tests {
         let rows: Vec<&str> = csv.split("\r\n").collect();
         assert_eq!(
             rows[0],
-            "Record,Time (UTC),Source,Destination,Tool,Command,Known from"
+            "Record,Time (UTC),Source,Destination,Tool,Command,Known from,Tactic,Technique,Last seen (UTC),Entries"
         );
         // A command that a spreadsheet would run is kept as text.
         assert_eq!(
             rows[1],
-            "Action,2026-12-01T09:00:00Z,10.0.0.5,10.0.0.9,nmap,'=cmd|' /C calc'!A0,Operation log"
+            "Action,2026-12-01T09:00:00Z,10.0.0.5,10.0.0.9,nmap,'=cmd|' /C calc'!A0,Operation log,,,,"
         );
         assert_eq!(
             rows[3],
-            "Target,,,10.0.0.9,,,Asset web01 (Host); Operation log"
+            "Target,,,10.0.0.9,,,Asset web01 (Host); Operation log,,,,"
         );
         assert_eq!(rows.len(), 1 + 2 + 3 + 1, "{csv}");
 

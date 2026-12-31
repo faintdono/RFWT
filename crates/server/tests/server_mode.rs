@@ -1419,6 +1419,462 @@ async fn assets_are_listed_and_created_over_the_api_and_deleted_with_the_engagem
     assert_eq!(left, 0);
 }
 
+/// The team's own infrastructure: recorded and changed by contributors on
+/// the page and over the API and MCP, read by members only, part of the full
+/// JSON export and of nothing written for the client.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn infrastructure_is_for_members_and_stays_out_of_what_the_client_gets() {
+    use rfwt_app::infrastructure_api::{
+        AddInfrastructure, DeleteInfrastructure, ListInfrastructure, SetInfrastructureStatus,
+        UpdateInfrastructure,
+    };
+
+    let _serial = serial();
+    let dir = TempDir::new("infrastructure");
+    let (router, pool, engagement) = start(dir.path()).await;
+    // The administrator is not a member of this one.
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (foreign,): (i64,) = sqlx::query_as(
+        "INSERT INTO infrastructure (engagement_id, kind, name, address, added_by)
+         VALUES (?, 'domain', 'zzother-domain', 'zzother.example.test', 'op') RETURNING id",
+    )
+    .bind(other)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let hash = rfwt_app::backend::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    let (vera_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('vera', 'Vera', ?)
+         RETURNING id",
+    )
+    .bind(&hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, 'viewer')")
+        .bind(engagement)
+        .bind(vera_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let admin = sign_in(&router).await;
+    let vera = sign_in_as(&router, "vera").await;
+    let count = async |sql: &'static str| -> i64 {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .0
+    };
+
+    // A contributor adds a redirector; a viewer, a stranger to the
+    // engagement and someone signed out do not.
+    let new = |e: i64| {
+        format!(
+            "id={e}&kind=redirector&name=zzedge&address=203.0.113.77&status=active&notes=zznote"
+        )
+    };
+    let (status, text) = call(
+        &router,
+        AddInfrastructure::PATH,
+        Some(&admin),
+        &new(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = call(
+        &router,
+        AddInfrastructure::PATH,
+        Some(&vera),
+        &new(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&router, AddInfrastructure::PATH, Some(&admin), &new(other)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&router, AddInfrastructure::PATH, None, &new(engagement)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(count("SELECT COUNT(*) FROM infrastructure").await, 2);
+    let (item,): (i64,) = sqlx::query_as("SELECT id FROM infrastructure WHERE name = 'zzedge'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Reading: members, viewers included; nobody else, and never another
+    // engagement's rows.
+    for cookie in [&admin, &vera] {
+        let (status, text) = call(
+            &router,
+            ListInfrastructure::PATH,
+            Some(cookie),
+            &format!("id={engagement}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            text.contains("zzedge") && !text.contains("zzother"),
+            "{text}"
+        );
+    }
+    let (status, text) = call(
+        &router,
+        ListInfrastructure::PATH,
+        Some(&admin),
+        &format!("id={other}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!text.contains("zz"), "{text}");
+    let (status, _) = call(
+        &router,
+        ListInfrastructure::PATH,
+        None,
+        &format!("id={engagement}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The page: in the menu, with the item, its status and where the list goes.
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/infrastructure"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for text in [
+        "Infrastructure",
+        "Redirectors",
+        "zzedge",
+        "203.0.113.77",
+        "Active",
+        "Save status",
+        "left out of the Markdown report, the SysReptor export and the list for the client",
+    ] {
+        assert!(html.contains(text), "the page lacks {text:?}");
+    }
+    assert!(
+        html.contains(&format!("/engagements/{engagement}/infrastructure\"")),
+        "the menu has no link to the page"
+    );
+    assert!(!html.contains("zzother"));
+    // A viewer reads it and gets no controls.
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/infrastructure"),
+            Some(&vera),
+        ),
+    )
+    .await;
+    let html = body_string(page).await;
+    assert!(html.contains("zzedge") && !html.contains("Save status"));
+    let page = send(
+        &router,
+        get(
+            &format!("/engagements/{other}/infrastructure"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::NOT_FOUND);
+    assert!(!body_string(page).await.contains("zzother"));
+
+    // Changing: a viewer cannot, and an item cannot be reached through an
+    // engagement it is not on.
+    let burn = |e: i64, item: i64| format!("id={e}&item_id={item}&status=burned");
+    let (status, _) = call(
+        &router,
+        SetInfrastructureStatus::PATH,
+        Some(&vera),
+        &burn(engagement, item),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &router,
+        SetInfrastructureStatus::PATH,
+        Some(&admin),
+        &burn(engagement, foreign),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        DeleteInfrastructure::PATH,
+        Some(&vera),
+        &format!("id={engagement}&item_id={item}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        &router,
+        DeleteInfrastructure::PATH,
+        Some(&admin),
+        &format!("id={engagement}&item_id={foreign}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        UpdateInfrastructure::PATH,
+        Some(&vera),
+        &format!("id={engagement}&item_id={item}&kind=domain&name=x&status=retired"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM infrastructure WHERE status IN ('active', 'planned')").await,
+        2,
+        "a refused change was applied"
+    );
+    let (status, text) = call(
+        &router,
+        SetInfrastructureStatus::PATH,
+        Some(&admin),
+        &burn(engagement, item),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (summary,): (String,) = sqlx::query_as(
+        "SELECT summary FROM activity WHERE engagement_id = ? AND action = 'infrastructure.status'",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        summary,
+        "Marked the Redirector \"zzedge\" Burned, was Active"
+    );
+
+    // Tokens: read-only reads, read-write adds and changes, and a token for
+    // another engagement gets nothing.
+    let reader = tokens::create(&pool, vera_id, "ro", TokenScope::Read, None, None)
+        .await
+        .unwrap()
+        .token;
+    let writer = tokens::create(&pool, vera_id, "rw", TokenScope::ReadWrite, None, None)
+        .await
+        .unwrap()
+        .token;
+    let elsewhere = tokens::create(
+        &pool,
+        vera_id,
+        "other",
+        TokenScope::ReadWrite,
+        Some(other),
+        None,
+    )
+    .await
+    .unwrap()
+    .token;
+    let api = |token: &str, method: &str, uri: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/infrastructure");
+    let implant = r#"{"kind":"implant","name":"zzbeacon","address":"zzid-41"}"#;
+    let denied = send(&router, api(&reader, "POST", rest.clone(), implant.into())).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied = send(
+        &router,
+        api(
+            &reader,
+            "PATCH",
+            format!("{rest}/{item}"),
+            r#"{"status":"retired"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    for (method, uri, body) in [
+        ("GET", rest.clone(), String::new()),
+        ("POST", rest.clone(), implant.to_owned()),
+        (
+            "PATCH",
+            format!("{rest}/{item}"),
+            r#"{"status":"retired"}"#.to_owned(),
+        ),
+    ] {
+        let denied = send(&router, api(&elsewhere, method, uri, body)).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND, "{method}");
+    }
+    let created = send(&router, api(&writer, "POST", rest.clone(), implant.into())).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let made: serde_json::Value = serde_json::from_str(&body_string(created).await).unwrap();
+    let beacon = made["id"].as_i64().unwrap();
+    // An item of another engagement is not there for this one's address.
+    let missing = send(
+        &router,
+        api(
+            &writer,
+            "PATCH",
+            format!("{rest}/{foreign}"),
+            r#"{"status":"burned"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let changed = send(
+        &router,
+        api(
+            &writer,
+            "PATCH",
+            format!("{rest}/{beacon}"),
+            r#"{"status":"active"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+
+    let mcp = |tool: &str, arguments: String| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+        )
+    };
+    let retire = mcp(
+        "update_infrastructure",
+        format!(r#"{{"engagement_id":{engagement},"item_id":{beacon},"status":"retired"}}"#),
+    );
+    let refused = send(&router, api(&reader, "POST", "/mcp".into(), retire.clone())).await;
+    let text = body_string(refused).await;
+    assert!(text.contains("\"isError\":true"), "{text}");
+    assert_eq!(
+        count("SELECT COUNT(*) FROM infrastructure WHERE name = 'zzbeacon' AND status = 'active'")
+            .await,
+        1,
+        "a read-only token changed a status over MCP"
+    );
+    let done = send(&router, api(&writer, "POST", "/mcp".into(), retire)).await;
+    let text = body_string(done).await;
+    assert!(!text.contains("\"isError\":true"), "{text}");
+    let list = mcp(
+        "get_infrastructure",
+        format!(r#"{{"engagement_id":{engagement}}}"#),
+    );
+    for request in [
+        api(&reader, "GET", rest.clone(), String::new()),
+        api(&reader, "POST", "/mcp".into(), list.clone()),
+    ] {
+        let response = send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(
+            text.contains("zzedge")
+                && text.contains("burned")
+                && text.contains("zzbeacon")
+                && text.contains("retired")
+                && !text.contains("zzother"),
+            "{text}"
+        );
+    }
+    let elsewhere_list = send(&router, api(&elsewhere, "POST", "/mcp".into(), list)).await;
+    assert!(!body_string(elsewhere_list).await.contains("zzedge"));
+
+    // The full JSON export has the list; nothing written for the client does.
+    let export = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/export.json"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(export.status(), StatusCode::OK);
+    let json = body_string(export).await;
+    assert!(
+        json.contains("\"infrastructure\"") && json.contains("203.0.113.77"),
+        "the JSON export lacks the infrastructure"
+    );
+    for file in [
+        "report.md",
+        "sysreptor.json",
+        "summary.md",
+        "defenders.md",
+        "defenders.csv",
+    ] {
+        let response = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{file}"), Some(&admin)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{file}");
+        let text = body_string(response).await;
+        for own in ["zzedge", "203.0.113.77", "zzbeacon", "zzid-41", "zznote"] {
+            assert!(!text.contains(own), "{file} names the team's {own}");
+        }
+    }
+
+    // A closed engagement is read-only here too.
+    sqlx::query("UPDATE engagements SET status = 'closed' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &router,
+        SetInfrastructureStatus::PATH,
+        Some(&admin),
+        &format!("id={engagement}&item_id={item}&status=active"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let closed = send(
+        &router,
+        api(
+            &writer,
+            "PATCH",
+            format!("{rest}/{item}"),
+            r#"{"status":"active"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(closed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM infrastructure WHERE name = 'zzedge' AND status = 'burned'")
+            .await,
+        1
+    );
+
+    // Deleting the engagement takes its list with it, and no other.
+    sqlx::query("UPDATE engagements SET status = 'active', name = 'Gone' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, text) = call(
+        &router,
+        rfwt_app::api::DeleteEngagement::PATH,
+        Some(&admin),
+        &format!("id={engagement}&confirm_name=Gone"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        count("SELECT COUNT(*) FROM infrastructure WHERE name <> 'zzother-domain'").await,
+        0
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM infrastructure").await, 1);
+}
+
 /// A local workspace with no account yet, as `rfwt-server local` starts it:
 /// its own folder, an empty database and the first-run pages.
 async fn start_unset(
@@ -2401,18 +2857,20 @@ async fn exports_for_an_audience_are_for_members_and_leave_internals_out() {
 
     let csv = fetch("defenders.csv", "text/csv; charset=utf-8").await;
     assert!(
-        csv.starts_with("\u{feff}Record,Time (UTC),Source,Destination,Tool,Command,Known from\r\n"),
+        csv.starts_with(
+            "\u{feff}Record,Time (UTC),Source,Destination,Tool,Command,Known from,Tactic,Technique,Last seen (UTC),Entries\r\n"
+        ),
         "{csv}"
     );
     // A command that starts like a formula is kept as text.
     assert!(
         csv.contains(
-            "Action,2026-02-03T04:05:06Z,10.9.8.7,zzdest.example.test,zztool,'=zzcommand --run,Operation log\r\n"
+            "Action,2026-02-03T04:05:06Z,10.9.8.7,zzdest.example.test,zztool,'=zzcommand --run,Operation log,,,,\r\n"
         ),
         "{csv}"
     );
     assert!(
-        csv.contains("Target,,,zztarget.example.test,,,Finding target\r\n"),
+        csv.contains("Target,,,zztarget.example.test,,,Finding target,,,,\r\n"),
         "{csv}"
     );
 
@@ -3067,7 +3525,10 @@ async fn call(
 async fn checks_and_time_line_are_for_members_only() {
     use rfwt_app::{
         checks_api::GetChecks,
-        timeline_api::{GetTimeline, GetTimelineOptions, ListActivityFiltered, ListActivityPeople},
+        timeline_api::{
+            GetAttackViews, GetTimeline, GetTimelineOptions, ListActivityFiltered,
+            ListActivityPeople,
+        },
     };
     let _serial = serial();
     let dir = TempDir::new("checks-timeline");
@@ -3157,6 +3618,53 @@ async fn checks_and_time_line_are_for_members_only() {
     let page = send(&router, get(&filtered, Some(&cookie))).await;
     assert_eq!(page.status(), StatusCode::OK);
     assert!(!body_string(page).await.contains(&own_cmd));
+    // The two other views of the time line: by technique, and the path
+    // through the assets. Both are drawn on the server from the address.
+    sqlx::query(
+        "INSERT INTO assets (engagement_id, name, kind, addresses, added_by)
+         VALUES (?, 'Zzpath host', 'host', 'zz.example', 'op')",
+    )
+    .bind(engagement)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO oplog_techniques (oplog_id, technique)
+         SELECT id, 'T1595' FROM oplog_entries WHERE command = ?",
+    )
+    .bind(&own_cmd)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let by_technique = format!("/engagements/{engagement}/timeline?view=technique");
+    let page = send(&router, get(&by_technique, Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for text in [
+        "By technique",
+        "Attack path",
+        "Reconnaissance",
+        "T1595",
+        "Active Scanning",
+        own_cmd.as_str(),
+    ] {
+        assert!(html.contains(text), "the technique view lacks {text:?}");
+    }
+    assert!(!html.contains(&format!("zztimeline-cmd-{other}")));
+    let path_view = format!("/engagements/{engagement}/timeline?view=path");
+    let page = send(&router, get(&path_view, Some(&cookie))).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = body_string(page).await;
+    for text in [
+        "Zzpath host",
+        "First touch known from",
+        "its destination names the asset",
+        "RFWT does not record that one asset was used to reach another",
+        own_cmd.as_str(),
+    ] {
+        assert!(html.contains(text), "the path view lacks {text:?}");
+    }
+    assert!(!html.contains(&format!("zztimeline-cmd-{other}")) && !html.contains("Elsewhere"));
     // The pages that got the filter bar still render, filtered from the address.
     for path in [
         "oplog?person=Zed&from=2026-01-05&to=2026-01-05",
@@ -3188,7 +3696,12 @@ async fn checks_and_time_line_are_for_members_only() {
     );
 
     // Not a member, or not signed in: no page.
-    for path in ["checks", "timeline"] {
+    for path in [
+        "checks",
+        "timeline",
+        "timeline?view=technique",
+        "timeline?view=path",
+    ] {
         let uri = format!("/engagements/{other}/{path}");
         let page = send(&router, get(&uri, Some(&cookie))).await;
         assert_eq!(page.status(), StatusCode::NOT_FOUND, "{uri}");
@@ -3213,6 +3726,7 @@ async fn checks_and_time_line_are_for_members_only() {
         (GetChecks::PATH, String::new()),
         (GetTimeline::PATH, String::new()),
         (GetTimelineOptions::PATH, String::new()),
+        (GetAttackViews::PATH, String::new()),
         (ListActivityPeople::PATH, String::new()),
         (ListActivityFiltered::PATH, "&show=Findings".to_owned()),
     ];

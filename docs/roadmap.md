@@ -52,12 +52,13 @@ Done: structured scope and rules of engagement, CVSS 4.0, search across engageme
 
 ## Phase 5: red team
 
+Done: the team's own infrastructure (redirectors, domains, C2 servers, implants) is recorded with a status of planned, active, burned or retired, each change kept in the activity log; it travels in handoff files and is in the REST API, MCP and the full JSON export, and in nothing written for the client. The Time line has two more views: activity by ATT&CK tactic and technique, and the path through the assets in the order they were first touched, with the entry that shows it; both are also in the JSON export and the list for the client's defenders. RFWT does not record that one host was used to reach another; the one link it infers (a logged action whose source is another asset's address) is marked as inferred.
+
 | Item | Today | Done when | Effort | Needs |
 |---|---|---|---|---|
 | Credential and loot store | None | Entries are encrypted, access is logged, and API tokens cannot read them by default | M | Encryption at rest |
-| Infrastructure tracking | None; the asset inventory it builds on exists | Redirectors, domains and implants are recorded with their status | M | |
+| Views by technique, finished | The two new Time line views have no filters, are not an MCP tool and are not in the report draft. The order of the tactics was written by hand for the bundled list and not compared with MITRE's matrix. They load the whole engagement on each request, not measured on a large one | The tactic order is checked against the source; filters by person and date; measured on a large engagement | S | |
 | C2 log import | None | Cobalt Strike, Sliver and Mythic logs become oplog entries | L | |
-| ATT&CK timeline and attack path | A Time line page orders log entries, evidence and finding changes, and the Export page has a list for the client's defenders (time line and every target touched, as Markdown or CSV). Nothing is grouped by technique | Timeline by technique, and the path through compromised hosts | M | |
 
 ## Working without a shared server
 

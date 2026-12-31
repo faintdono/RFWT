@@ -304,7 +304,9 @@ pentester holds it. Use it only for a single pentester and a fresh workspace:
 The PM and the field copies must run the same RFWT version: an older version
 cannot import files made by a newer one (attached evidence files, the cleanup
 list, files encrypted to a key, files that leave evidence out, OWASP
-categories on findings, redacted copies of screenshots). An older version also drops what it does not know
+categories on findings, redacted copies of screenshots, the team's own
+infrastructure: a file that carries any of it is refused whole by a version
+from before the list existed, and nothing of it is imported). An older version also drops what it does not know
 without saying so: asset links on evidence and log entries do not arrive. The evidence
 files carried by one package must fit in memory together (about 480 MB); with
 files left out, that is one day's new evidence, not the whole engagement.

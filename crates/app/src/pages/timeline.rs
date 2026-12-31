@@ -5,16 +5,25 @@
 //! (`?asset=3&person=Ann&kind=log&from=…&to=…&before=…`), so the page is
 //! the same on the server and in the browser, every state can be linked to,
 //! and "Load older" is a plain link.
+//!
+//! The page has two more views, also chosen in the address: `?view=technique`
+//! groups the activity by ATT&CK tactic and technique, and `?view=path`
+//! orders the assets by when they were first touched (`attack_views`). They
+//! cover the whole engagement, so the filters are for the sequence only.
 
 use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::{components::Form, hooks::use_query_map};
 
+use super::attack_views::{path_view, technique_view};
 use super::filter_bar::{FilterBar, SavedViews};
 use super::{Avatar, Loading, error_view, use_engagement, use_id, with_id};
 use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
-    timeline_api::{TimelineEntry, TimelineKind, get_timeline, get_timeline_options},
+    timeline_api::{
+        TimelineEntry, TimelineKind, TimelinePage as Page, get_attack_views, get_timeline,
+        get_timeline_options,
+    },
     views_api::{build_query, with_query},
 };
 
@@ -55,12 +64,70 @@ impl Asked {
     }
 }
 
+/// Which view of the time line the address asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    /// Everything in one sequence, newest first, with the filters.
+    Sequence,
+    /// By ATT&CK tactic and technique.
+    Technique,
+    /// The assets in the order they were first touched.
+    Path,
+}
+
+impl View {
+    const ALL: [View; 3] = [Self::Sequence, Self::Technique, Self::Path];
+
+    /// Value of `view` in the address; the sequence has none.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Sequence => "",
+            Self::Technique => "technique",
+            Self::Path => "path",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sequence => "Sequence",
+            Self::Technique => "By technique",
+            Self::Path => "Attack path",
+        }
+    }
+
+    /// The line under the page title.
+    fn meta(self) -> &'static str {
+        match self {
+            Self::Sequence => {
+                "Log entries, evidence and changes to findings in one sequence · newest first · times in UTC"
+            }
+            Self::Technique => {
+                "Log entries, evidence and findings by ATT&CK tactic and technique · oldest first · times in UTC"
+            }
+            Self::Path => "The assets in the order they were first touched · times in UTC",
+        }
+    }
+
+    /// An unknown value shows the sequence.
+    fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.key() == key)
+            .unwrap_or(Self::Sequence)
+    }
+}
+
+/// A link of the view bar; the view you are on is filled.
+const VIEW_TAB: &str = "tab [text-decoration:none] aria-[current=page]:border-action aria-[current=page]:bg-action-soft aria-[current=page]:text-ink";
+
 /// A labelled control in the filter bar.
 const CONTROL_LABEL: &str =
     "inline-flex items-center gap-1.5 text-sm whitespace-nowrap text-ink-muted";
 /// One entry: time, kind, then what happened. On narrow screens the text
 /// goes under the other two.
 const ENTRY: &str = "grid min-h-(--row-h) grid-cols-[4.5rem_6.5rem_minmax(0,1fr)] items-start gap-x-4 gap-y-1 px-4 py-2 not-first:border-t not-first:border-t-rule max-md:grid-cols-[auto_auto] max-md:[justify-content:start] max-md:gap-x-3 max-md:gap-y-2 max-md:px-3";
+/// An entry that shows its day as well: the first column is wider.
+const ENTRY_DATED: &str = "grid min-h-(--row-h) grid-cols-[9.5rem_6.5rem_minmax(0,1fr)] items-start gap-x-4 gap-y-1 px-4 py-2 not-first:border-t not-first:border-t-rule max-md:grid-cols-[auto_auto] max-md:[justify-content:start] max-md:gap-x-3 max-md:gap-y-2 max-md:px-3";
 /// Who did what, on one wrapping line.
 const ENTRY_TEXT: &str = "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 wrap-anywhere max-md:col-span-full [&_.avatar]:flex-none";
 /// The marks and links under the text.
@@ -85,10 +152,23 @@ fn item_link(engagement: i64, e: &TimelineEntry) -> (String, &'static str) {
     }
 }
 
+/// One entry of the time line. `dated` shows the day before the time, for
+/// lists that are not under a day heading; `note` is one more mark under
+/// the text.
 #[component]
-fn Entry(engagement: i64, entry: TimelineEntry) -> impl IntoView {
+pub(super) fn Entry(
+    engagement: i64,
+    entry: TimelineEntry,
+    #[prop(optional)] dated: bool,
+    #[prop(optional_no_strip)] note: Option<&'static str>,
+) -> impl IntoView {
     let e = entry;
     let time = e.at.get(11..19).unwrap_or_default().to_owned();
+    let time = if dated {
+        format!("{} {time}", e.at.get(..10).unwrap_or_default())
+    } else {
+        time
+    };
     let (href, link_text) = item_link(engagement, &e);
     let link_label = format!("{link_text}: {} at {time}", e.kind.label().to_lowercase());
     // A log entry linked to a finding gets that link as well.
@@ -102,8 +182,8 @@ fn Entry(engagement: i64, entry: TimelineEntry) -> impl IntoView {
         None => "Recorded out of order: the clock of this RFWT may have differed.".to_owned(),
     });
     view! {
-        <li class=ENTRY>
-            <time class="mono muted pt-0.5 text-sm tabular-nums" datetime=e.at.clone()>{time}</time>
+        <li class=if dated { ENTRY_DATED } else { ENTRY }>
+            <time class="mono muted pt-0.5 text-sm whitespace-nowrap tabular-nums" datetime=e.at.clone()>{time}</time>
             <span class="chip neutral [justify-self:start] whitespace-nowrap" data-kind=e.kind.key()>
                 {e.kind.label()}
             </span>
@@ -143,6 +223,7 @@ fn Entry(engagement: i64, entry: TimelineEntry) -> impl IntoView {
                         }
                     })}
                 {clock_note.map(|note| view! { <span>{note}</span> })}
+                {note.map(|note| view! { <span class="tag">{note}</span> })}
             </p>
         </li>
     }
@@ -173,9 +254,16 @@ pub fn TimelinePage() -> impl IntoView {
             before: get("before"),
         }
     });
+    let shown = Memo::new(move |_| {
+        View::from_key(query.with(|q| q.get("view")).unwrap_or_default().trim())
+    });
+    // Each view loads only what it shows; the other resource answers at once.
     let page = Resource::new(
-        move || (id.get(), asked.get()),
-        |(id, a)| {
+        move || (id.get(), asked.get(), shown.get()),
+        |(id, a, shown)| async move {
+            if shown != View::Sequence {
+                return Ok(Page::default());
+            }
             with_id(id, move |id| {
                 get_timeline(
                     id,
@@ -187,6 +275,16 @@ pub fn TimelinePage() -> impl IntoView {
                     a.before,
                 )
             })
+            .await
+        },
+    );
+    let attack = Resource::new(
+        move || (id.get(), shown.get()),
+        |(id, shown)| async move {
+            if shown == View::Sequence {
+                return Ok(None);
+            }
+            with_id(id, get_attack_views).await.map(Some)
         },
     );
     let options = Resource::new(move || id.get(), |id| with_id(id, get_timeline_options));
@@ -224,10 +322,33 @@ pub fn TimelinePage() -> impl IntoView {
                                     asset_name()
                                         .map(|name| view! { "For the asset " <strong class="font-semibold text-ink">{name}</strong> " · " })
                                 }}
-                                "Log entries, evidence and changes to findings in one sequence · newest first · times in UTC"
+                                {move || shown.get().meta()}
                             </p>
                         </div>
                     </header>
+                    // Real links, so the bar works before the WASM loads.
+                    <nav class="tabbar" aria-label="Views of the time line">
+                        <div class="flex min-w-0 flex-wrap gap-2">
+                            {View::ALL
+                                .into_iter()
+                                .map(|v| {
+                                    let href = with_query(&path.get_value(), &build_query([("view", v.key())]));
+                                    view! {
+                                        <a
+                                            class=VIEW_TAB
+                                            href=href
+                                            aria-current=move || (shown.get() == v).then_some("page")
+                                        >
+                                            {v.label()}
+                                        </a>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    </nav>
+                    // The filters are for the sequence; the other two views
+                    // cover the whole engagement.
+                    <div hidden=move || shown.get() != View::Sequence>
                     <FilterBar views=views path=path.get_value() current=current label="Filter the time line">
                         <Form method="GET" action=path.get_value() attr:class="contents">
                             <select class="toolbar-select" name="kind" aria-label="Filter by kind">
@@ -296,9 +417,24 @@ pub fn TimelinePage() -> impl IntoView {
                             <button class="btn small" type="submit">"Apply"</button>
                         </Form>
                     </FilterBar>
+                    </div>
                     <Transition fallback=Loading>
                         {move || Suspend::new(async move {
-                            let page = match page.await {
+                            // Both are awaited so that either one changing
+                            // draws this part again.
+                            let (page, attack) = (page.await, attack.await);
+                            match (shown.get_untracked(), attack) {
+                                (View::Sequence, _) => {}
+                                (_, Err(err)) => return error_view(err),
+                                (View::Technique, Ok(Some(views))) => {
+                                    return technique_view(eid, views.by_technique);
+                                }
+                                (_, Ok(Some(views))) => return path_view(eid, views.path),
+                                // The address changed while this was drawn;
+                                // the resources follow and draw it again.
+                                (_, Ok(None)) => return ().into_any(),
+                            }
+                            let page = match page {
                                 Ok(p) => p,
                                 Err(err) => return error_view(err),
                             };

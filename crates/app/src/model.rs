@@ -1200,6 +1200,65 @@ pub struct AssetCandidate {
     pub uses: i64,
 }
 
+// Infrastructure --------------------------------------------------------------
+
+keyed_enum! {
+    /// What a piece of the red team's own infrastructure is.
+    InfraKind {
+        Redirector => "redirector", "Redirector";
+        Domain => "domain", "Domain";
+        C2Server => "c2_server", "C2 server";
+        Implant => "implant", "Implant";
+        Other => "other", "Other";
+    }
+}
+
+impl InfraKind {
+    /// The heading over the items of this kind.
+    pub fn plural(self) -> &'static str {
+        match self {
+            Self::Redirector => "Redirectors",
+            Self::Domain => "Domains",
+            Self::C2Server => "C2 servers",
+            Self::Implant => "Implants",
+            Self::Other => "Other",
+        }
+    }
+}
+
+keyed_enum! {
+    /// Where a piece of infrastructure stands. One set for every kind:
+    /// planned (set up or built, not in use yet), active (in use), burned
+    /// (found or blocked by the defenders, not to be used again) and retired
+    /// (taken down or no longer used, without having been found).
+    InfraStatus {
+        Planned => "planned", "Planned";
+        Active => "active", "Active";
+        Burned => "burned", "Burned";
+        Retired => "retired", "Retired";
+    }
+}
+
+/// A redirector, domain, C2 server, implant or other piece of the team's own
+/// infrastructure.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct InfraItem {
+    pub id: i64,
+    pub kind: InfraKind,
+    pub name: String,
+    /// Host, IP address, domain or implant id; may be empty.
+    pub address: String,
+    pub status: InfraStatus,
+    pub notes: String,
+    /// The asset an implant runs on.
+    pub asset: Option<AssetRef>,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Owned by another RFWT (arrived in a package), so read-only here.
+    pub foreign: bool,
+}
+
 // Live ----------------------------------------------------------------
 
 /// A member a finding can be assigned to (or is assigned to).

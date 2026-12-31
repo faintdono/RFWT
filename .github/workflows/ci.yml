@@ -312,8 +312,13 @@ jobs:
           docker logs rfwt-local 2>&1 | grep -q 'Setup code: '
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:3001/)" = 303
           # Size budget (docs/system-design.md): fail when the image grows past it.
-          size="$(docker image inspect rfwt:ci --format '{{.Size}}')"
-          echo "image size: $size bytes"
+          # `docker image inspect` gives the compressed layers here (the builder
+          # keeps images in the containerd store), which is what is pulled. The
+          # budget is on the unpacked files, the number the design document
+          # uses: the size of the container's file system as a tar stream.
+          echo "image size, compressed: $(docker image inspect rfwt:ci --format '{{.Size}}') bytes"
+          size="$(docker export rfwt | wc -c)"
+          echo "image size, unpacked: $size bytes (budget $IMAGE_BUDGET_BYTES)"
           test "$size" -le "$IMAGE_BUDGET_BYTES"
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v')
