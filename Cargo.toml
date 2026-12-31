@@ -48,6 +48,15 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# Development and test builds keep only line tables for the workspace crates
+# (panics and backtraces still show file and line) and no debug info for
+# dependencies. Full debug info made target/ grow by tens of GB.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The server binary: optimisation across crates and no symbol table. Speed
 # comes first, so `opt-level` stays at the default 3, and `panic` stays
 # `unwind` so one failing request cannot stop the server.
