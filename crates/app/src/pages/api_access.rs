@@ -491,6 +491,12 @@ fn ApiReferenceSection() -> impl IntoView {
             "Record an operation log entry",
         ),
         (
+            "POST",
+            "/api/v1/engagements/{id}/oplog/import",
+            "read-write",
+            "Preview or import a Cobalt Strike, Sliver or Mythic log as log entries",
+        ),
+        (
             "GET",
             "/api/v1/engagements/{id}/assets",
             "read",
@@ -625,6 +631,8 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"get_checklist"</code> ", "
                         <code class="mono">"get_oplog"</code> ", "
                         <code class="mono">"get_activity"</code> ", "
+                        <code class="mono">"get_activity_by_technique"</code> ", "
+                        <code class="mono">"get_attack_path"</code> ", "
                         <code class="mono">"get_infrastructure"</code> ", "
                         <code class="mono">"export_engagement"</code> ", "
                         <code class="mono">"list_finding_library"</code>
@@ -637,7 +645,8 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"update_checklist_item"</code> ", "
                         <code class="mono">"add_infrastructure"</code> ", "
                         <code class="mono">"update_infrastructure"</code> ", "
-                        <code class="mono">"add_oplog_entry"</code>
+                        <code class="mono">"add_oplog_entry"</code> ", "
+                        <code class="mono">"import_c2_log"</code>
                     </p>
                     <h3 class="mt-3">"Exposed MCP resources"</h3>
                     <p class="muted mt-2">

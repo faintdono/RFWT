@@ -284,14 +284,21 @@ pub async fn get_timeline_options(id: i64) -> Result<TimelineOptions, ServerFnEr
     Ok(backend::timeline::options(&state.pool, id).await?)
 }
 
-/// The time line by ATT&CK technique and the path through the assets, for
-/// the whole engagement. Both are worked out from what is already stored;
-/// see `backend::attack` for the rules.
+/// The time line by ATT&CK technique and the path through the assets. Both
+/// are worked out from what is already stored; see `backend::attack` for the
+/// rules. `person` is a name; `from` and `to` are days (YYYY-MM-DD, UTC,
+/// both included). Empty means "not filtered": the whole engagement.
 #[server]
-pub async fn get_attack_views(id: i64) -> Result<AttackViews, ServerFnError> {
+pub async fn get_attack_views(
+    id: i64,
+    #[server(default)] person: String,
+    #[server(default)] from: String,
+    #[server(default)] to: String,
+) -> Result<AttackViews, ServerFnError> {
     let (state, user) = auth::require_user().await?;
     auth::authorize(&state.pool, &user, id, Need::Read).await?;
-    Ok(backend::attack::views(&state.pool, id).await?)
+    let filter = backend::attack::Filter::parse(&person, &from, &to)?;
+    Ok(backend::attack::views(&state.pool, id, &filter).await?)
 }
 
 /// Everyone named in the engagement's activity log, for the Activity page.

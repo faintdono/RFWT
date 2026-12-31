@@ -40,17 +40,29 @@
 //! Evidence appears by its title and kind only, as on the Time line. Its
 //! text is never read here, so the original of a redacted item cannot show.
 //!
-//! Callers authorize the user for the engagement first.
+//! **Filters.** Both views can be narrowed to one person and to a range of
+//! days ([`Filter`]). The filter chooses which entries are counted, after
+//! everything above was worked out for the whole engagement: an entry that
+//! is kept still takes the techniques and the assets of its finding, also
+//! when that finding was recorded by someone else or on another day. First
+//! and last times, counts and the order of the path are then those of the
+//! entries kept.
+//!
+//! Callers authorize the user for the engagement first; [`api_by_technique`]
+//! and [`api_path`] check an API token themselves.
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Serialize;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::{
-    AppError,
-    scope_match::{self, Pattern},
+    AppError, rest_api,
+    scope_match::{self, HostKey, Pattern},
     taxonomy,
-    timeline::{rank, short},
+    timeline::{self, rank, short},
+    tokens::AuthenticatedToken,
 };
 use crate::{
     model::EvidenceKind,
@@ -66,6 +78,50 @@ pub const UNTAGGED_SHOWN: usize = 100;
 
 /// The label of the group for techniques the bundled list does not have.
 pub const UNLISTED_TACTIC: &str = "Not in the bundled ATT&CK list";
+
+/// How many entries of one technique an API answer lists. The count of the
+/// technique still covers all of them, and the filters narrow them down.
+pub const API_ENTRIES_SHOWN: usize = 50;
+
+/// What both views are narrowed to. Nothing set means the whole engagement.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+pub struct Filter {
+    /// Who logged the action, added the evidence or recorded the finding:
+    /// the name, exactly. Empty for everyone.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub person: String,
+    /// First and last moment included, as ISO 8601.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+impl Filter {
+    /// `from` and `to` are days (YYYY-MM-DD, UTC, both included), checked
+    /// the way the Time line checks its own. Empty means "not filtered".
+    pub fn parse(person: &str, from: &str, to: &str) -> Result<Self, AppError> {
+        let checked = timeline::Filter::parse(None, person, "", from, to)?;
+        Ok(Self {
+            person: checked.person,
+            from: checked.from,
+            to: checked.to,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.person.is_empty() && self.from.is_none() && self.to.is_none()
+    }
+
+    fn keeps(&self, entry: &TimelineEntry) -> bool {
+        (self.person.is_empty() || entry.who == self.person)
+            && self
+                .from
+                .as_deref()
+                .is_none_or(|from| entry.at.as_str() >= from)
+            && self.to.as_deref().is_none_or(|to| entry.at.as_str() <= to)
+    }
+}
 
 /// A time stored as `YYYY-MM-DD HH:MM` (evidence, findings), as ISO 8601.
 fn iso(column: &str) -> String {
@@ -96,12 +152,42 @@ struct Place {
 }
 
 /// The assets whose addresses a text names, looked up once per text.
+///
+/// An engagement has thousands of destinations and hundreds of assets, so
+/// the addresses are not all tried against every word. An address that is
+/// one host (a single address or a name) can only cover a word that is the
+/// same host, so those are found by that host; only blocks and wildcards
+/// are tried against every word.
 struct Namer<'a> {
     places: &'a [Place],
+    /// Addresses that are one host: the place and the address, by host.
+    exact: HashMap<HostKey, Vec<(usize, usize)>>,
+    /// Blocks and wildcards: the place and the address.
+    wide: Vec<(usize, usize)>,
     seen: HashMap<String, Vec<i64>>,
 }
 
-impl Namer<'_> {
+impl<'a> Namer<'a> {
+    fn new(places: &'a [Place]) -> Self {
+        let mut exact: HashMap<HostKey, Vec<(usize, usize)>> = HashMap::new();
+        let mut wide = Vec::new();
+        for (place, entry) in places.iter().enumerate() {
+            for (n, pattern) in entry.patterns.iter().enumerate() {
+                match pattern.single_host() {
+                    Some(host) => exact.entry(host).or_default().push((place, n)),
+                    None => wide.push((place, n)),
+                }
+            }
+        }
+        Self {
+            places,
+            exact,
+            wide,
+            seen: HashMap::new(),
+        }
+    }
+
+    /// The ids of the assets, in the order of `places`.
     fn named(&mut self, text: &str) -> Vec<i64> {
         if text.trim().is_empty() {
             return Vec::new();
@@ -109,20 +195,23 @@ impl Namer<'_> {
         if let Some(found) = self.seen.get(text) {
             return found.clone();
         }
-        let words: Vec<scope_match::Word> = scope_match::parts(text)
-            .flat_map(scope_match::words)
-            .collect();
-        let found: Vec<i64> = self
-            .places
-            .iter()
-            .filter(|place| {
-                place.patterns.iter().any(|entry| {
-                    words
-                        .iter()
-                        .any(|w| scope_match::covered_by(entry, &w.pattern))
-                })
-            })
-            .map(|place| place.id)
+        let mut hits: Vec<usize> = Vec::new();
+        for word in scope_match::parts(text).flat_map(scope_match::words) {
+            let same_host = word
+                .pattern
+                .single_host()
+                .and_then(|host| self.exact.get(&host));
+            for (place, n) in same_host.into_iter().flatten().chain(&self.wide) {
+                if scope_match::covered_by(&self.places[*place].patterns[*n], &word.pattern) {
+                    hits.push(*place);
+                }
+            }
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        let found: Vec<i64> = hits
+            .into_iter()
+            .map(|place| self.places[place].id)
             .collect();
         self.seen.insert(text.to_owned(), found.clone());
         found
@@ -144,8 +233,14 @@ fn add(about: &mut Vec<(i64, PathBasis)>, asset: i64, basis: PathBasis) {
     }
 }
 
-/// Reads the engagement's entries, oldest first, and its assets.
-async fn load(pool: &SqlitePool, engagement_id: i64) -> Result<(Vec<Item>, Vec<Place>), AppError> {
+/// Reads the engagement's entries, oldest first, and its assets. Only the
+/// entries the filter keeps are returned; the findings they lean on are
+/// read whole.
+async fn load(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    filter: &Filter,
+) -> Result<(Vec<Item>, Vec<Place>), AppError> {
     let assets: Vec<(i64, String, String, String)> = sqlx::query_as(
         "SELECT id, name, kind, addresses FROM assets
          WHERE engagement_id = ? ORDER BY name COLLATE NOCASE, id",
@@ -162,10 +257,7 @@ async fn load(pool: &SqlitePool, engagement_id: i64) -> Result<(Vec<Item>, Vec<P
             patterns: addresses.lines().filter_map(scope_match::parse).collect(),
         })
         .collect();
-    let mut namer = Namer {
-        places: &places,
-        seen: HashMap::new(),
-    };
+    let mut namer = Namer::new(&places);
 
     let pairs = async |sql: &'static str| -> Result<HashMap<i64, Vec<i64>>, AppError> {
         Ok(grouped(
@@ -255,9 +347,18 @@ async fn load(pool: &SqlitePool, engagement_id: i64) -> Result<(Vec<Item>, Vec<P
         Option<i64>,
     )> = sqlx::query_as(
         "SELECT id, at, operator, source, destination, tool, command, finding_id
-         FROM oplog_entries WHERE engagement_id = ? ORDER BY id",
+         FROM oplog_entries
+         WHERE engagement_id = ? AND (? = '' OR operator = ?)
+           AND (? IS NULL OR at >= ?) AND (? IS NULL OR at <= ?)
+         ORDER BY id",
     )
     .bind(engagement_id)
+    .bind(&filter.person)
+    .bind(&filter.person)
+    .bind(&filter.from)
+    .bind(&filter.from)
+    .bind(&filter.to)
+    .bind(&filter.to)
     .fetch_all(pool)
     .await?;
     for (id, at, who, source, destination, tool, command, finding) in logs {
@@ -322,12 +423,20 @@ async fn load(pool: &SqlitePool, engagement_id: i64) -> Result<(Vec<Item>, Vec<P
     // Title and kind only: the text of evidence is never read here.
     let evidence: Vec<(i64, String, String, String, String)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT e.id, {}, u.display_name, e.kind, e.title
+            "SELECT e.id, {at}, u.display_name, e.kind, e.title
              FROM evidence e JOIN users u ON u.id = e.created_by
-             WHERE e.engagement_id = ? ORDER BY e.id",
-            iso("e.created_at")
+             WHERE e.engagement_id = ? AND (? = '' OR u.display_name = ?)
+               AND (? IS NULL OR {at} >= ?) AND (? IS NULL OR {at} <= ?)
+             ORDER BY e.id",
+            at = iso("e.created_at")
         )))
         .bind(engagement_id)
+        .bind(&filter.person)
+        .bind(&filter.person)
+        .bind(&filter.from)
+        .bind(&filter.from)
+        .bind(&filter.to)
+        .bind(&filter.to)
         .fetch_all(pool)
         .await?;
     let links: Vec<(i64, Option<i64>)> = sqlx::query_as(
@@ -382,6 +491,12 @@ async fn load(pool: &SqlitePool, engagement_id: i64) -> Result<(Vec<Item>, Vec<P
         });
     }
 
+    // Log entries and evidence were filtered as they were read (nothing
+    // leans on them). The findings were read whole, because an entry that
+    // stays keeps what it took from a finding that does not; they go now.
+    if !filter.is_empty() {
+        items.retain(|item| filter.keeps(&item.entry));
+    }
     // Oldest first; at the same time in the order of the Time line.
     items.sort_by(|a, b| {
         a.entry
@@ -567,13 +682,72 @@ fn path(items: &[Item], places: &[Place]) -> AttackPath {
     }
 }
 
-/// Both views for an engagement.
-pub async fn views(pool: &SqlitePool, engagement_id: i64) -> Result<AttackViews, AppError> {
-    let (items, places) = load(pool, engagement_id).await?;
+/// Both views for an engagement, of the entries the filter keeps.
+pub async fn views(
+    pool: &SqlitePool,
+    engagement_id: i64,
+    filter: &Filter,
+) -> Result<AttackViews, AppError> {
+    let (items, places) = load(pool, engagement_id, filter).await?;
     Ok(AttackViews {
         by_technique: by_technique(&items),
         path: path(&items, &places),
     })
+}
+
+/// Both views for an API token: any token that reaches the engagement may
+/// read them, as it may read the operation log. The filters are those of
+/// the page.
+async fn for_token(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    person: &str,
+    from: &str,
+    to: &str,
+) -> Result<(Filter, AttackViews), AppError> {
+    token.require_engagement(engagement_id)?;
+    rest_api::ensure_engagement_exists(pool, engagement_id).await?;
+    let filter = Filter::parse(person, from, to)?;
+    let views = views(pool, engagement_id, &filter).await?;
+    Ok((filter, views))
+}
+
+/// The activity by tactic and technique, for an API token. Each technique
+/// lists its oldest [`API_ENTRIES_SHOWN`] entries; its count covers all.
+pub async fn api_by_technique(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    person: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, AppError> {
+    let (filter, views) = for_token(pool, token, engagement_id, person, from, to).await?;
+    let mut activity = views.by_technique;
+    for tactic in &mut activity.tactics {
+        for technique in &mut tactic.techniques {
+            technique.entries.truncate(API_ENTRIES_SHOWN);
+        }
+    }
+    Ok(json!({
+        "filter": filter,
+        "entries_listed_per_technique": API_ENTRIES_SHOWN,
+        "by_technique": activity,
+    }))
+}
+
+/// The path through the assets, for an API token.
+pub async fn api_path(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    person: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, AppError> {
+    let (filter, views) = for_token(pool, token, engagement_id, person, from, to).await?;
+    Ok(json!({ "filter": filter, "attack_path": views.path }))
 }
 
 #[cfg(test)]
@@ -753,7 +927,10 @@ mod tests {
         // Another engagement never shows.
         log(&pool, 2, "08:00", "", "", &["T1595"]).await;
 
-        let view = views(&pool, 1).await.unwrap().by_technique;
+        let view = views(&pool, 1, &Filter::default())
+            .await
+            .unwrap()
+            .by_technique;
         let keys: Vec<&str> = view.tactics.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(
             keys,
@@ -857,9 +1034,15 @@ mod tests {
         assert!(view.untagged.entries[1].loose);
 
         // The other engagement has its own, and only its own.
-        let other = views(&pool, 2).await.unwrap().by_technique;
+        let other = views(&pool, 2, &Filter::default())
+            .await
+            .unwrap()
+            .by_technique;
         assert_eq!((other.tactics.len(), other.tagged), (1, 1));
-        assert_eq!(views(&pool, 3).await.unwrap(), AttackViews::default());
+        assert_eq!(
+            views(&pool, 3, &Filter::default()).await.unwrap(),
+            AttackViews::default()
+        );
     }
 
     #[tokio::test]
@@ -880,7 +1063,10 @@ mod tests {
                 first = id;
             }
         }
-        let view = views(&pool, 1).await.unwrap().by_technique;
+        let view = views(&pool, 1, &Filter::default())
+            .await
+            .unwrap()
+            .by_technique;
         assert!(view.tactics.is_empty());
         assert_eq!(view.untagged.count, UNTAGGED_SHOWN + 5);
         assert_eq!(view.untagged.entries.len(), UNTAGGED_SHOWN);
@@ -963,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn the_path_orders_assets_by_first_touch_and_says_how_it_is_known() {
         let f = path_fixture().await;
-        let path = views(&f.pool, 1).await.unwrap().path;
+        let path = views(&f.pool, 1, &Filter::default()).await.unwrap().path;
         let order: Vec<i64> = path.steps.iter().map(|s| s.asset).collect();
         assert_eq!(order, vec![f.web, f.dc, f.share]);
         let names: Vec<&str> = path.untouched.iter().map(|(_, n)| n.as_str()).collect();
@@ -1034,7 +1220,7 @@ mod tests {
         assert_eq!((share.from[0].asset, share.from[0].log), (f.dc, f.run));
 
         // The other engagement's asset has the same address and no entry.
-        let other = views(&f.pool, 2).await.unwrap().path;
+        let other = views(&f.pool, 2, &Filter::default()).await.unwrap().path;
         assert!(other.steps.is_empty());
         assert_eq!(other.untouched.len(), 1);
     }
@@ -1075,6 +1261,38 @@ mod tests {
             "Path,2026-01-05T09:30:00Z,Inferred: Web server (log entry at 2026-01-05T10:00:00Z),Domain controller,,,Finding: a person linked it to the asset,,T1003.001 LSASS Memory; T1021.002 SMB/Windows Admin Shares,2026-01-05T11:30:00Z,4\r\n",
         ] {
             assert!(csv.contains(row), "{row} missing from:\n{csv}");
+        }
+
+        // The report draft has the same two tables, after its own sections.
+        let draft = report::markdown(&export);
+        for row in [
+            "## Activity by ATT&CK technique",
+            "| Credential Access | T1003.001 LSASS Memory | 2026-01-05T09:30:00Z | 2026-01-05T11:30:00Z | 3 |",
+            "## Path through the assets",
+            "| 2 | Domain controller | 2026-01-05T09:30:00Z | Finding: a person linked it to the asset | T1003.001 LSASS Memory; T1021.002 SMB/Windows Admin Shares | Web server (log entry at 2026-01-05T10:00:00Z) |",
+        ] {
+            assert!(draft.contains(row), "{row} missing from:\n{draft}");
+        }
+        assert!(
+            draft.find("## Assets").unwrap()
+                < draft.find("## Activity by ATT&CK technique").unwrap()
+        );
+        // The tables add no operator, output or note to the draft, and the
+        // people who added the evidence and the finding are not named by them.
+        let tables = &draft[draft.find("## Activity by ATT&CK technique").unwrap()..];
+        for internal in [
+            "Zzoperator",
+            "zzoutput",
+            "zznote",
+            "Zzann",
+            "Zzbob",
+            "Zzdump",
+            "Zzshot",
+        ] {
+            assert!(!tables.contains(internal), "{internal} is in:\n{tables}");
+        }
+        for internal in ["Zzoperator", "zzoutput", "zznote"] {
+            assert!(!draft.contains(internal), "{internal} is in:\n{draft}");
         }
 
         // As before, the defenders get no title, name, output or note.
@@ -1153,7 +1371,7 @@ mod tests {
 
         // The evidence is in both views: under the finding's technique, and
         // as what the step of its asset is known from.
-        let views = views(&pool, 1).await.unwrap();
+        let views = views(&pool, 1, &Filter::default()).await.unwrap();
         let group = &views.by_technique.tactics[0].techniques[0];
         assert_eq!(group.id, "T1003.001");
         assert!(
@@ -1190,5 +1408,534 @@ mod tests {
                 assert!(!text.contains(original), "{original} is in the {name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn both_views_can_be_narrowed_to_a_person_and_to_days() {
+        let f = path_fixture().await;
+        // The action from the domain controller happened a day later.
+        sqlx::query("UPDATE oplog_entries SET at = '2026-01-06T08:00:00Z' WHERE id = ?")
+            .bind(f.run)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let narrowed = async |person: &str, from: &str, to: &str| {
+            let filter = Filter::parse(person, from, to).unwrap();
+            views(&f.pool, 1, &filter).await.unwrap()
+        };
+        let order =
+            |v: &AttackViews| -> Vec<i64> { v.path.steps.iter().map(|s| s.asset).collect() };
+        let rest = |v: &AttackViews| -> Vec<String> {
+            v.path.untouched.iter().map(|(_, n)| n.clone()).collect()
+        };
+
+        // No filter is the whole engagement.
+        assert!(Filter::parse(" ", "", "").unwrap().is_empty());
+        let all = narrowed("", "", "").await;
+        assert_eq!(all, views(&f.pool, 1, &Filter::default()).await.unwrap());
+        assert_eq!(order(&all), vec![f.web, f.dc, f.share]);
+        assert_eq!(
+            (all.by_technique.tagged, all.by_technique.untagged.count),
+            (6, 1)
+        );
+
+        // One person: only the evidence is Zzbob's. It keeps the technique
+        // and the asset of its finding, which someone else recorded.
+        let bob = narrowed("Zzbob", "", "").await;
+        assert_eq!(
+            (bob.by_technique.tagged, bob.by_technique.untagged.count),
+            (1, 0)
+        );
+        assert_eq!(bob.by_technique.tactics.len(), 1);
+        let group = &bob.by_technique.tactics[0].techniques[0];
+        assert_eq!((group.id.as_str(), group.count), ("T1003.001", 1));
+        assert_eq!(
+            (group.first.clone(), group.last.clone()),
+            (at("11:00"), at("11:00"))
+        );
+        assert!(group.entries[0].through_finding);
+        assert_eq!(group.entries[0].entry.kind, Evidence);
+        assert_eq!(order(&bob), vec![f.dc]);
+        let step = &bob.path.steps[0];
+        assert_eq!(
+            (step.known_from.kind, step.basis, step.count),
+            (Evidence, PathBasis::Finding, 1)
+        );
+        assert_eq!(rest(&bob), vec!["File share", "Spare", "Web server"]);
+
+        // The operator's log entries, without the finding and its evidence.
+        let operator = narrowed("Zzoperator", "", "").await;
+        assert_eq!(
+            (
+                operator.by_technique.tagged,
+                operator.by_technique.untagged.count
+            ),
+            (4, 1)
+        );
+        assert_eq!(order(&operator), vec![f.web, f.dc, f.share]);
+        // Now first known from the log entry against it, not the finding.
+        assert_eq!(
+            (
+                operator.path.steps[1].known_from.kind,
+                operator.path.steps[1].known_from.id
+            ),
+            (Log, f.hop)
+        );
+        // A name nobody has gives nothing, and no error.
+        let nobody = narrowed("Zznobody", "", "").await;
+        assert!(nobody.by_technique.tactics.is_empty() && nobody.path.steps.is_empty());
+        assert_eq!(nobody.path.untouched.len(), 4);
+
+        // Days, both included.
+        let first_day = narrowed("", "", "2026-01-05").await;
+        assert_eq!(order(&first_day), vec![f.web, f.dc]);
+        assert_eq!(rest(&first_day), vec!["File share", "Spare"]);
+        assert_eq!(first_day.by_technique.tagged, 5);
+        assert_eq!(first_day, narrowed("", "2026-01-05", "2026-01-05").await);
+        let second_day = narrowed("", "2026-01-06", "").await;
+        assert_eq!(order(&second_day), vec![f.share]);
+        assert_eq!(second_day.by_technique.tagged, 1);
+        assert_eq!(
+            second_day.by_technique.tactics[0].techniques[0].id,
+            "T1059.001"
+        );
+        // The asset it ran from is still named, though it is no step here.
+        assert_eq!(second_day.path.steps[0].from[0].asset, f.dc);
+        assert_eq!(
+            second_day,
+            narrowed("Zzoperator", "2026-01-06", "2026-01-31").await
+        );
+        assert_eq!(
+            order(&narrowed("", "2026-01-07", "").await),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            order(&narrowed("Zzbob", "2026-01-06", "").await),
+            Vec::<i64>::new()
+        );
+
+        // A day that is not one is refused, as on the Time line.
+        assert!(Filter::parse("", "yesterday", "").is_err());
+        assert!(Filter::parse("", "", "05.01.2026").is_err());
+    }
+
+    #[test]
+    fn the_lookup_by_host_finds_what_trying_every_address_finds() {
+        let places: Vec<Place> = [
+            "10.0.0.5\nweb01.corp.example",
+            "10.0.0.0/24",
+            "*.corp.example",
+            "https://app.example.com/admin",
+            "10.0.0.9:445\n10.0.0.5",
+            "2001:db8::1",
+            "corp.example\n172.16.0.0/12",
+            "",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, addresses)| Place {
+            id: n as i64 + 1,
+            name: String::new(),
+            kind: String::new(),
+            patterns: addresses.lines().filter_map(scope_match::parse).collect(),
+        })
+        .collect();
+        // Every address against every word, as the matching is defined.
+        let plain = |text: &str| -> Vec<i64> {
+            let words: Vec<scope_match::Word> = scope_match::parts(text)
+                .flat_map(scope_match::words)
+                .collect();
+            places
+                .iter()
+                .filter(|place| {
+                    place.patterns.iter().any(|entry| {
+                        words
+                            .iter()
+                            .any(|w| scope_match::covered_by(entry, &w.pattern))
+                    })
+                })
+                .map(|place| place.id)
+                .collect()
+        };
+        let mut namer = Namer::new(&places);
+        let mut found_any = 0;
+        for text in [
+            "10.0.0.5",
+            "http://10.0.0.5/login",
+            "smb://10.0.0.9:445",
+            "10.0.0.9",
+            "10.0.0.9:80",
+            "10.0.1.9",
+            "web01.corp.example",
+            "WEB01.corp.example.",
+            "https://web01.corp.example:8443/x",
+            "x.corp.example",
+            "corp.example",
+            "example",
+            "https://app.example.com/admin/users",
+            "https://app.example.com/",
+            "app.example.com",
+            "10.0.0.0/25",
+            "10.0.0.0/16",
+            "172.20.1.1",
+            "*.corp.example",
+            "*.a.corp.example",
+            "dc01 (10.0.0.5)",
+            "2001:db8::1",
+            "[2001:db8::1]:443",
+            "::ffff:10.0.0.5",
+            "10.0.1.1, 10.0.0.77; web01.corp.example",
+            "the login form",
+            "",
+        ] {
+            let found = namer.named(text);
+            assert_eq!(found, plain(text), "{text}");
+            // Asked again, the answer kept is the same.
+            assert_eq!(namer.named(text), found, "{text}");
+            found_any += usize::from(!found.is_empty());
+        }
+        assert!(found_any > 15, "the texts must exercise the matching");
+        assert_eq!(namer.named("10.0.0.5"), vec![1, 2, 5]);
+    }
+
+    #[tokio::test]
+    async fn both_views_are_mcp_tools_with_the_filters_of_the_page() {
+        use crate::backend::{mcp, tokens::AuthenticatedToken};
+        use crate::model::TokenScope;
+        let f = path_fixture().await;
+        // More entries under one technique than an answer lists.
+        for n in 0..(API_ENTRIES_SHOWN + 5) {
+            log(&f.pool, 1, &format!("13:{:02}", n), "", "", &["T1046"]).await;
+        }
+        let token = |engagement| AuthenticatedToken {
+            id: 1,
+            name: "T".into(),
+            scope: TokenScope::Read,
+            engagement_id: engagement,
+            creator_user_id: 1,
+        };
+        let call = async |token: &AuthenticatedToken, name: &str, arguments: Value| {
+            let body = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            let answer = mcp::handle_message(&f.pool, token, &body.to_string())
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            let text = answer["content"][0]["text"].as_str().unwrap().to_owned();
+            (answer["isError"] == true, text)
+        };
+        let read = token(None);
+
+        // Both are listed for a token that can only read.
+        let listed = mcp::handle_message(
+            &f.pool,
+            &read,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"get_activity_by_technique") && names.contains(&"get_attack_path"));
+
+        let (failed, text) = call(&read, "get_attack_path", json!({ "engagement_id": 1 })).await;
+        assert!(!failed, "{text}");
+        let path: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(path["filter"], json!({}));
+        let steps = path["attack_path"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[1]["name"], "Domain controller");
+        assert_eq!(steps[1]["from"][0]["name"], "Web server");
+        assert!(path.get("by_technique").is_none());
+
+        // The same filters as the page, and they are said back.
+        let (failed, text) = call(
+            &read,
+            "get_attack_path",
+            json!({ "engagement_id": 1, "person": "Zzbob", "from": "2026-01-05", "to": "2026-01-05" }),
+        )
+        .await;
+        assert!(!failed, "{text}");
+        let path: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            path["filter"],
+            json!({ "person": "Zzbob", "from": "2026-01-05T00:00:00Z", "to": "2026-01-05T23:59:59Z" })
+        );
+        assert_eq!(path["attack_path"]["steps"].as_array().unwrap().len(), 1);
+
+        let (failed, text) = call(
+            &read,
+            "get_activity_by_technique",
+            json!({ "engagement_id": 1 }),
+        )
+        .await;
+        assert!(!failed, "{text}");
+        let activity: Value = serde_json::from_str(&text).unwrap();
+        let tactics = activity["by_technique"]["tactics"].as_array().unwrap();
+        assert_eq!(tactics[0]["key"], "reconnaissance");
+        let scanning = tactics
+            .iter()
+            .flat_map(|t| t["techniques"].as_array().unwrap())
+            .find(|t| t["id"] == "T1046")
+            .unwrap();
+        // The count is of all entries; the oldest are listed.
+        assert_eq!(scanning["count"], API_ENTRIES_SHOWN + 5);
+        assert_eq!(
+            scanning["entries"].as_array().unwrap().len(),
+            API_ENTRIES_SHOWN
+        );
+        assert_eq!(scanning["entries"][0]["entry"]["at"], at("13:00"));
+        assert_eq!(activity["entries_listed_per_technique"], API_ENTRIES_SHOWN);
+        assert!(activity.get("attack_path").is_none());
+        // Evidence by title and kind; never its text, a log entry's output or note.
+        assert!(text.contains("Zzshot"));
+        for hidden in ["zzbody", "zzoutput", "zznote"] {
+            assert!(!text.contains(hidden), "{hidden} is in the answer");
+        }
+        let (_, text) = call(
+            &read,
+            "get_activity_by_technique",
+            json!({ "engagement_id": 1, "to": "2026-01-04" }),
+        )
+        .await;
+        let none: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(none["by_technique"]["tactics"], json!([]));
+        assert_eq!(none["by_technique"]["tagged"], 0);
+
+        // A day that is not one, an engagement the token does not reach and
+        // one that does not exist are errors.
+        for (token, arguments) in [
+            (token(None), json!({ "engagement_id": 1, "from": "soon" })),
+            (token(Some(2)), json!({ "engagement_id": 1 })),
+            (token(None), json!({ "engagement_id": 99 })),
+        ] {
+            for name in ["get_activity_by_technique", "get_attack_path"] {
+                let (failed, text) = call(&token, name, arguments.clone()).await;
+                assert!(failed, "{name} {arguments}: {text}");
+            }
+        }
+        // A token for the engagement itself may read both.
+        let (failed, _) = call(
+            &token(Some(1)),
+            "get_attack_path",
+            json!({ "engagement_id": 1 }),
+        )
+        .await;
+        assert!(!failed);
+    }
+
+    /// An engagement of the size of a long red team exercise: about 20,000
+    /// log entries, 2,000 pieces of evidence, 500 findings and 200 assets,
+    /// with techniques and links on a realistic share of them.
+    async fn large_engagement() -> SqlitePool {
+        let pool = pool().await;
+        let techniques: Vec<&str> = data::list(Kind::Attack)
+            .iter()
+            .step_by(17)
+            .map(|e| e.id.as_str())
+            .collect();
+        let mut tx = pool.begin().await.unwrap();
+        // Each asset has an address and a name; every tenth a block as well.
+        for n in 0..200 {
+            let mut addresses = format!("10.0.{}.{}\nhost{n}.corp.example", n / 50, n % 50 + 10);
+            if n % 10 == 0 {
+                addresses.push_str(&format!("\n172.16.{n}.0/24"));
+            }
+            sqlx::query(
+                "INSERT INTO assets (id, engagement_id, name, kind, addresses, added_by)
+                 VALUES (?, 1, ?, 'host', ?, 'Zzann')",
+            )
+            .bind(n + 1)
+            .bind(format!("Host {n}"))
+            .bind(addresses)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let address = |n: i64| format!("10.0.{}.{}", (n % 200) / 50, (n % 200) % 50 + 10);
+        for n in 0..500_i64 {
+            // Six in ten name an asset in their target.
+            let target = match n % 10 {
+                0..=3 => format!("https://host{}.corp.example/app/{n}", n % 200),
+                4 | 5 => address(n),
+                _ => "the login form".to_owned(),
+            };
+            sqlx::query(
+                "INSERT INTO findings (id, engagement_id, title, severity, target, created_by, created_at)
+                 VALUES (?, 1, ?, 'medium', ?, 1, ?)",
+            )
+            .bind(n + 1)
+            .bind(format!("Finding {n}"))
+            .bind(target)
+            .bind(format!("2026-01-{:02} {:02}:{:02}", n % 28 + 1, n % 24, n % 60))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            if n % 10 < 7 {
+                sqlx::query(
+                    "INSERT INTO finding_weaknesses (finding_id, kind, ref_id) VALUES (?, 'attack', ?)",
+                )
+                .bind(n + 1)
+                .bind(techniques[n as usize % techniques.len()])
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            if n % 10 < 3 {
+                sqlx::query("INSERT INTO finding_assets (finding_id, asset_id) VALUES (?, ?)")
+                    .bind(n + 1)
+                    .bind(n * 7 % 200 + 1)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
+        for n in 0..20_000_i64 {
+            let at = format!(
+                "2026-01-{:02}T{:02}:{:02}:{:02}Z",
+                n / 720 + 1,
+                n % 720 / 30,
+                n % 30 * 2,
+                n % 60
+            );
+            // Seven in ten go to an asset, most with a path of their own, so
+            // few destinations repeat.
+            let destination = match n % 10 {
+                0..=3 => format!("http://host{}.corp.example/path/{n}", n * 13 % 200),
+                4..=6 => format!("smb://{}:445", address(n * 13)),
+                7 => format!("192.168.{}.{}", n % 250, n % 199),
+                _ => String::new(),
+            };
+            let source = if n % 10 < 3 {
+                address(n * 3)
+            } else {
+                "kali".to_owned()
+            };
+            let finding = (n % 20 == 0).then_some(n % 500 + 1);
+            sqlx::query(
+                "INSERT INTO oplog_entries (id, engagement_id, at, operator, source, destination,
+                                            tool, command, output, note, finding_id, created_at)
+                 VALUES (?, 1, ?, ?, ?, ?, 'nxc', ?, 'zzoutput', 'zznote', ?, ?)",
+            )
+            .bind(n + 1)
+            .bind(&at)
+            .bind(if n % 3 == 0 { "Zzann" } else { "Zzbob" })
+            .bind(source)
+            .bind(destination)
+            .bind(format!("nxc smb --exec whoami {n}"))
+            .bind(finding)
+            .bind(&at)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            if n % 10 < 6 {
+                sqlx::query("INSERT INTO oplog_techniques (oplog_id, technique) VALUES (?, ?)")
+                    .bind(n + 1)
+                    .bind(techniques[(n * 7) as usize % techniques.len()])
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            if n % 50 == 0 {
+                sqlx::query("INSERT INTO oplog_assets (oplog_id, asset_id) VALUES (?, ?)")
+                    .bind(n + 1)
+                    .bind(n % 200 + 1)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
+        for n in 0..2_000_i64 {
+            sqlx::query(
+                "INSERT INTO evidence (id, engagement_id, kind, title, body, sha256, created_by, created_at)
+                 VALUES (?, 1, 'output', ?, 'zzbody', 'h', ?, ?)",
+            )
+            .bind(n + 1)
+            .bind(format!("Evidence {n}"))
+            .bind(n % 2 + 1)
+            .bind(format!("2026-01-{:02} {:02}:{:02}", n % 28 + 1, n % 24, n % 60))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            if n % 10 < 8 {
+                sqlx::query("INSERT INTO evidence_links (evidence_id, finding_id) VALUES (?, ?)")
+                    .bind(n + 1)
+                    .bind(n % 500 + 1)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            if n % 10 == 9 {
+                sqlx::query("INSERT INTO evidence_assets (evidence_id, asset_id) VALUES (?, ?)")
+                    .bind(n + 1)
+                    .bind(n % 200 + 1)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        pool
+    }
+
+    /// Not a check of behaviour: it prints how long the two views take on a
+    /// large engagement. Run it with
+    /// `cargo test -p rfwt-app --features ssr --locked large_engagement -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "a measurement; it prints timings and takes a few seconds"]
+    async fn the_views_of_a_large_engagement_are_timed() {
+        use std::time::Instant;
+        let pool = large_engagement().await;
+        let best = |times: &[f64]| times.iter().copied().fold(f64::INFINITY, f64::min);
+        let (mut reading, mut grouping, mut pathing, mut whole) = (vec![], vec![], vec![], vec![]);
+        let mut narrowed = vec![];
+        let one_person = Filter::parse("Zzann", "2026-01-05", "2026-01-20").unwrap();
+        let mut sizes = (0, 0, 0, 0);
+        for _ in 0..5 {
+            let start = Instant::now();
+            let (items, places) = load(&pool, 1, &Filter::default()).await.unwrap();
+            reading.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = Instant::now();
+            let grouped = by_technique(&items);
+            grouping.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = Instant::now();
+            let walked = path(&items, &places);
+            pathing.push(start.elapsed().as_secs_f64() * 1000.0);
+            sizes = (
+                items.len(),
+                grouped.tagged,
+                grouped.untagged.count,
+                walked.steps.len(),
+            );
+            let start = Instant::now();
+            views(&pool, 1, &Filter::default()).await.unwrap();
+            whole.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = Instant::now();
+            views(&pool, 1, &one_person).await.unwrap();
+            narrowed.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "{} entries ({} with a technique, {} without), {} assets on the path",
+            sizes.0, sizes.1, sizes.2, sizes.3
+        );
+        println!(
+            "best of 5, in ms: read and match {:.1}, by technique {:.1}, path {:.1}, both views {:.1}, both views for one person and 16 days {:.1}",
+            best(&reading),
+            best(&grouping),
+            best(&pathing),
+            best(&whole),
+            best(&narrowed)
+        );
+        assert_eq!(sizes.0, 22_500);
+        assert_eq!(sizes.3, 200);
     }
 }

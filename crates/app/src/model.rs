@@ -659,6 +659,36 @@ pub struct ScanSummary {
     pub skipped: usize,
 }
 
+/// What importing a C2 log would add (preview) or did add.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct C2Summary {
+    /// `Cobalt Strike`, `Sliver` or `Mythic`.
+    pub tool: String,
+    /// The file's name, as each entry's note gives it.
+    pub file: String,
+    /// Commands that are not on the engagement yet.
+    pub new: usize,
+    /// Already imported, so left alone.
+    pub skipped: usize,
+    /// The earliest and latest command in the file, UTC. Empty without one.
+    pub first: String,
+    pub last: String,
+    /// Operators and hosts named in the file, the first fifty of each.
+    pub operators: Vec<String>,
+    pub hosts: Vec<String>,
+    /// Lines or records that could not be read, with a few of them.
+    pub unreadable: usize,
+    pub examples: Vec<String>,
+    /// Read, but not a command to an implant (check-ins and the like).
+    pub ignored: usize,
+    /// One line per new entry, the first fifty.
+    pub sample: Vec<String>,
+    /// The year given to a Cobalt Strike log, whose lines carry none.
+    pub year: Option<i32>,
+    /// False for a preview.
+    pub applied: bool,
+}
+
 /// A deleted finding or piece of evidence that can still be restored.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct DeletedItem {

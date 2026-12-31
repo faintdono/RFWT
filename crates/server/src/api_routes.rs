@@ -96,6 +96,13 @@ pub fn router() -> Router<ServerState> {
             "/api/v1/engagements/{id}/oplog",
             get(list_oplog).post(add_oplog),
         )
+        .route(
+            "/api/v1/engagements/{id}/oplog/import",
+            // JSON escaping can double the size of the log inside the body.
+            post(import_c2).layer(DefaultBodyLimit::max(
+                2 * rfwt_app::backend::c2::MAX_C2_BYTES + 64 * 1024,
+            )),
+        )
         .route("/api/v1/engagements/{id}/activity", get(list_activity))
         .route("/api/v1/library", get(list_library))
         .route("/api/v1/search", get(search))
@@ -551,6 +558,23 @@ async fn add_oplog(
     .await;
     match result {
         Ok(entry_id) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": entry_id })),
+        Err(e) => api_error(e),
+    }
+}
+
+async fn import_c2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<rest_api::ImportC2Input>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::import_c2(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(summary) => json_ok(StatusCode::OK, json!(summary)),
         Err(e) => api_error(e),
     }
 }

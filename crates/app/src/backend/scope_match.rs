@@ -31,6 +31,29 @@ pub struct Pattern {
     path: Option<String>,
 }
 
+/// The one host a pattern names: a single address or a name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HostKey {
+    Address(IpAddr),
+    Name(String),
+}
+
+impl Pattern {
+    /// The host, when the pattern names exactly one. `None` for a block of
+    /// addresses and for a wildcard.
+    ///
+    /// [`covered_by`] holds between two patterns only if the entry is a
+    /// block or a wildcard, or if both name this same host, so a list of
+    /// entries can be looked up by it instead of tried one by one.
+    pub fn single_host(&self) -> Option<HostKey> {
+        match &self.host {
+            Host::Net(ip, bits) if *bits == full(*ip) => Some(HostKey::Address(*ip)),
+            Host::Name(name) => Some(HostKey::Name(name.clone())),
+            Host::Net(..) | Host::Wildcard(_) => None,
+        }
+    }
+}
+
 fn full(ip: IpAddr) -> u8 {
     if ip.is_ipv4() { 32 } else { 128 }
 }

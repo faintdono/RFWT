@@ -29,10 +29,11 @@ env:
   # WASM 6.4 MB, server 63 MB, image 140 MB. Raise one only on purpose.
   # Since 2026-12-30 release builds erase Leptos view types (--cfg
   # erase_components): on macOS the WASM went from 7.9 to 4.5 MB and the
-  # server from 74 to 32 MB. The budgets stay where they were.
+  # server from 74 to 32 MB. The image, unpacked, measured 68 MB on
+  # 2026-12-30; its budget went from 160 to 80 MB. The others stay.
   WASM_BUDGET_BYTES: "7000000"
   BINARY_BUDGET_BYTES: "75000000"
-  IMAGE_BUDGET_BYTES: "160000000"
+  IMAGE_BUDGET_BYTES: "80000000"
 
 # Third-party actions are pinned to commit SHAs (tag in the comment); Dependabot
 # keeps them current. A tool that holds client evidence should not run CI code

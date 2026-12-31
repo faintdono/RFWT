@@ -3,6 +3,7 @@
 use leptos::prelude::*;
 use leptos_meta::Title;
 
+use super::c2::ImportC2;
 use super::filter_bar::{FilterBar, SavedViews};
 use super::scan::ImportScan;
 use super::{
@@ -72,6 +73,7 @@ pub fn OplogPage() -> impl IntoView {
     let ok_add = ok_trigger(add);
     let ok_remove = ok_trigger(remove);
     let importing = RwSignal::new(false);
+    let importing_c2 = RwSignal::new(false);
     let imported = RwSignal::new(0_usize);
     let entries = Resource::new(
         move || {
@@ -263,6 +265,11 @@ pub fn OplogPage() -> impl IntoView {
                                                                 "Import scan"
                                                             </button>
                                                         })}
+                                                        {can_log.then(|| view! {
+                                                            <button type="button" class="btn" aria-haspopup="dialog" on:click=move |_| importing_c2.set(true)>
+                                                                "Import C2 log"
+                                                            </button>
+                                                        })}
                                                         {can_log
                                                             .then(|| {
                                                                 view! {
@@ -426,6 +433,7 @@ pub fn OplogPage() -> impl IntoView {
                         }}
                     </Transition>
                     <ImportScan engagement=Signal::derive(move || id.get()) open=importing imported=imported/>
+                    <ImportC2 engagement=Signal::derive(move || id.get()) open=importing_c2 imported=imported/>
                     {can_log
                         .then(|| {
                             view! {
