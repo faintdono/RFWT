@@ -25,8 +25,8 @@
 #    never read again and are deleted from the copies that stay.
 #
 # Cargo rebuilds a deleted copy the next time that combination is built.
-# Nothing is deleted while a compile is running: cargo may already have
-# decided that a copy is up to date.
+# Nothing is deleted while a compile is running, and a run stops as soon as
+# one starts: cargo may already have decided that a copy is up to date.
 set -u
 
 mode=${1:-}
@@ -40,7 +40,8 @@ target=${CARGO_TARGET_DIR:-$root/target}
 window=${PRUNE_WINDOW_MINUTES:-60}
 [ -d "$target" ] || exit 0
 
-if pgrep -x cargo >/dev/null || pgrep -x rustc >/dev/null || pgrep -x clippy-driver >/dev/null || pgrep -x rustdoc >/dev/null; then
+busy() { pgrep -x '(cargo|rustc|clippy-driver|rustdoc)' >/dev/null; }
+if busy; then
   echo "a compile is running; nothing deleted, run again when it has finished"
   exit 0
 fi
@@ -75,11 +76,20 @@ find "$target" -type f \( -path '*/build/*/*/*' -o -path '*/incremental/*/*' \) 
     END { for (u in last) if (last[u] < newest - window * 60) print u }
   ' > "$list"
 
+# A compile that starts while this runs may already count on a copy listed
+# here, so the check is repeated before every deletion.
+stopped=
 while IFS= read -r unit; do
   [ -d "$unit" ] || continue
+  if busy; then stopped=1; break; fi
   freed=$((freed + $(kb "$unit")))
   if [ "$mode" = "--dry-run" ]; then echo "would delete $unit"; else rm -rf "$unit"; fi
 done < "$list"
+
+if [ -n "$stopped" ]; then
+  echo "a compile started; stopped after freeing $((freed / 1024)) MB, run again when it has finished"
+  exit 0
+fi
 
 # Crate folders left empty.
 [ "$mode" = "--dry-run" ] || find "$target" -type d -path '*/build/*' -maxdepth 4 -empty -delete 2>/dev/null
@@ -89,6 +99,7 @@ for unit in "$target"/*/build/*/*/ "$target"/*/*/build/*/*/ "$target"/*/*/*/buil
   stamp=${unit}fingerprint/invoked.timestamp
   [ -f "$stamp" ] && [ -d "${unit}out" ] || continue
   [ -n "$(find "${unit}out" -name '*.rcgu.o' ! -newer "$stamp" -print -quit)" ] || continue
+  busy && break
   before=$(kb "${unit}out")
   if [ "$mode" = "--dry-run" ]; then
     echo "would delete orphan objects in ${unit}out"
