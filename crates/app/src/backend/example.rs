@@ -568,6 +568,13 @@ pub async fn seed_example_engagement(
         &format!("Loaded the {EXAMPLE_ENGAGEMENT_NAME} sample engagement"),
     )
     .await?;
+    super::server_log::append(
+        &mut tx,
+        super::server_log::Actor::Rfwt,
+        "engagement.created",
+        &format!("Created the sample engagement \"{EXAMPLE_ENGAGEMENT_NAME}\""),
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(Some(engagement_id))

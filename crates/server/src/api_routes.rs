@@ -76,6 +76,18 @@ pub fn router() -> Router<ServerState> {
             patch(update_infrastructure),
         )
         .route(
+            "/api/v1/engagements/{id}/credentials",
+            get(list_credentials).post(add_credential),
+        )
+        .route(
+            "/api/v1/engagements/{id}/credentials/{credential_id}",
+            patch(update_credential),
+        )
+        .route(
+            "/api/v1/engagements/{id}/credentials/{credential_id}/secret",
+            get(reveal_credential),
+        )
+        .route(
             "/api/v1/engagements/{id}/cleanup",
             get(list_cleanup).post(add_cleanup),
         )
@@ -107,6 +119,7 @@ pub fn router() -> Router<ServerState> {
         .route("/api/v1/library", get(list_library))
         .route("/api/v1/search", get(search))
         .route("/api/v1/checklists", get(list_checklist_templates))
+        .route("/api/v1/templates/export", get(export_templates))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
 }
 
@@ -628,6 +641,38 @@ async fn list_checklist_templates(
     }
 }
 
+#[derive(Deserialize)]
+struct TemplatesQuery {
+    /// `checklists` or `library` for those alone; both when left out.
+    only: Option<String>,
+}
+
+/// The checklists and the finding library as a template bundle
+/// (docs/templates.md): the text of the file, for any token, as listing them.
+async fn export_templates(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<TemplatesQuery>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::export_templates(&state.app.pool, &tok, params.only.as_deref()).await
+    }
+    .await;
+    match result {
+        Ok(text) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
+            text,
+        )
+            .into_response(),
+        Err(e) => api_error(e),
+    }
+}
+
 // Search ---------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -822,6 +867,91 @@ async fn update_infrastructure(
     .await;
     match result {
         Ok(()) => json_ok(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => api_error(e),
+    }
+}
+
+// Credentials --------------------------------------------------------------
+
+/// The stored credentials without their secrets.
+async fn list_credentials(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::list_credentials(&state.app.pool, &tok, id).await
+    }
+    .await;
+    match result {
+        Ok(v) => json_ok(StatusCode::OK, v),
+        Err(e) => api_error(e),
+    }
+}
+
+/// The body is taken as plain JSON and read by `credential_input`, so a
+/// body that does not fit is refused without quoting what was sent.
+async fn add_credential(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        let input = rest_api::credential_input(body)?;
+        rest_api::add_credential(&state.app.pool, &tok, id, input).await
+    }
+    .await;
+    match result {
+        Ok(entry) => json_ok(StatusCode::CREATED, json!({ "ok": true, "id": entry })),
+        Err(e) => api_error(e),
+    }
+}
+
+/// Changes the fields that are given, most often the status.
+async fn update_credential(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, credential_id)): Path<(i64, i64)>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        let input = rest_api::credential_input(body)?;
+        rest_api::update_credential(&state.app.pool, &tok, id, credential_id, input).await
+    }
+    .await;
+    match result {
+        Ok(()) => json_ok(StatusCode::OK, json!({ "ok": true })),
+        Err(e) => api_error(e),
+    }
+}
+
+/// The secret of one entry, for a token with the permission to read
+/// secrets. Each read is written to the activity log.
+async fn reveal_credential(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((id, credential_id)): Path<(i64, i64)>,
+) -> Response {
+    let result = async {
+        let tok = auth(&state.app, &headers).await?;
+        rest_api::reveal_credential(&state.app.pool, &tok, id, credential_id).await
+    }
+    .await;
+    match result {
+        Ok(secret) => json_ok(
+            StatusCode::OK,
+            json!({ "id": credential_id, "secret": secret.as_str() }),
+        ),
+        // Say which permission is missing, not that a role is.
+        Err(AppError::Forbidden) => {
+            let mut response = api_error(AppError::invalid(rest_api::MSG_TOKEN_SECRETS));
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            response
+        }
         Err(e) => api_error(e),
     }
 }

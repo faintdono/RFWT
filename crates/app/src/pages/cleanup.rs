@@ -61,7 +61,7 @@ pub fn CleanupPage() -> impl IntoView {
                 let can = e.role.can_contribute();
                 let present = list.iter().filter(|i| i.status == CleanupStatus::Present).count();
                 view! {
-                    <Title text=format!("Cleanup | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Cleanup | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Cleanup"</h1>

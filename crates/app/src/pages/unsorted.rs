@@ -107,7 +107,7 @@ pub fn UnsortedPage() -> impl IntoView {
                 let can = e.role.can_contribute();
                 let count = list.len();
                 view! {
-                    <Title text=format!("Unsorted | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Unsorted | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Unsorted"</h1>

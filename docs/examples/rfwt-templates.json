@@ -1,0 +1,137 @@
+{
+  "format": "rfwt-templates",
+  "version": 1,
+  "created_at": "2027-01-01T11:35:22Z",
+  "rfwt_version": "0.1.0",
+  "checklists": [
+    {
+      "name": "Active Directory",
+      "engagement_type": "Active Directory",
+      "items": [
+        { "ref": "AD-01", "category": "Enumeration", "title": "Domain enumeration as a standard user (users, groups, GPOs, trusts)" },
+        { "ref": "AD-02", "category": "Credentials", "title": "Password policy review and password spraying" },
+        { "ref": "AD-03", "category": "Credentials", "title": "Kerberoasting of service accounts" },
+        { "ref": "AD-04", "category": "Credentials", "title": "AS-REP roasting of accounts without preauthentication" },
+        { "ref": "AD-05", "category": "Network attacks", "title": "LLMNR and NBT-NS poisoning" },
+        { "ref": "AD-06", "category": "Network attacks", "title": "NTLM relay (SMB and LDAP signing, channel binding)" },
+        { "ref": "AD-07", "category": "Privilege escalation", "title": "ACL abuse paths to privileged groups" },
+        { "ref": "AD-08", "category": "Privilege escalation", "title": "Kerberos delegation (unconstrained, constrained, resource-based)" },
+        { "ref": "AD-09", "category": "Privilege escalation", "title": "AD CS certificate template and enrollment abuse" },
+        { "ref": "AD-10", "category": "Hardening", "title": "Local administrator password management (LAPS)" },
+        { "ref": "AD-11", "category": "Hardening", "title": "Membership of privileged groups" }
+      ]
+    },
+    {
+      "name": "Internal network",
+      "engagement_type": "Internal network",
+      "items": [
+        { "ref": "NET-01", "category": "Discovery", "title": "Host discovery and port scanning of in-scope ranges" },
+        { "ref": "NET-02", "category": "Discovery", "title": "Service and version enumeration" },
+        { "ref": "NET-03", "category": "Services", "title": "Default or weak credentials on exposed services" },
+        { "ref": "NET-04", "category": "Services", "title": "Cleartext management protocols (Telnet, FTP, SNMP v1 and v2c)" },
+        { "ref": "NET-05", "category": "Services", "title": "TLS configuration of exposed services" },
+        { "ref": "NET-06", "category": "Services", "title": "Missing security patches on exposed services" },
+        { "ref": "NET-07", "category": "Windows networking", "title": "SMB signing and anonymous or null sessions" },
+        { "ref": "NET-08", "category": "Segmentation", "title": "Segmentation between network zones" },
+        { "ref": "NET-09", "category": "Segmentation", "title": "Egress filtering from internal hosts" }
+      ]
+    },
+    {
+      "name": "OWASP API Security Top 10 (2023)",
+      "engagement_type": "API",
+      "items": [
+        { "ref": "API1:2023", "category": "Authorization", "title": "Broken object level authorization" },
+        { "ref": "API2:2023", "category": "Authentication", "title": "Broken authentication" },
+        { "ref": "API3:2023", "category": "Authorization", "title": "Broken object property level authorization" },
+        { "ref": "API4:2023", "category": "Availability", "title": "Unrestricted resource consumption" },
+        { "ref": "API5:2023", "category": "Authorization", "title": "Broken function level authorization" },
+        { "ref": "API6:2023", "category": "Business logic", "title": "Unrestricted access to sensitive business flows" },
+        { "ref": "API7:2023", "category": "Input validation", "title": "Server side request forgery" },
+        { "ref": "API8:2023", "category": "Configuration", "title": "Security misconfiguration" },
+        { "ref": "API9:2023", "category": "Inventory", "title": "Improper inventory management" },
+        { "ref": "API10:2023", "category": "Integrations", "title": "Unsafe consumption of APIs" }
+      ]
+    },
+    {
+      "name": "OWASP MASVS v2",
+      "engagement_type": "Mobile application",
+      "items": [
+        { "ref": "MASVS-STORAGE-1", "category": "Storage", "title": "The app securely stores sensitive data" },
+        { "ref": "MASVS-STORAGE-2", "category": "Storage", "title": "The app prevents leakage of sensitive data" },
+        { "ref": "MASVS-CRYPTO-1", "category": "Cryptography", "title": "The app employs current strong cryptography and uses it according to industry best practices" },
+        { "ref": "MASVS-CRYPTO-2", "category": "Cryptography", "title": "The app performs key management according to industry best practices" },
+        { "ref": "MASVS-AUTH-1", "category": "Authentication and authorization", "title": "The app uses secure authentication and authorization protocols and follows the relevant best practices" },
+        { "ref": "MASVS-AUTH-2", "category": "Authentication and authorization", "title": "The app performs local authentication securely according to the platform best practices" },
+        { "ref": "MASVS-AUTH-3", "category": "Authentication and authorization", "title": "The app secures sensitive operations with additional authentication" },
+        { "ref": "MASVS-NETWORK-1", "category": "Network communication", "title": "The app secures all network traffic according to the current best practices" },
+        { "ref": "MASVS-NETWORK-2", "category": "Network communication", "title": "The app performs identity pinning for all remote endpoints under the developer's control" },
+        { "ref": "MASVS-PLATFORM-1", "category": "Platform interaction", "title": "The app uses IPC mechanisms securely" },
+        { "ref": "MASVS-PLATFORM-2", "category": "Platform interaction", "title": "The app uses WebViews securely" },
+        { "ref": "MASVS-PLATFORM-3", "category": "Platform interaction", "title": "The app uses the user interface securely" },
+        { "ref": "MASVS-CODE-1", "category": "Code quality", "title": "The app requires an up-to-date platform version" },
+        { "ref": "MASVS-CODE-2", "category": "Code quality", "title": "The app has a mechanism for enforcing app updates" },
+        { "ref": "MASVS-CODE-3", "category": "Code quality", "title": "The app only uses software components without known vulnerabilities" },
+        { "ref": "MASVS-CODE-4", "category": "Code quality", "title": "The app validates and sanitizes all untrusted inputs" },
+        { "ref": "MASVS-RESILIENCE-1", "category": "Resilience", "title": "The app validates the integrity of the platform" },
+        { "ref": "MASVS-RESILIENCE-2", "category": "Resilience", "title": "The app implements anti-tampering mechanisms" },
+        { "ref": "MASVS-RESILIENCE-3", "category": "Resilience", "title": "The app implements anti-static analysis mechanisms" },
+        { "ref": "MASVS-RESILIENCE-4", "category": "Resilience", "title": "The app implements anti-dynamic analysis techniques" }
+      ]
+    },
+    {
+      "name": "OWASP WSTG",
+      "engagement_type": "Web application",
+      "items": [
+        { "ref": "WSTG-INFO-02", "category": "Information gathering", "title": "Fingerprint web server" },
+        { "ref": "WSTG-INFO-05", "category": "Information gathering", "title": "Review web page content for information leakage" },
+        { "ref": "WSTG-CONF-05", "category": "Configuration", "title": "Enumerate infrastructure and application admin interfaces" },
+        { "ref": "WSTG-ATHN-02", "category": "Authentication", "title": "Testing for default credentials" },
+        { "ref": "WSTG-ATHN-04", "category": "Authentication", "title": "Testing for bypassing authentication schema" },
+        { "ref": "WSTG-ATHZ-02", "category": "Authorization", "title": "Testing for bypassing authorization schema" },
+        { "ref": "WSTG-ATHZ-04", "category": "Authorization", "title": "Testing for insecure direct object references" },
+        { "ref": "WSTG-SESS-02", "category": "Session management", "title": "Testing for cookies attributes" },
+        { "ref": "WSTG-SESS-05", "category": "Session management", "title": "Testing for cross site request forgery" },
+        { "ref": "WSTG-INPV-01", "category": "Input validation", "title": "Testing for reflected cross site scripting" },
+        { "ref": "WSTG-INPV-02", "category": "Input validation", "title": "Testing for stored cross site scripting" },
+        { "ref": "WSTG-INPV-05", "category": "Input validation", "title": "Testing for SQL injection" }
+      ]
+    }
+  ],
+  "library": [
+    {
+      "title": "Insecure direct object reference",
+      "severity": "high",
+      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+      "description": "The application uses an identifier supplied by the client to look up an object, without checking that the signed-in user is allowed to access it. Changing the identifier returns or changes another user's data.",
+      "impact": "An authenticated user can read other users' records by changing an identifier in the request.",
+      "remediation": "Check ownership or permission on the server for every object access, based on the session, not on identifiers sent by the client. Prefer indirect references scoped to the user.",
+      "references": [
+        "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/04-Testing_for_Insecure_Direct_Object_References",
+        "https://cwe.mitre.org/data/definitions/639.html"
+      ]
+    },
+    {
+      "title": "Kerberoastable service account with a weak password",
+      "severity": "high",
+      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+      "description": "A service account with a service principal name (SPN) uses a password that could be cracked offline from a Kerberos service ticket that any domain user can request.",
+      "impact": "Any domain user can obtain the account's password and act with its privileges, which often include administrative access to servers.",
+      "remediation": "Use group managed service accounts, or long random passwords (25+ characters) for accounts with SPNs; enforce AES-only Kerberos encryption and remove unneeded SPNs.",
+      "references": [
+        "https://attack.mitre.org/techniques/T1558/003/"
+      ]
+    },
+    {
+      "title": "Reflected cross-site scripting",
+      "severity": "medium",
+      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+      "description": "User input is included in the response without context-appropriate encoding, so a crafted link runs script in the victim's browser in the context of the application.",
+      "impact": "An attacker who gets a user to open a crafted link can act as that user in the application, read data shown to them, or change what they see.",
+      "remediation": "Encode output for its context (HTML, attribute, JavaScript, URL), validate input on the server, and add a Content Security Policy that blocks inline script.",
+      "references": [
+        "https://owasp.org/www-community/attacks/xss/",
+        "https://cwe.mitre.org/data/definitions/79.html"
+      ]
+    }
+  ]
+}

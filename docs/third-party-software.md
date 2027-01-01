@@ -6,6 +6,8 @@ Generated from `Cargo.lock` with `cargo metadata --locked --all-features` at com
 
 Updated by hand on 2026-12-29: four crates added for compressing the embedded site files (`brotli` at build time, `brotli-decompressor` in the server, and their two allocator helper crates), and `x25519-dalek` for packages encrypted to the receiving RFWT's key. The counts below are from the original generation and do not include them.
 
+Updated by hand on 2027-01-01: `rustix` (`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`) added to ask the system how much disk space is free before a large package is received or unpacked, with `errno` (`MIT OR Apache-2.0`) and, on Linux only, `linux-raw-sys` (`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`); `libc` went from 0.2.191 to 0.2.192 with it. `futures-core`, already in the tree, is now also named by the server directly. Not in the counts below either.
+
 ## Summary
 
 - Third-party Rust crates (normal and build dependencies): **324**

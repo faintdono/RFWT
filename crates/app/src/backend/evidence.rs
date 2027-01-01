@@ -448,6 +448,36 @@ pub fn oplog_title(entry: &OplogEntry) -> String {
     title
 }
 
+/// Three columns for a piece of evidence `v`: the first finding it proves,
+/// then the first checklist item it proves and that item's checklist. They
+/// say where a link to the evidence goes; see [`place_href`].
+pub(super) const PLACE: &str = "(SELECT l.finding_id FROM evidence_links l
+        JOIN findings f ON f.id = l.finding_id
+      WHERE l.evidence_id = v.id AND f.engagement_id = v.engagement_id ORDER BY l.id LIMIT 1),
+    (SELECT i.id FROM evidence_links l JOIN checklist_items i ON i.id = l.checklist_item_id
+      WHERE l.evidence_id = v.id AND i.engagement_id = v.engagement_id ORDER BY l.id LIMIT 1),
+    (SELECT i.source FROM evidence_links l JOIN checklist_items i ON i.id = l.checklist_item_id
+      WHERE l.evidence_id = v.id AND i.engagement_id = v.engagement_id ORDER BY l.id LIMIT 1)";
+
+/// The page that shows a piece of evidence, from the columns of [`PLACE`]:
+/// the finding it proves, else the checklist item, else the Unsorted page.
+pub(super) fn place_href(
+    engagement_id: i64,
+    finding: Option<i64>,
+    item: Option<i64>,
+    list: Option<&str>,
+) -> String {
+    let base = format!("/engagements/{engagement_id}");
+    match (finding, item, list) {
+        (Some(finding), ..) => format!("{base}/findings/{finding}"),
+        (None, Some(item), Some(list)) => format!(
+            "{base}/checklist?list={}&item={item}",
+            super::search::encode(list)
+        ),
+        _ => format!("{base}/unsorted"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -298,6 +298,9 @@ pub async fn get(pool: &SqlitePool, engagement_id: i64) -> Result<Checks, AppErr
         } else {
             CheckList::default()
         },
+        // Filled by the server function, which knows where the files are.
+        old_copies: CheckList::default(),
+        unchecked_copies: 0,
     })
 }
 

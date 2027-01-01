@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use leptos::prelude::*;
 use leptos_meta::Title;
 
@@ -7,6 +9,7 @@ use super::{
     form_status,
     modal::Modal,
     ok_version,
+    template_bundle::{ExportBar, ExportTick, ImportTemplates},
 };
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{api::*, model::FindingTemplate};
@@ -18,10 +21,23 @@ pub fn LibraryPage() -> impl IntoView {
     let delete = ServerAction::<DeleteFindingTemplate>::new();
     let ok_save = ok_trigger(save);
     let ok_delete = ok_trigger(delete);
+    // The "Import bundle" dialog, how many imports it made, and the entries
+    // ticked for export.
+    let import_open = RwSignal::new(false);
+    let imported = RwSignal::new(0_usize);
+    let selected = RwSignal::new(BTreeSet::<i64>::new());
     let entries = Resource::new(
-        move || (ok_save.get(), ok_delete.get()),
+        move || (ok_save.get(), ok_delete.get(), imported.get()),
         |_| list_finding_templates(),
     );
+    // A deleted entry must not stay counted as selected.
+    Effect::new(move |prev: Option<usize>| {
+        let v = ok_delete.get();
+        if prev.is_some_and(|p| p != v) {
+            selected.set(BTreeSet::new());
+        }
+        v
+    });
     let editor_open = RwSignal::new(false);
     let editing = RwSignal::new(None::<FindingTemplate>);
     let editor_gen = RwSignal::new(0_usize);
@@ -88,6 +104,14 @@ pub fn LibraryPage() -> impl IntoView {
             <div class=PAGE_ACTIONS>
                 <button
                     type="button"
+                    class="btn"
+                    aria-haspopup="dialog"
+                    on:click=move |_| import_open.set(true)
+                >
+                    "Import bundle"
+                </button>
+                <button
+                    type="button"
                     class="btn primary"
                     aria-haspopup="dialog"
                     on:click=move |_| start_new()
@@ -107,7 +131,7 @@ pub fn LibraryPage() -> impl IntoView {
                         <div class="empty">
                             <h2>"The library is empty"</h2>
                             <p class="muted">
-                                "Add an entry now, or open a finding and choose Save to library."
+                                "Add an entry now, open a finding and choose Save to library, or import a bundle exported from another RFWT."
                             </p>
                             <button
                                 type="button"
@@ -121,6 +145,13 @@ pub fn LibraryPage() -> impl IntoView {
                     }
                         .into_any(),
                     Ok(list) => view! {
+                        <ExportBar
+                            form="export-library"
+                            kind="library"
+                            ids={list.iter().map(|t| t.id).collect::<Vec<i64>>()}
+                            selected=selected
+                            include_other="Include all checklists"
+                        />
                         <div class="table-wrap" tabindex="0" role="region" aria-label="Finding library">
                             <table class="data-table">
                                 <thead>
@@ -148,7 +179,14 @@ pub fn LibraryPage() -> impl IntoView {
                                                     <td class="mono num cell-cvss" data-label="Score">
                                                         {score_cell(&t.cvss_vector)}
                                                     </td>
-                                                    <th scope="row">{t.title.clone()}</th>
+                                                    <th scope="row">
+                                                        <ExportTick
+                                                            form="export-library"
+                                                            id=tid
+                                                            name=t.title.clone()
+                                                            selected=selected
+                                                        />
+                                                    </th>
                                                     <td class="row-actions">
                                                         <button
                                                             type="button"
@@ -189,6 +227,8 @@ pub fn LibraryPage() -> impl IntoView {
                 }
             })}
         </Transition>
+        // Outside the list, so reloading the list does not close it.
+        <ImportTemplates open=import_open imported=imported/>
         <Modal open=editor_open title=modal_title xl=true>
             {move || {
                 editor_open.get().then(|| {

@@ -9,6 +9,7 @@ mod capture;
 mod checklist;
 mod checks;
 mod cleanup;
+mod credentials;
 mod customization;
 mod engagement_menu;
 mod engagement_nav;
@@ -42,8 +43,11 @@ pub use cleanup::CleanupPage;
 mod scan;
 mod scope;
 mod search;
+mod server_log;
 pub use assets::AssetsPage;
 mod taxonomy;
+mod template_bundle;
+pub use credentials::CredentialsPage;
 pub use customization::CustomizationPage;
 pub use engagement_nav::{EngagementNav, provide_attention};
 pub use engagements::{EngagementsPage, OverviewPage};
@@ -58,6 +62,7 @@ pub use members::MembersPage;
 pub use oplog::OplogPage;
 pub use scope::ScopePage;
 pub use search::SearchPage;
+pub use server_log::ServerLogPage;
 pub use templates::ChecklistsPage;
 pub use timeline::TimelinePage;
 pub use unsorted::UnsortedPage;
@@ -72,6 +77,20 @@ use crate::{
         CurrentUser, EngagementStatus, ItemStatus, MSG_NOT_FOUND, MSG_UNAUTHORIZED, Role, Severity,
     },
 };
+
+/// Text that a person typed, for a page's `<Title>`. leptos_meta writes the
+/// title into the page the server renders as it is, so a title holding
+/// `</title>` would end the element and the rest would be markup. On the
+/// server `&` and `<` are written as character references, which a browser
+/// reads back as the same text; in the browser the title is set as text and
+/// needs nothing.
+pub fn title_text(text: String) -> String {
+    if cfg!(feature = "ssr") {
+        text.replace('&', "&amp;").replace('<', "&lt;")
+    } else {
+        text
+    }
+}
 
 /// The user-facing message inside a server function error.
 pub fn err_text(e: &ServerFnError) -> String {

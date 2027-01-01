@@ -7,7 +7,7 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use super::scan::ImportScan;
 use super::{
     ConfirmDelete, Loading, SeverityStrip, SeverityTag, action_error, error_view, form_status,
-    modal::Modal, ok_version, use_engagement, use_id, with_id,
+    modal::Modal, ok_version, title_text, use_engagement, use_id, with_id,
 };
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::finding_preview_api::{FindingPreview, get_finding_preview};
@@ -755,7 +755,7 @@ pub fn FindingsPage() -> impl IntoView {
                     assignments.with_value(|a| a.retain(list, &assignee_filter.get()))
                 });
                 view! {
-                    <Title text=format!("Findings | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Findings | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Findings"</h1>
@@ -2907,7 +2907,7 @@ pub fn FindingPage() -> impl IntoView {
                     (None, _) => "Not linked".to_owned(),
                 };
                 view! {
-                    <Title text=format!("{} | RFWT", f.title)/>
+                    <Title text=title_text(format!("{} | RFWT", f.title))/>
                     <nav class="mb-2 text-base" aria-label="Breadcrumb">
                         <a
                             class="inline-block py-1 text-ink-muted pointer-coarse:inline-flex pointer-coarse:min-h-[44px] pointer-coarse:items-center [&:hover]:text-ink"

@@ -41,6 +41,7 @@ fn category(action: &str) -> &'static str {
         "scope" => "Scope",
         "asset" => "Asset",
         "infrastructure" => "Infrastructure",
+        "credential" => "Credentials",
         "import" => "Import",
         _ => "Other",
     }
@@ -156,7 +157,7 @@ pub fn ActivityPage() -> impl IntoView {
                 let path = format!("/engagements/{eid}/activity");
                 let clear_href = path.clone();
                 view! {
-                    <Title text=format!("Activity | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Activity | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Activity"</h1>
@@ -297,72 +298,7 @@ pub fn ActivityPage() -> impl IntoView {
                                             }
                                                 .into_any();
                                         }
-                                        // Group by UTC day (the first 10 characters of an ISO timestamp).
-                                        let mut days: Vec<(String, Vec<ActivityEntry>)> = Vec::new();
-                                        for entry in shown {
-                                            let day = entry.at.get(..10).unwrap_or_default().to_owned();
-                                            match days.last_mut() {
-                                                Some((d, list)) if *d == day => list.push(entry),
-                                                _ => days.push((day, vec![entry])),
-                                            }
-                                        }
-                                        days.into_iter()
-                                            .enumerate()
-                                            .map(|(n, (day, entries))| {
-                                                // With a date filter off, a day can come back after another
-                                                // (entries are in the order they were recorded), so the id
-                                                // of its heading carries its position too.
-                                                let heading = format!("activity-day-{n}-{day}");
-                                                view! {
-                                                    <section class="mb-6" aria-labelledby=heading.clone()>
-                                                        <h2 class="mono mb-2 text-md font-medium text-ink-muted tabular-nums" id=heading.clone()>
-                                                            {day.clone()}
-                                                            <span class="sr-only">" UTC"</span>
-                                                        </h2>
-                                                        <ol class="plain rounded-base border border-rule bg-panel">
-                                                            {entries
-                                                                .into_iter()
-                                                                .map(|e| {
-                                                                    let time = e.at.get(11..19).unwrap_or_default().to_owned();
-                                                                    // Lines after the first are the kept record of a removed item.
-                                                                    let (sentence, record) = match e.summary.split_once('\n') {
-                                                                        Some((s, r)) => (s.to_owned(), Some(r.to_owned())),
-                                                                        None => (e.summary, None),
-                                                                    };
-                                                                    view! {
-                                                                        // Time, category and sentence in one row with a rule between rows.
-                                                                        // On narrow screens the sentence goes under the other two.
-                                                                        <li class="grid min-h-(--row-h) grid-cols-[4.5rem_7.5rem_minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-4 py-2 not-first:border-t not-first:border-t-rule max-md:grid-cols-[auto_auto] max-md:[justify-content:start] max-md:gap-x-3 max-md:gap-y-2 max-md:px-3">
-                                                                            <time class="mono muted text-sm tabular-nums" datetime=e.at.clone()>{time}</time>
-                                                                            <span class="chip neutral [justify-self:start] whitespace-nowrap" data-kind=category(&e.action)>
-                                                                                {category(&e.action)}
-                                                                            </span>
-                                                                            <p class="flex max-w-[80ch] min-w-0 items-center gap-2 wrap-anywhere max-md:col-span-full [&_.avatar]:flex-none">
-                                                                                <Avatar name=e.actor.clone()/>
-                                                                                <span>
-                                                                                    <strong class="font-semibold">{e.actor}</strong>
-                                                                                    " "
-                                                                                    {sentence}
-                                                                                </span>
-                                                                            </p>
-                                                                            {record.map(|r| {
-                                                                                view! {
-                                                                                    <details class="oplog-output col-3 min-w-0 max-md:col-span-full">
-                                                                                        <summary>"Removed entry"</summary>
-                                                                                        <pre class="code">{r}</pre>
-                                                                                    </details>
-                                                                                }
-                                                                            })}
-                                                                        </li>
-                                                                    }
-                                                                })
-                                                                .collect_view()}
-                                                        </ol>
-                                                    </section>
-                                                }
-                                            })
-                                            .collect_view()
-                                            .into_any()
+                                        entry_days(shown, category)
                                     }}
                                     {move || load_error.get().map(|e| view! { <p class="form-error" role="alert">{e}</p> })}
                                     <Show when=move || more.get()>
@@ -386,6 +322,81 @@ pub fn ActivityPage() -> impl IntoView {
             })}
         </Suspense>
     }
+}
+
+/// Entries as a list per UTC day, in the order given: time, category and
+/// sentence in one row. The server log page shows its entries with this too,
+/// with its own `category`.
+pub(super) fn entry_days(
+    entries: Vec<ActivityEntry>,
+    category: fn(&str) -> &'static str,
+) -> AnyView {
+    // Group by UTC day (the first 10 characters of an ISO timestamp).
+    let mut days: Vec<(String, Vec<ActivityEntry>)> = Vec::new();
+    for entry in entries {
+        let day = entry.at.get(..10).unwrap_or_default().to_owned();
+        match days.last_mut() {
+            Some((d, list)) if *d == day => list.push(entry),
+            _ => days.push((day, vec![entry])),
+        }
+    }
+    days.into_iter()
+        .enumerate()
+        .map(|(n, (day, entries))| {
+            // With a date filter off, a day can come back after another
+            // (entries are in the order they were recorded), so the id
+            // of its heading carries its position too.
+            let heading = format!("activity-day-{n}-{day}");
+            view! {
+                <section class="mb-6" aria-labelledby=heading.clone()>
+                    <h2 class="mono mb-2 text-md font-medium text-ink-muted tabular-nums" id=heading.clone()>
+                        {day.clone()}
+                        <span class="sr-only">" UTC"</span>
+                    </h2>
+                    <ol class="plain rounded-base border border-rule bg-panel">
+                        {entries
+                            .into_iter()
+                            .map(|e| {
+                                let time = e.at.get(11..19).unwrap_or_default().to_owned();
+                                // Lines after the first are the kept record of a removed item.
+                                let (sentence, record) = match e.summary.split_once('\n') {
+                                    Some((s, r)) => (s.to_owned(), Some(r.to_owned())),
+                                    None => (e.summary, None),
+                                };
+                                view! {
+                                    // Time, category and sentence in one row with a rule between rows.
+                                    // On narrow screens the sentence goes under the other two.
+                                    <li class="grid min-h-(--row-h) grid-cols-[4.5rem_7.5rem_minmax(0,1fr)] items-center gap-x-4 gap-y-1 px-4 py-2 not-first:border-t not-first:border-t-rule max-md:grid-cols-[auto_auto] max-md:[justify-content:start] max-md:gap-x-3 max-md:gap-y-2 max-md:px-3">
+                                        <time class="mono muted text-sm tabular-nums" datetime=e.at.clone()>{time}</time>
+                                        <span class="chip neutral [justify-self:start] whitespace-nowrap" data-kind=category(&e.action)>
+                                            {category(&e.action)}
+                                        </span>
+                                        <p class="flex max-w-[80ch] min-w-0 items-center gap-2 wrap-anywhere max-md:col-span-full [&_.avatar]:flex-none">
+                                            <Avatar name=e.actor.clone()/>
+                                            <span>
+                                                <strong class="font-semibold">{e.actor}</strong>
+                                                " "
+                                                {sentence}
+                                            </span>
+                                        </p>
+                                        {record.map(|r| {
+                                            view! {
+                                                <details class="oplog-output col-3 min-w-0 max-md:col-span-full">
+                                                    <summary>"Removed entry"</summary>
+                                                    <pre class="code">{r}</pre>
+                                                </details>
+                                            }
+                                        })}
+                                    </li>
+                                }
+                            })
+                            .collect_view()}
+                    </ol>
+                </section>
+            }
+        })
+        .collect_view()
+        .into_any()
 }
 
 /// Deleted findings and evidence, for PMs. Absent when there is nothing to restore.

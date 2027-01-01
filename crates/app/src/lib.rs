@@ -9,6 +9,7 @@ pub mod attention_api;
 pub mod backend;
 pub mod capture_api;
 pub mod checks_api;
+pub mod credentials_api;
 pub mod cvss;
 pub mod finding_preview_api;
 pub mod infrastructure_api;
@@ -19,8 +20,10 @@ pub mod preview_api;
 pub mod redact;
 pub mod redaction_api;
 pub mod scope_api;
+pub mod server_log_api;
 pub mod taxonomy_api;
 pub mod taxonomy_data;
+pub mod templates_api;
 pub mod timeline_api;
 pub mod today_api;
 pub mod views_api;
@@ -40,7 +43,7 @@ use pages::{
     AccountPage, ActivityPage, AdminLayout, ApiPage, ChecklistPage, ChecklistsPage, CleanupPage,
     CustomizationPage, EngagementLayout, EngagementsPage, FindingPage, FindingsPage, GroupsPage,
     LibraryPage, LoginPage, MembersPage, NotFound, OplogPage, OverviewPage, SearchPage,
-    SidebarUser, UsersPage, WORDMARK,
+    ServerLogPage, SidebarUser, UsersPage, WORDMARK,
 };
 
 // Layout of the workspace, as Tailwind utilities.
@@ -148,6 +151,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("scope") view=pages::ScopePage/>
                         <Route path=path!("assets") view=pages::AssetsPage/>
                         <Route path=path!("infrastructure") view=pages::InfrastructurePage/>
+                        <Route path=path!("credentials") view=pages::CredentialsPage/>
                         <Route path=path!("activity") view=ActivityPage/>
                         <Route path=path!("export") view=pages::ExportPage/>
                         <Route path=path!("checks") view=pages::ChecksPage/>
@@ -161,6 +165,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("library") view=LibraryPage/>
                         <Route path=path!("api") view=ApiPage/>
                         <Route path=path!("customization") view=CustomizationPage/>
+                        <Route path=path!("activity") view=ServerLogPage/>
                     </ParentRoute>
                     <Route path=path!("ai-access") view=|| view! { <Redirect path="/admin/api"/> }/>
                     <Route path=path!("account") view=AccountPage/>
@@ -314,6 +319,7 @@ fn Sidebar(user: CurrentUser) -> impl IntoView {
                                 <A href="/admin/library" attr:class=NAV_LINK>"Finding library"</A>
                                 <A href="/admin/api" attr:class=NAV_LINK>"API"</A>
                                 <A href="/admin/customization" attr:class=NAV_LINK>"Customization"</A>
+                                <A href="/admin/activity" attr:class=NAV_LINK>"Activity"</A>
                             </details>
                         }
                     })}

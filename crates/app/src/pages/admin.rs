@@ -42,6 +42,7 @@ pub fn UsersPage() -> impl IntoView {
         move || (refresh.get(), reset_mfa.version().get()),
         |_| list_users(),
     );
+    let sealing = Resource::new(|| (), |()| secrets_state());
     // The dialog lives outside the list's Transition, so a failed create keeps
     // the form and its error; a successful one closes and clears it.
     let new_open = RwSignal::new(false);
@@ -75,6 +76,12 @@ pub fn UsersPage() -> impl IntoView {
                         let total = users.len();
                         let admins = users.iter().filter(|u| u.is_admin).count();
                         let disabled = users.iter().filter(|u| u.disabled).count();
+                        // Accounts whose recovery codes are the short ones.
+                        let old_codes: Vec<String> = users
+                            .iter()
+                            .filter(|u| u.old_recovery_codes > 0)
+                            .map(|u| format!("{} ({})", u.display_name, u.username))
+                            .collect();
                         view! {
                             <header class=PAGE_HEADER>
                                 <div class=PAGE_TITLE>
@@ -111,6 +118,19 @@ pub fn UsersPage() -> impl IntoView {
                                 })
                             }}
                             {form_status(enable.value(), None)}
+                            {(!old_codes.is_empty()).then(|| view! {
+                                <div class="form-error" role="note">
+                                    <p class="m-0">
+                                        <span class="num">{old_codes.len()}</span>
+                                        {if old_codes.len() == 1 { " account still has" } else { " accounts still have" }}
+                                        " recovery codes for two-step sign-in made by an older version of RFWT: "
+                                        {old_codes.join(", ")}
+                                        ". Those codes are too short: someone with a copy of the database could work them out and use one in place of the authenticator. "
+                                        "Each person gets new ones by turning two-step sign-in off and on again on their Account page, which tells them so. "
+                                        "\"Reset two-step\" on the row also removes the old codes; the person then sets two-step sign-in up again."
+                                    </p>
+                                </div>
+                            })}
                             <div class="table-wrap" tabindex="0" role="region" aria-label="Users">
                                 <table class="data-table">
                                     <thead>
@@ -156,6 +176,7 @@ pub fn UsersPage() -> impl IntoView {
                                                         </td>
                                                         <td data-label="Status">
                                                             {u.mfa.then(|| view! { <span class=TAG_MARKED data-account="admin">"Two-step"</span> })}
+                                                            {(u.old_recovery_codes > 0).then(|| view! { <span class="chip warn">"Old recovery codes"</span> })}
                                                             {if u.disabled {
                                                                 view! { <span class=TAG_OFF data-account="disabled">"Disabled"</span> }.into_any()
                                                             } else {
@@ -248,6 +269,12 @@ pub fn UsersPage() -> impl IntoView {
                 }
             })}
         </Transition>
+        // Two-step sign-in secrets, this RFWT's key and handoff secrets.
+        <Suspense>
+            {move || Suspend::new(async move {
+                sealing.await.ok().map(|state| view! { <p class="muted text-md">{state}</p> })
+            })}
+        </Suspense>
         <Modal open=new_open title="New user" wide=true>
             <p class="muted">
                 "Engagement roles are set per engagement by its PM. Administrators can also create users and engagements."

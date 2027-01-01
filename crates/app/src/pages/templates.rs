@@ -1,11 +1,18 @@
-//! Administrators' checklist templates: list, build on the page, import CSV, export.
+//! Administrators' checklist templates: list, build on the page, import CSV, export,
+//! and bundles of checklists to carry to another RFWT (`template_bundle`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use leptos::{html, prelude::*};
 use leptos_meta::Title;
 
-use super::{ConfirmDelete, Loading, action_error, err_text, error_view, ok_version};
+use super::{
+    ConfirmDelete, Loading, action_error, err_text, error_view, ok_version,
+    template_bundle::{ExportBar, ExportTick, ImportTemplates},
+};
 use super::{PAGE_ACTIONS, PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
     api::*,
@@ -70,11 +77,16 @@ pub fn ChecklistsPage() -> impl IntoView {
     let save = ServerAction::<SaveChecklistTemplate>::new();
     let delete = ServerAction::<DeleteChecklistTemplate>::new();
     let refresh = RwSignal::new(0usize);
+    // The "Import bundle" dialog, and the checklists ticked for export.
+    let import_open = RwSignal::new(false);
+    let selected = RwSignal::new(BTreeSet::<i64>::new());
     let (s_ok, d_ok) = (ok_version(save), ok_version(delete));
     Effect::new(move |prev: Option<(usize, usize)>| {
         let cur = (s_ok.get(), d_ok.get());
         if prev.is_some_and(|p| cur.0 > p.0 || cur.1 > p.1) {
             refresh.update(|n| *n += 1);
+            // A deleted checklist must not stay counted as selected.
+            selected.set(BTreeSet::new());
         }
         cur
     });
@@ -168,6 +180,14 @@ pub fn ChecklistsPage() -> impl IntoView {
                                             <div class=PAGE_ACTIONS>
                                                 <button
                                                     type="button"
+                                                    class="btn"
+                                                    aria-haspopup="dialog"
+                                                    on:click=move |_| import_open.set(true)
+                                                >
+                                                    "Import bundle"
+                                                </button>
+                                                <button
+                                                    type="button"
                                                     class="btn primary"
                                                     on:click=move |_| start_new()
                                                 >
@@ -182,7 +202,7 @@ pub fn ChecklistsPage() -> impl IntoView {
                                         <div class="empty">
                                             <h2>"No checklists yet"</h2>
                                             <p class="muted">
-                                                "Create a checklist in the builder, or import a CSV with ref, category and title columns."
+                                                "Create a checklist in the builder, import a CSV with ref, category and title columns, or import a bundle exported from another RFWT."
                                             </p>
                                             <button
                                                 type="button"
@@ -198,6 +218,7 @@ pub fn ChecklistsPage() -> impl IntoView {
                                 Ok(list) => {
                                     let list_total = list.len();
                                     let items_total: i64 = list.iter().map(|t| t.item_count).sum();
+                                    let ids: Vec<i64> = list.iter().map(|t| t.id).collect();
                                     view! {
                                         <header class=PAGE_HEADER>
                                             <div class=PAGE_TITLE>
@@ -212,6 +233,14 @@ pub fn ChecklistsPage() -> impl IntoView {
                                             <div class=PAGE_ACTIONS>
                                                 <button
                                                     type="button"
+                                                    class="btn"
+                                                    aria-haspopup="dialog"
+                                                    on:click=move |_| import_open.set(true)
+                                                >
+                                                    "Import bundle"
+                                                </button>
+                                                <button
+                                                    type="button"
                                                     class="btn primary"
                                                     on:click=move |_| start_new()
                                                 >
@@ -223,6 +252,13 @@ pub fn ChecklistsPage() -> impl IntoView {
                                             "Templates you pick when creating an engagement. An engagement keeps its own copy, so edits here only affect new engagements."
                                         </p>
                                         {move || show_save_ok.get().then(|| view! { <p class="form-ok" role="status">"Checklist saved."</p> })}
+                                        <ExportBar
+                                            form="export-checklists"
+                                            kind="checklists"
+                                            ids=ids
+                                            selected=selected
+                                            include_other="Include the finding library"
+                                        />
                                         <div class="table-wrap" tabindex="0" role="region" aria-label="Checklists">
                                             <table class="data-table">
                                                 <thead>
@@ -242,7 +278,14 @@ pub fn ChecklistsPage() -> impl IntoView {
                                                             let delete_label = format!("Delete {}", t.name);
                                                             view! {
                                                                 <tr>
-                                                                    <th scope="row" class="font-medium">{t.name.clone()}</th>
+                                                                    <th scope="row" class="font-medium">
+                                                                        <ExportTick
+                                                                            form="export-checklists"
+                                                                            id=tid
+                                                                            name=t.name.clone()
+                                                                            selected=selected
+                                                                        />
+                                                                    </th>
                                                                     <td data-label="Type">{t.engagement_type.clone()}</td>
                                                                     <td class="mono num" data-label="Items">{t.item_count}</td>
                                                                     <td class="row-actions">
@@ -312,6 +355,8 @@ pub fn ChecklistsPage() -> impl IntoView {
                 on_cancel=Callback::new(move |_| close_builder())
             />
         </Show>
+        // Outside the list, so reloading the list does not close it.
+        <ImportTemplates open=import_open imported=refresh/>
     }
 }
 

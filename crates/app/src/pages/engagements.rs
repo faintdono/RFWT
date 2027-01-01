@@ -1349,7 +1349,7 @@ pub fn OverviewPage() -> impl IntoView {
                         None
                     };
                     view! {
-                        <Title text=format!("{} | RFWT", e.name)/>
+                        <Title text=crate::pages::title_text(format!("{} | RFWT", e.name))/>
                         <header class=PAGE_HEADER>
                             <div class=PAGE_TITLE>
                                 <h1>"Overview"</h1>

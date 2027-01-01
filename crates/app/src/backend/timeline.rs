@@ -630,7 +630,19 @@ impl ActivityFilter {
     /// `show` is a label of [`ACTIVITY_KINDS`]; an unknown one shows all, as
     /// the page itself does with an unknown value in the address.
     pub fn parse(show: &str, person: &str, from: &str, to: &str) -> Result<Self, AppError> {
-        let prefixes = ACTIVITY_KINDS
+        Self::parse_kinds(&ACTIVITY_KINDS, show, person, from, to)
+    }
+
+    /// [`Self::parse`] for another log's kinds (label, action prefixes): the
+    /// server log has its own.
+    pub fn parse_kinds(
+        kinds: &'static [(&'static str, &'static [&'static str])],
+        show: &str,
+        person: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Self, AppError> {
+        let prefixes = kinds
             .iter()
             .find(|(label, _)| *label == show.trim())
             .map(|(_, prefixes)| *prefixes)
@@ -641,6 +653,50 @@ impl ActivityFilter {
             from: day_start(from)?,
             to: day_end(to)?,
         })
+    }
+
+    /// Adds this filter and the paging to a query that already has a `WHERE`
+    /// condition, and reads the entries: newest first, `before` an entry id.
+    pub async fn entries(
+        &self,
+        mut q: QueryBuilder<Sqlite>,
+        pool: &SqlitePool,
+        before: Option<i64>,
+        rows: i64,
+    ) -> Result<Vec<ActivityEntry>, AppError> {
+        q.push(" AND id < ").push_bind(before.unwrap_or(i64::MAX));
+        if !self.prefixes.is_empty() {
+            q.push(" AND (");
+            for (i, prefix) in self.prefixes.iter().enumerate() {
+                if i > 0 {
+                    q.push(" OR ");
+                }
+                q.push("action LIKE ").push_bind(format!("{prefix}%"));
+            }
+            q.push(")");
+        }
+        if !self.person.is_empty() {
+            q.push(" AND actor = ").push_bind(self.person.clone());
+        }
+        if let Some(from) = &self.from {
+            q.push(" AND at >= ").push_bind(from.clone());
+        }
+        if let Some(to) = &self.to {
+            q.push(" AND at <= ").push_bind(to.clone());
+        }
+        q.push(" ORDER BY id DESC LIMIT ").push_bind(rows);
+        let rows: Vec<(i64, String, String, String, String)> =
+            q.build_query_as().fetch_all(pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, at, actor, action, summary)| ActivityEntry {
+                id,
+                at,
+                actor,
+                action,
+                summary,
+            })
+            .collect())
     }
 }
 
@@ -656,41 +712,8 @@ pub async fn activity(
     let mut q = QueryBuilder::<Sqlite>::new(
         "SELECT id, at, actor, action, summary FROM activity WHERE engagement_id = ",
     );
-    q.push_bind(engagement_id)
-        .push(" AND id < ")
-        .push_bind(before.unwrap_or(i64::MAX));
-    if !filter.prefixes.is_empty() {
-        q.push(" AND (");
-        for (i, prefix) in filter.prefixes.iter().enumerate() {
-            if i > 0 {
-                q.push(" OR ");
-            }
-            q.push("action LIKE ").push_bind(format!("{prefix}%"));
-        }
-        q.push(")");
-    }
-    if !filter.person.is_empty() {
-        q.push(" AND actor = ").push_bind(filter.person.clone());
-    }
-    if let Some(from) = &filter.from {
-        q.push(" AND at >= ").push_bind(from.clone());
-    }
-    if let Some(to) = &filter.to {
-        q.push(" AND at <= ").push_bind(to.clone());
-    }
-    q.push(" ORDER BY id DESC LIMIT ").push_bind(rows);
-    let rows: Vec<(i64, String, String, String, String)> =
-        q.build_query_as().fetch_all(pool).await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, at, actor, action, summary)| ActivityEntry {
-            id,
-            at,
-            actor,
-            action,
-            summary,
-        })
-        .collect())
+    q.push_bind(engagement_id);
+    filter.entries(q, pool, before, rows).await
 }
 
 /// Everyone named in the activity log of the engagement.

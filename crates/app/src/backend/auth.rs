@@ -13,7 +13,7 @@ use http::HeaderMap;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
-use super::{AppError, AppState, hex, state};
+use super::{AppError, AppState, hex, server_log, state};
 use crate::model::{CurrentUser, Role};
 
 pub const SESSION_COOKIE: &str = "rfwt_session";
@@ -354,7 +354,21 @@ pub async fn activate_local_account(
     .execute(pool)
     .await?;
     if done.rows_affected() == 1 {
-        Ok(())
+        // Done on the first-run page or the command line, before anyone can
+        // be signed in.
+        server_log::record_account(
+            pool,
+            server_log::Actor::Rfwt,
+            "account.password_set",
+            user_id,
+            |who| {
+                format!(
+                    "Set the first password of the account {who}, which a handoff file created, \
+                     and enabled it"
+                )
+            },
+        )
+        .await
     } else {
         Err(AppError::invalid("That account already has a password."))
     }
@@ -394,6 +408,15 @@ pub async fn bootstrap_admin(
     .bind(&username)
     .bind(hash)
     .execute(pool)
+    .await?;
+    // From the settings, the first-run page or the command line: nobody is
+    // signed in yet.
+    server_log::record(
+        pool,
+        server_log::Actor::Rfwt,
+        "account.created",
+        format!("Created the first account, {username}, an administrator"),
+    )
     .await?;
     Ok(true)
 }

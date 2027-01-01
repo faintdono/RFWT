@@ -81,7 +81,7 @@ pub fn HandoffPage() -> impl IntoView {
                         .into_any()
                 };
                 view! {
-                    <Title text=format!("Handoff | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Handoff | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Handoff"</h1>
@@ -153,7 +153,18 @@ fn import_message(code: &str) -> Option<Result<&'static str, &'static str>> {
         "invalid" => Err(
             "This file opened, but its contents are not what RFWT expects, so nothing was imported. Ask the sender to make the file again with the same or a newer RFWT release.",
         ),
-        "too-large" => Err("The file is too large to import here."),
+        "too-large" => Err(
+            "The file is larger than the largest package this RFWT takes. Whoever runs this RFWT can raise the limit (RFWT_MAX_PACKAGE_GB). Nothing was imported.",
+        ),
+        "disk-full" => Err(
+            "There is not enough free disk space on this RFWT for that package. Nothing was imported. Free some space, or ask whoever runs this RFWT to, then try again.",
+        ),
+        "busy" => Err(
+            "Another package is being imported into this engagement right now. Wait until it is done, then try again.",
+        ),
+        "upload" => Err(
+            "The upload broke off before the whole file arrived. Nothing was imported. Try again.",
+        ),
         "no-file" => Err("Choose a package file."),
         "error" => Err(
             "The file could not be imported, and nothing was changed. Try again. If it fails again, ask the sender for a new file with Include every file ticked.",

@@ -6,7 +6,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
-use super::{AppError, hex};
+use super::{AppError, hex, seal};
 use crate::model::TotpEnrollment;
 
 const STEP_SECS: i64 = 30;
@@ -89,6 +89,19 @@ pub async fn recovery_left(pool: &SqlitePool, user_id: i64) -> Result<i64, AppEr
     Ok(n)
 }
 
+/// How many of the person's recovery codes are old ones: 40 bits, made
+/// before the codes became 80 bits. Only a hash of a code is stored, so this
+/// is not read from the code: [`confirm`] marks each code it makes, and a
+/// code without the mark was made before it did.
+pub async fn old_recovery_codes(pool: &SqlitePool, user_id: i64) -> Result<i64, AppError> {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM recovery_codes WHERE user_id = ? AND strong = 0")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(n)
+}
+
 /// A new secret to add to an authenticator app. Nothing changes until
 /// [`confirm`] sees a code made from it.
 pub async fn start(
@@ -100,11 +113,14 @@ pub async fn start(
         return Err(AppError::invalid("Two-step sign-in is already on."));
     }
     let secret = random::<20>()?;
+    let mut conn = pool.acquire().await?;
+    let stored = seal::seal(&mut conn, seal::TOTP_PENDING.row(user_id), &secret).await?;
     sqlx::query("UPDATE users SET totp_pending = ? WHERE id = ?")
-        .bind(secret.as_slice())
+        .bind(stored)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
+    drop(conn);
     let secret = base32(&secret);
     // Usernames are limited to characters that need no escaping in a URI.
     let uri = format!("otpauth://totp/RFWT:{username}?secret={secret}&issuer=RFWT");
@@ -133,17 +149,28 @@ pub async fn confirm(pool: &SqlitePool, user_id: i64, code: &str) -> Result<Vec<
             .fetch_one(pool)
             .await?;
     let pending = pending.ok_or_else(|| AppError::invalid("Start the setup again."))?;
+    let pending = seal::open(seal::TOTP_PENDING.row(user_id), &pending)?;
     let step = matching_step(&pending, &tidy(code), now()).ok_or_else(|| {
         AppError::invalid("That code does not match. Check the clock on both devices.")
     })?;
+    // 80 random bits each. They are stored as plain SHA-256, so a code must be
+    // too long to find by trying every value against a copy of the database:
+    // the 40 bits used at first could be found in minutes and then stand in
+    // for the authenticator. Codes made before this stay short until the
+    // person sets two-step sign-in up again; each code made here is marked
+    // `strong`, so the ones from before can be told apart and their owner
+    // told. Shown in groups; `tidy` drops the hyphens.
     let codes = (0..RECOVERY_CODES)
-        .map(|_| Ok(hex(&random::<5>()?)))
+        .map(|_| Ok(hex(&random::<10>()?)))
         .collect::<Result<Vec<_>, AppError>>()?;
     let mut tx = pool.begin().await?;
+    // The confirmed secret is another column, so it is sealed again for it.
+    let secret = seal::seal(&mut tx, seal::TOTP_SECRET.row(user_id), &pending).await?;
     sqlx::query(
-        "UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = ?
+        "UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_last_step = ?
          WHERE id = ?",
     )
+    .bind(secret)
     .bind(step)
     .bind(user_id)
     .execute(&mut *tx)
@@ -153,7 +180,7 @@ pub async fn confirm(pool: &SqlitePool, user_id: i64, code: &str) -> Result<Vec<
         .execute(&mut *tx)
         .await?;
     for c in &codes {
-        sqlx::query("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)")
+        sqlx::query("INSERT INTO recovery_codes (user_id, code_hash, strong) VALUES (?, ?, 1)")
             .bind(user_id)
             .bind(Sha256::digest(c.as_bytes()).to_vec())
             .execute(&mut *tx)
@@ -162,7 +189,7 @@ pub async fn confirm(pool: &SqlitePool, user_id: i64, code: &str) -> Result<Vec<
     tx.commit().await?;
     Ok(codes
         .iter()
-        .map(|c| format!("{}-{}", &c[..5], &c[5..]))
+        .map(|c| format!("{}-{}-{}-{}", &c[..5], &c[5..10], &c[10..15], &c[15..]))
         .collect())
 }
 
@@ -177,6 +204,7 @@ pub async fn check(pool: &SqlitePool, user_id: i64, code: &str) -> Result<bool, 
     let Some(secret) = secret else {
         return Ok(true);
     };
+    let secret = seal::open(seal::TOTP_SECRET.row(user_id), &secret)?;
     let code = tidy(code);
     if let Some(step) = matching_step(&secret, &code, now()) {
         let used = sqlx::query(
@@ -212,6 +240,12 @@ pub async fn disable(pool: &SqlitePool, user_id: i64) -> Result<(), AppError> {
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// The code an authenticator app shows `steps_ahead` time steps from now.
+#[cfg(test)]
+pub(crate) fn code_for_tests(secret: &[u8], steps_ahead: i64) -> String {
+    code_at(secret, now() / STEP_SECS + steps_ahead)
 }
 
 #[cfg(test)]
@@ -265,7 +299,75 @@ mod tests {
         assert!(check(&pool, 1, &recovery[0].to_uppercase()).await.unwrap());
         assert!(!check(&pool, 1, &recovery[0]).await.unwrap());
         assert_eq!(recovery_left(&pool, 1).await.unwrap(), 9);
+        // 80 bits, in groups; typed with or without the hyphens.
+        assert_eq!(recovery[1].len(), 23);
+        assert_eq!(tidy(&recovery[1]).len(), 20);
+        assert!(check(&pool, 1, &tidy(&recovery[1])).await.unwrap());
+        assert_eq!(recovery_left(&pool, 1).await.unwrap(), 8);
         disable(&pool, 1).await.unwrap();
         assert!(check(&pool, 1, "").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn recovery_codes_from_before_are_told_apart_from_new_ones() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for name in ["a", "b"] {
+            sqlx::query(
+                "INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, 'x')",
+            )
+            .bind(name)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let turn_on = async |user: i64| {
+            start(&pool, user, "a").await.unwrap();
+            let (secret,): (Vec<u8>,) =
+                sqlx::query_as("SELECT totp_pending FROM users WHERE id = ?")
+                    .bind(user)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            confirm(&pool, user, &code_at(&secret, now() / STEP_SECS))
+                .await
+                .unwrap()
+        };
+        assert_eq!(old_recovery_codes(&pool, 1).await.unwrap(), 0, "off");
+        // Codes made now are marked, so none of them counts as old.
+        turn_on(1).await;
+        assert_eq!(
+            recovery_left(&pool, 1).await.unwrap(),
+            RECOVERY_CODES as i64
+        );
+        assert_eq!(old_recovery_codes(&pool, 1).await.unwrap(), 0);
+        // Codes as the version before stored them: a hash and nothing else.
+        turn_on(2).await;
+        sqlx::query("DELETE FROM recovery_codes WHERE user_id = 2")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for code in ["0123456789", "abcdef0123", "00000fffff"] {
+            sqlx::query("INSERT INTO recovery_codes (user_id, code_hash) VALUES (2, ?)")
+                .bind(Sha256::digest(code.as_bytes()).to_vec())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(old_recovery_codes(&pool, 2).await.unwrap(), 3);
+        assert_eq!(old_recovery_codes(&pool, 1).await.unwrap(), 0);
+        // An old code still works, once, and then no longer counts.
+        assert!(check(&pool, 2, "01234-56789").await.unwrap());
+        assert_eq!(old_recovery_codes(&pool, 2).await.unwrap(), 2);
+        // Off and on again: the old ones are gone and the new ones are not old.
+        disable(&pool, 2).await.unwrap();
+        assert_eq!(old_recovery_codes(&pool, 2).await.unwrap(), 0);
+        turn_on(2).await;
+        assert_eq!(old_recovery_codes(&pool, 2).await.unwrap(), 0);
+        assert_eq!(
+            recovery_left(&pool, 2).await.unwrap(),
+            RECOVERY_CODES as i64
+        );
     }
 }

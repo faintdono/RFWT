@@ -131,7 +131,10 @@ Run the tests per package, as above. A bare `cargo test` over the whole workspac
 
 - [docs/getting-started.md](docs/getting-started.md): install, start and stop, on your own machine or on a shared server.
 - [docs/deployment.md](docs/deployment.md): building, settings, TLS, backups, and running as a local workspace with no server.
+- [docs/hardening.md](docs/hardening.md): optional hardening, as numbered recommendations with a check and a fix for each. RFWT runs without any of it.
+- [docs/c2-import.md](docs/c2-import.md): importing Cobalt Strike, Sliver and Mythic logs into the operation log.
 - [docs/sysreptor.md](docs/sysreptor.md): taking findings into SysReptor with `reptor finding`.
+- [docs/templates.md](docs/templates.md): sharing checklists and the finding library between RFWTs as one text file, with no network.
 - [docs/field-mode.md](docs/field-mode.md): PM and pentester runbooks for engagements with no server, threat model and guarantees.
 - [docs/offline-field-mode-design.md](docs/offline-field-mode-design.md): design for engagements that forbid servers (PM and pentesters on local machines).
 - [docs/adr/](docs/adr/): architecture decision records.

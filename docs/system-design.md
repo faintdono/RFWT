@@ -39,7 +39,7 @@ the review: goal 3 needs polish, not a new design.
 |---|---|---|
 | Online shared workspace | Server mode: one binary, SQLite, files folder, behind a TLS proxy | None structural |
 | Offline workspace | `rfwt-server init <dir>` / `open <dir>`; loopback only; site embedded in the binary | Setup is command line and terminal prompts only |
-| Handoff and daily review | Encrypted, signed packages (`.rfwtpkg`); issue, daily return, review states, final return, wipe | Every return is a full snapshot held in memory; no "what changed" view |
+| Handoff and daily review | Encrypted, signed packages (`.rfwtpkg`); issue, daily return, review states, final return, wipe | Every return is a full snapshot held in memory (since then written in pieces, section 6.7); no "what changed" view |
 | Docker | Dockerfile, compose file, image job | Image is 313 MB |
 | USB | Static Linux (musl) and Windows binaries | No macOS binary; no portable layout; no protection if the stick is lost |
 | Speed | Server-rendered pages, in-process database | Assets are sent uncompressed and never cached |
@@ -70,7 +70,10 @@ Read from the code, not measured:
   built with Cargo's defaults: no LTO, 16 codegen units, symbols kept.
 - SQLite runs in WAL mode with foreign keys on and a pool of 8 connections.
   No other setting is changed (`backend/mod.rs`).
-- Search uses `LIKE` over several tables (`backend/search.rs`).
+- Search uses `LIKE` over several tables (`backend/search.rs`). Stored
+  credentials are among them, by system, account, where found and notes;
+  the secret column is not searched. Assets and the team's infrastructure
+  are not searched.
 - Other people's changes arrive by polling a marker computed from
   `MAX(id)` and `COUNT(*)` over the engagement's activity (`backend/pulse.rs`).
 - Package key derivation (Argon2id, 64 MiB) runs on the request task, and a
@@ -568,10 +571,10 @@ review noted in code from before this change are open follow-ups (a pinned
 sender is trusted across engagements, and a package may name another RFWT
 as the owner of a new row).
 
-Not built: streaming packages in pieces. A package is still held in memory
-(limit 512 MB). With files left out, daily returns are small, and the limit
-now applies to one day's new files instead of the whole engagement, so the
-chunked file format that streaming needs was not worth its risk yet.
+Not built in this phase: streaming packages in pieces. A package was still
+held in memory (limit 512 MB). With files left out, daily returns are small,
+and the limit applied to one day's new files instead of the whole
+engagement. It was built later, with a new file version: section 6.7.
 
 Not checked: Windows; a second pentester on the same engagement through the
 web pages (covered only by the per-person design and the database tests).
@@ -690,6 +693,178 @@ without it: it changes the HTML markers hydration walks. The flag is set in
 
 Not measured: the Linux binary with the site embedded (CI reports it), the
 Docker image, Windows, Firefox and Safari.
+
+### 6.6 Image decoders for redacted screenshots
+
+The server makes the redacted copy of a screenshot and checks copies that
+arrive in handoff files (`backend/redact_image.rs`), so it now decodes PNG,
+JPEG, WebP and GIF and writes PNG. The four decoders are used one by one,
+behind the `ssr` feature, so none of it is in the WASM.
+
+Measured on 2026-12-31 on the laptop (macOS, arm64) with a small program
+built like the server (release, thin LTO, stripped) that decodes each format
+and writes a PNG; the server binary itself was not rebuilt:
+
+| Added | Program size | Step |
+|---|---|---|
+| nothing | 340 kB | |
+| `png` | 508 kB | +168 kB |
+| and `zune-jpeg` (no processor-specific code) | 807 kB | +299 kB |
+| and `image-webp` | 1,008 kB | +200 kB |
+| and `gif` | 1,058 kB | +50 kB |
+| the `image` crate with the same four formats instead | 1,499 kB | +1,158 kB |
+
+About 0.72 MB for the four, 1.1% of the 63 MB binary. Time for a 3840 by 2160
+screenshot in the same program: decode 34 ms, write the PNG 637 ms at the
+default compression (77 ms at the fast setting, for a file 2.2 times the
+size; the copy is written once and read on every view and in every handoff
+file, so the smaller file was chosen), compare two decoded pictures 2 ms. A
+1920 by 1080 one: 8 ms, 163 ms and under 1 ms. A JPEG decodes to the same
+pixels with and without the processor-specific code (0 samples differ in a
+1080p and a 4K file) and 11% slower without it.
+
+Not measured: the server binary and the Docker image with the decoders in
+(CI reports both), and real screenshots, which compress better than the
+noisy test picture used here.
+
+### 6.7 Packages written in pieces
+
+Until this, a package was built, encrypted, signed, uploaded, opened and
+imported as one block of memory, at most 512 MB, so the evidence files of one
+package had to fit in memory together (about 480 MB). A package is now
+written and read in pieces. One package carries up to 64 GB of evidence
+files, and every step needs a fixed buffer.
+
+**The file (version 3).** The manifest, its signature and the JSON entries
+are what they were; only where the evidence files go changed.
+
+```text
+prelude, not encrypted (54 bytes with a passphrase, 94 with a key)
+  "RFWTPKG\0"   u16 3   u8 lock (1 passphrase, 2 key)
+  lock 1: Argon2id costs (3 x u32), salt [16]
+  lock 2: sender's one-time X25519 key [32], recipient's X25519 key [32]
+  nonce prefix [11], random for each package
+  u32 length of the head
+head, one encrypted piece; the prelude is its associated data
+  archive of manifest.json, manifest.sig and every JSON entry
+  (the manifest lists each evidence file: SHA-256 and length, in order)
+file 1: piece, tag, piece, tag, ... last piece, tag
+file 2: ...
+  a piece is 1 MiB of the file, the last one what is left;
+  a tag is 16 bytes
+```
+
+Each piece is encrypted on its own with XChaCha20-Poly1305 under a key that
+belongs to this one package: `SHA-256("rfwt-package-v3 key\0" || master key
+|| prelude)`, where the master key comes from the passphrase (Argon2id) or
+from the key agreement (X25519), as in the older versions. The nonce of a
+piece says where it belongs: the package's prefix, the number of its file
+(0 is the head), its number within the file, and a mark on the last piece of
+a file. There are no lengths between the pieces. How long each file is, and
+so how many pieces it has and how long the whole package file must be, is in
+the signed manifest. The piece size is fixed and not read from the file.
+
+**What is checked when**, on the receiving side, in this order:
+
+1. The prelude is read and its numbers bounded (Argon2id costs, head
+   length, and the head must fit in the file) before any memory is set aside
+   or any key derived.
+2. The head is decrypted. This proves the key: a wrong code, a file for
+   another RFWT and a changed prelude or head all fail here.
+3. The manifest's Ed25519 signature is checked, then that the JSON entries
+   are exactly the ones it lists, unchanged, and known; that every evidence
+   file is either listed or named as left out, none twice and no other;
+   and the activity chains. This is everything the older versions check,
+   and it happens before one piece of an evidence file is read.
+4. The length of the package file is compared with the length the manifest
+   makes it. A file that is shorter or longer is refused here.
+5. Each evidence file is decrypted piece by piece into a folder of its own
+   (`incoming`, inside the files folder), and its SHA-256 compared with the
+   signed manifest when its last piece is in. Then the file must end.
+6. Only then does the import run, with the checks it always had (who signed
+   it and whether this engagement accepts them, the pairing proof, retired
+   copies, sequence and history, who owns each row). It links the unpacked
+   files into the files folder under new random names and commits. The
+   commit is the one step that makes them evidence: until then no row names
+   them. A redacted copy is compared with its original from the unpacked
+   files.
+
+So someone who cuts the file short, at any point, gets a refusal at step 2,
+4 or 5. Someone who moves, repeats, drops or swaps pieces, within a file or
+between files, gets a refusal at step 5: the piece does not decrypt in its
+new place. Pieces from another package do not decrypt at all, because every
+package has its own key. A changed bit fails the tag of its piece (or step 2
+or 3 in the prelude and head). Someone who can open the package (the
+receiver, or anyone with the passphrase) can write a new one around the
+signed head with other file contents; each piece of that decrypts, and step 5
+refuses it because the file is not the one the signer's manifest names. In
+every case nothing was imported, and the folder with what was unpacked so far
+is removed.
+
+What a crash leaves: the `incoming` folder (uploads, unpacked files) and, if
+it stopped inside the import itself, evidence files under random names that
+no row names. Each import first notes the names it uses in a small list in
+`incoming`. At the next start RFWT removes the files on such a list that no
+row names, then empties `incoming`.
+
+**Which version is written** needs no choice. Every package says in its
+manifest which version its maker reads (`reads`, ignored by older versions),
+and importing one records it for that RFWT. A package is written in pieces
+when the RFWT it is for is known to read them, or when its evidence files
+would not fit the older version (no RFWT could take it then). Otherwise it is
+written in the older version. A mixed team keeps working through an upgrade
+in both directions; see "Versions" in [field-mode.md](field-mode.md).
+
+**Through the pages.** The upload route has no fixed body limit. The handler
+settles who asks and what they may do before it reads anything, then writes
+the file to `incoming` as it arrives, up to `RFWT_MAX_PACKAGE_GB` (8 unless
+set) and only while 512 MB of disk stay free; one upload runs for an
+engagement at a time. On the first-run page, where nobody is signed in, the
+setup code must arrive before the file. A download is produced on its own
+thread while it is sent, with its exact length announced first.
+
+**Cost.** One new dependency (`rustix`, to ask how much disk is free; safe
+calls, since our crates forbid `unsafe`), one migration (one column), and a
+second way to write a package that both sides must keep reading. An evidence
+file is now read once when a package is made, not twice, so one that changed
+since its upload is found while the file is written: that package is
+recorded as made, stops part way, and does not open. The limits of the older
+version stay for files in that version.
+
+**Measured.** One laptop (arm64, macOS, SSD), one run each, release build of
+the app crate, synthetic evidence files of 64 MiB, package locked with a
+passphrase (cheap key derivation, so the figures are the package work).
+Memory is the most the process held during the step (resident size sampled
+every 50 ms); the process held 11 MiB before.
+
+| Step | 448 MiB, held in memory (before) | 448 MiB, in pieces | 2,048 MiB, in pieces |
+|---|---|---|---|
+| Make: collect, sign (and, before, encrypt) | 6.5 s, 2,253 MiB | 0.0 s, 12 MiB | 0.0 s, 13 MiB |
+| Write the file: read, hash, encrypt | 0.2 s, 2,253 MiB | 2.8 s, 13 MiB | 13.2 s, 14 MiB |
+| Open: decrypt, verify (and unpack to disk) | 4.9 s, 2,253 MiB | 3.0 s, 14 MiB | 13.1 s, 10 MiB |
+| Import into an empty workspace | 0.2 s, 1,354 MiB | 0.04 s, 15 MiB | 0.16 s, 12 MiB |
+
+Held in memory, 448 MiB of evidence cost five times its size in memory and
+11.8 s in all. In pieces the same package takes 5.9 s and 15 MiB, and memory
+does not grow with the package: 2 GiB peaks at 14 MiB. Throughput is about
+155 MiB/s each way. The import is quick because the unpacked files are
+linked into place, not copied. A debug build holds the same memory (18 MiB at
+most for 2 GiB) and is far slower, because the ciphers are not optimised
+there: 626 s to write 2 GiB; its open step (1,117 s) ran while other builds
+used the machine and is not a fair figure.
+
+The harness stays in the code: `large_package_memory_and_time` in
+`crates/app/src/backend/package/tests_pieces.rs`, run by hand with the
+command in its comment. Not measured: the pages end to end with a file of
+gigabytes (the routes are tested with a package of three pieces), a slow
+disk, Linux, and a 64 GB package.
+
+**Not done.** Packages in the older version are still held in memory, on
+both sides, whenever one is written or read. Hashing (SHA-256, in software
+on this machine) and encryption run on one thread. The upload limit is one
+setting for the whole RFWT, not one per engagement. Windows is not checked:
+free disk space is not asked there, so only a full disk stops an upload. The
+construction has had no independent cryptographic review.
 
 ## 7. Trade-offs and open questions
 

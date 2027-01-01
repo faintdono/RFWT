@@ -207,6 +207,30 @@ pub async fn seal_legacy(pool: &SqlitePool) -> Result<u64, AppError> {
     Ok(rows.len() as u64)
 }
 
+/// What is wrong with an entry as the next link of a chain whose last checked
+/// entry is `head` (its `lseq` and hash; `None` at the start of the chain), or
+/// `None` when it follows on and its stored `hash` is the hash of its fields.
+/// The server log is checked with this too (see `backend::server_log`).
+pub fn link_problem(
+    head: Option<&(i64, String)>,
+    entry: &ChainFields<'_>,
+    hash: &str,
+) -> Option<String> {
+    let lseq = entry.lseq;
+    let (expected_lseq, expected_prev) = head.map_or((1, ""), |(l, h)| (l + 1, h.as_str()));
+    if lseq != expected_lseq {
+        Some(format!(
+            "entry {lseq} found where {expected_lseq} was expected (missing or reordered entries)"
+        ))
+    } else if entry.prev_hash != expected_prev {
+        Some(format!("entry {lseq} does not link to entry {}", lseq - 1))
+    } else if entry_hash(entry) != hash {
+        Some(format!("entry {lseq} was changed after it was written"))
+    } else {
+        None
+    }
+}
+
 /// The result of checking one chain (one instance on one engagement).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ChainReport {
@@ -275,30 +299,21 @@ pub async fn verify(pool: &SqlitePool) -> Result<Vec<ChainReport>, AppError> {
             report.problem = Some(format!("entry {id} is not sealed into a chain"));
             continue;
         };
-        let (expected_lseq, expected_prev) = report
-            .head
-            .as_ref()
-            .map_or((1, String::new()), |(l, h)| (l + 1, h.clone()));
-        if lseq != expected_lseq {
-            report.problem = Some(format!(
-                "entry {lseq} found where {expected_lseq} was expected (missing or reordered entries)"
-            ));
-        } else if prev != expected_prev {
-            report.problem = Some(format!("entry {lseq} does not link to entry {}", lseq - 1));
-        } else if entry_hash(&ChainFields {
-            engagement_uuid: &eng_uuid,
-            uuid: &uuid,
-            instance_id: &instance,
-            lseq,
-            at: &at,
-            actor: &actor,
-            action: &action,
-            summary: &summary,
-            prev_hash: &prev,
-        }) != hash
-        {
-            report.problem = Some(format!("entry {lseq} was changed after it was written"));
-        }
+        report.problem = link_problem(
+            report.head.as_ref(),
+            &ChainFields {
+                engagement_uuid: &eng_uuid,
+                uuid: &uuid,
+                instance_id: &instance,
+                lseq,
+                at: &at,
+                actor: &actor,
+                action: &action,
+                summary: &summary,
+                prev_hash: &prev,
+            },
+            &hash,
+        );
         report.head = Some((lseq, hash));
     }
     Ok(reports)
@@ -335,16 +350,6 @@ pub async fn list(
 /// The whole log as CSV, oldest first, for handing to a client or reviewer.
 /// The chain columns come last so existing spreadsheets keep their layout.
 pub async fn csv(pool: &SqlitePool, engagement_id: i64) -> Result<String, AppError> {
-    /// at, actor, action, summary, instance, lseq, hash
-    type CsvRow = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<i64>,
-        Option<String>,
-    );
     let rows: Vec<CsvRow> = sqlx::query_as(
         "SELECT at, actor, action, summary, COALESCE(instance_id, ''), lseq, hash
              FROM activity WHERE engagement_id = ? ORDER BY id",
@@ -352,6 +357,23 @@ pub async fn csv(pool: &SqlitePool, engagement_id: i64) -> Result<String, AppErr
     .bind(engagement_id)
     .fetch_all(pool)
     .await?;
+    Ok(chain_csv(rows))
+}
+
+/// at, actor, action, summary, instance, lseq, hash
+pub type CsvRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+);
+
+/// A log as CSV, in the order given. The chain columns come last. The server
+/// log is written with this too.
+pub fn chain_csv(rows: Vec<CsvRow>) -> String {
     let mut out = csv_row([
         "Time (UTC)",
         "Actor",
@@ -372,7 +394,7 @@ pub async fn csv(pool: &SqlitePool, engagement_id: i64) -> Result<String, AppErr
             hash.unwrap_or_default(),
         ]));
     }
-    Ok(out)
+    out
 }
 
 // Labels for summaries ------------------------------------------------------

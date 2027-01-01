@@ -35,6 +35,19 @@ pub struct CheckEvidence {
     pub is_file: bool,
 }
 
+/// A screenshot whose redacted copy was drawn by a browser, before the
+/// server made the copies itself.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CheckOldCopy {
+    pub id: i64,
+    pub title: String,
+    /// Who made the copy, and when (UTC).
+    pub made_by: String,
+    pub made_at: String,
+    /// The page that shows the screenshot.
+    pub href: String,
+}
+
 /// A finding whose target is outside the scope.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct CheckScopeFinding {
@@ -81,6 +94,13 @@ pub struct Checks {
     pub scope_findings: CheckList<CheckScopeFinding>,
     /// `count` is the number of log entries, `items` one row per destination.
     pub scope_log: CheckList<CheckScopeLog>,
+    /// Redacted copies of screenshots that an older version made.
+    #[serde(default)]
+    pub old_copies: CheckList<CheckOldCopy>,
+    /// Redacted copies that could not be checked yet: more than one load of
+    /// the page checks, or their files cannot be read.
+    #[serde(default)]
+    pub unchecked_copies: i64,
 }
 
 impl Checks {
@@ -92,6 +112,7 @@ impl Checks {
             + self.duplicates.count
             + self.scope_findings.count
             + self.scope_log.count
+            + self.old_copies.count
     }
 }
 
@@ -99,5 +120,36 @@ impl Checks {
 pub async fn get_checks(id: i64) -> Result<Checks, ServerFnError> {
     let (state, user) = auth::require_user().await?;
     auth::authorize(&state.pool, &user, id, Need::Read).await?;
-    Ok(backend::checks::get(&state.pool, id).await?)
+    let mut checks = backend::checks::get(&state.pool, id).await?;
+    // Copies that were never checked are checked here, some at each load,
+    // and the answer is kept, so this costs decoding a picture once a copy.
+    checks.unchecked_copies = backend::redaction::check_unchecked(
+        &state.pool,
+        &state.files_dir,
+        id,
+        COPIES_CHECKED_PER_LOAD,
+    )
+    .await?;
+    let (count, items) = backend::redaction::old_copies(&state.pool, id, OLD_COPIES_SHOWN).await?;
+    checks.old_copies = CheckList {
+        count,
+        items: items
+            .into_iter()
+            .map(|c| CheckOldCopy {
+                id: c.evidence_id,
+                title: c.title,
+                made_by: c.made_by,
+                made_at: c.made_at,
+                href: c.href,
+            })
+            .collect(),
+    };
+    Ok(checks)
 }
+
+/// How many redacted copies one load of the Checks page checks.
+#[cfg(feature = "ssr")]
+const COPIES_CHECKED_PER_LOAD: i64 = 25;
+/// How many old copies the Checks page lists.
+#[cfg(feature = "ssr")]
+const OLD_COPIES_SHOWN: i64 = 50;

@@ -38,6 +38,11 @@ pub struct Export {
     /// client's defenders leave it out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub infrastructure: Vec<ExportInfrastructure>,
+    /// The stored credentials, without their secret values: the type has no
+    /// field for one. Only [`json`] writes the list; everything written for
+    /// the client leaves it out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<ExportCredential>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_of_engagement: Option<crate::model::RulesOfEngagement>,
     /// Log entries, evidence and findings by ATT&CK tactic and technique.
@@ -65,6 +70,27 @@ pub struct Cleanup {
     pub detail: String,
     pub status: String,
     pub note: String,
+}
+
+/// A stored credential as the export has it: what it is for and whether it
+/// works. The secret value stays in the credential store.
+#[derive(Serialize)]
+pub struct ExportCredential {
+    /// `password`, `hash`, `token`, `key` or `other`.
+    pub kind: String,
+    pub system: String,
+    pub account: String,
+    /// The name of the asset it is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    /// Where it was found.
+    pub found: String,
+    /// `unknown`, `valid`, `invalid` or `changed`.
+    pub status: String,
+    pub notes: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// A redirector, domain, C2 server, implant or other piece of the team's
@@ -456,6 +482,28 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         })
         .collect();
 
+    // There is a store only where this RFWT seals its secrets.
+    let credentials = if super::credentials::available(pool).await? {
+        super::credentials::list(pool, engagement_id)
+            .await?
+            .into_iter()
+            .map(|c| ExportCredential {
+                kind: c.kind.key().to_owned(),
+                system: c.system,
+                account: c.account,
+                asset: c.asset.map(|a| a.name),
+                found: c.found,
+                status: c.status.key().to_owned(),
+                notes: c.notes,
+                added_by: c.added_by,
+                created_at: c.created_at,
+                updated_at: c.updated_at,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let roe = super::scope::get(pool, engagement_id).await?;
     let rules_of_engagement = (!roe.rules.is_empty() || !roe.entries.is_empty()).then_some(roe);
     let attack =
@@ -468,6 +516,7 @@ pub async fn collect(pool: &SqlitePool, engagement_id: i64) -> Result<Export, Ap
         cleanup,
         assets,
         infrastructure,
+        credentials,
         format: "rfwt-engagement/1",
         exported_at,
         engagement: Engagement {
@@ -1395,6 +1444,7 @@ mod tests {
             cleanup: vec![],
             assets: vec![],
             infrastructure: vec![],
+            credentials: vec![],
             rules_of_engagement: None,
             by_technique: ByTechnique::default(),
             attack_path: AttackPath::default(),
@@ -1543,10 +1593,78 @@ mod tests {
                 created_at: "2026-12-01T08:00:00Z".into(),
                 updated_at: "2026-12-01T08:30:00Z".into(),
             }],
+            credentials: vec![ExportCredential {
+                kind: "password".into(),
+                system: "SECRET dc01.acme.test".into(),
+                account: "SECRET svc_backup".into(),
+                asset: Some("web01".into()),
+                found: "SECRET file share".into(),
+                status: "valid".into(),
+                notes: "SECRET credential notes".into(),
+                added_by: "Tester".into(),
+                created_at: "2026-12-01T09:00:00Z".into(),
+                updated_at: "2026-12-01T09:30:00Z".into(),
+            }],
             rules_of_engagement: None,
             by_technique: ByTechnique::default(),
             attack_path: AttackPath::default(),
         }
+    }
+
+    #[test]
+    fn credentials_are_in_the_json_without_a_secret_and_in_nothing_written_for_the_client() {
+        let export = sample();
+        let j: serde_json::Value = serde_json::from_str(&json(&export).unwrap()).unwrap();
+        let entry = &j["credentials"][0];
+        assert_eq!(entry["system"], "SECRET dc01.acme.test");
+        assert_eq!(entry["account"], "SECRET svc_backup");
+        assert_eq!(entry["status"], "valid");
+        assert_eq!(entry["asset"], "web01");
+        // An entry has exactly these fields; none can hold a secret value.
+        let mut fields: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "account",
+                "added_by",
+                "asset",
+                "created_at",
+                "found",
+                "kind",
+                "notes",
+                "status",
+                "system",
+                "updated_at"
+            ]
+        );
+
+        for (what, text) in [
+            ("Markdown report", markdown(&export)),
+            ("SysReptor export", sysreptor_json(&export).unwrap()),
+            ("summary", summary_markdown(&export)),
+            ("defenders list", defenders_markdown(&export)),
+            ("defenders CSV", defenders_csv(&export)),
+        ] {
+            for own in [
+                "dc01.acme.test",
+                "svc_backup",
+                "file share",
+                "credential notes",
+            ] {
+                assert!(!text.contains(own), "{own} is in the {what}:\n{text}");
+            }
+        }
+
+        // Without any, the key is left out, as before.
+        let mut none = sample();
+        none.credentials.clear();
+        assert!(!json(&none).unwrap().contains("\"credentials\""));
     }
 
     #[test]

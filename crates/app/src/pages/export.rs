@@ -26,7 +26,7 @@ pub fn ExportPage() -> impl IntoView {
                 };
                 let id = e.id;
                 view! {
-                    <Title text=format!("Export | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Export | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Export"</h1>
@@ -39,7 +39,7 @@ pub fn ExportPage() -> impl IntoView {
                     <section class=CARD aria-labelledby="export-full-h">
                         <h2 id="export-full-h">"Full technical record"</h2>
                         <p>
-                            "For whoever writes the report, and for other tools. Everything on the engagement: findings with their write-ups and evidence, checklist results, the operation log, cleanup, assets and scope. The JSON also has the time line by ATT&CK technique and the path through the assets. The team's own infrastructure is in the full JSON export only: not in the Markdown draft, the SysReptor file, the summary or the defenders' list."
+                            "For whoever writes the report, and for other tools. Everything on the engagement: findings with their write-ups and evidence, checklist results, the operation log, cleanup, assets and scope. The JSON also has the time line by ATT&CK technique and the path through the assets. The team's own infrastructure is in the full JSON export only: not in the Markdown draft, the SysReptor file, the summary or the defenders' list. The stored credentials are listed in the full JSON export only, and there without their secret values; a secret is read on the Credentials page, one at a time."
                         </p>
                         <div class=DOWNLOADS>
                             <a class="btn" href=format!("/engagements/{id}/report.md") download="">

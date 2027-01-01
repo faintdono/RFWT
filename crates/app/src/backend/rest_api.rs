@@ -9,9 +9,9 @@ use super::{
     AppError, activity, files, limit, oplog, report, required, tokens::AuthenticatedToken,
 };
 use crate::model::{
-    ActivityEntry, ChecklistEntry, ChecklistTemplate, EngagementStatus, Evidence, EvidenceKind,
-    EvidenceOwner, Finding, FindingSummary, FindingTemplate, FixStatus, ItemStatus, OplogEntry,
-    Severity,
+    ActivityEntry, ChecklistEntry, ChecklistTemplate, CredentialSourceKind, EngagementStatus,
+    Evidence, EvidenceKind, EvidenceOwner, Finding, FindingSummary, FindingTemplate, FixStatus,
+    ItemStatus, OplogEntry, Severity,
 };
 
 #[derive(Debug, Serialize)]
@@ -1339,6 +1339,38 @@ pub async fn list_checklist_templates(
         .collect())
 }
 
+/// The checklists and the finding library as the text of a template bundle
+/// (`template_bundle`, docs/templates.md). `only` is `checklists` or
+/// `library` for those alone. Any token may read it, as it may list them;
+/// the export is recorded in the server log under the token's name. Bundles
+/// are imported in the pages and on the command line only: the API cannot
+/// edit checklists or the library.
+pub async fn export_templates(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    only: Option<&str>,
+) -> Result<String, AppError> {
+    use super::template_bundle::{self, Pick};
+    let (checklists, library) = match only {
+        None | Some("") => (Pick::All, Pick::All),
+        Some("checklists") => (Pick::All, Pick::None),
+        Some("library") => (Pick::None, Pick::All),
+        Some(_) => {
+            return Err(AppError::invalid(
+                "\"only\" must be \"checklists\" or \"library\".",
+            ));
+        }
+    };
+    let actor = token.actor_user();
+    template_bundle::export(
+        pool,
+        &checklists,
+        &library,
+        super::server_log::Actor::Person(&actor),
+    )
+    .await
+}
+
 // Assets ----------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -1519,6 +1551,219 @@ pub async fn update_infrastructure(
             notes: input.notes.as_deref(),
             asset_id: input.asset_id.map(|id| (id != 0).then_some(id)),
         },
+    )
+    .await
+}
+
+// Credentials --------------------------------------------------------------
+
+/// Why a token that was not given the permission cannot read a secret.
+pub const MSG_TOKEN_SECRETS: &str = "This API token cannot read the secrets of stored \
+    credentials. That permission is off unless an administrator chose it when the token was \
+    made (Administration > API); it cannot be added to a token afterwards.";
+
+/// The body of a credential request that could not be read. Says what is
+/// expected and repeats nothing that was sent, since that holds a secret.
+const MSG_CREDENTIAL_INPUT: &str = "The request could not be read. kind, system, account, \
+    secret, found, status and notes are text; asset_id, found_evidence_id and found_log_id \
+    are numbers.";
+
+/// The evidence or the log entry a request names as the place a credential
+/// was found. Left out: `None`. 0 for either takes the link off.
+fn credential_source(
+    evidence_id: Option<i64>,
+    log_id: Option<i64>,
+) -> Result<Option<Option<(CredentialSourceKind, i64)>>, AppError> {
+    match (
+        evidence_id.filter(|id| *id != 0),
+        log_id.filter(|id| *id != 0),
+    ) {
+        (Some(_), Some(_)) => Err(AppError::invalid(
+            "A credential is linked to one piece of evidence or one log entry, not both.",
+        )),
+        (Some(id), None) => Ok(Some(Some((CredentialSourceKind::Evidence, id)))),
+        (None, Some(id)) => Ok(Some(Some((CredentialSourceKind::Oplog, id)))),
+        (None, None) if evidence_id.is_some() || log_id.is_some() => Ok(Some(None)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Not `Debug`, so the secret cannot be printed by accident.
+#[derive(Deserialize)]
+pub struct AddCredentialInput {
+    /// `password`, `hash`, `token`, `key` or `other`.
+    pub kind: String,
+    /// The system or service it is for.
+    pub system: String,
+    #[serde(default)]
+    pub account: String,
+    pub secret: String,
+    /// Where it was found.
+    #[serde(default)]
+    pub found: String,
+    /// `unknown` (the default), `valid`, `invalid` or `changed`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub notes: String,
+    /// The asset it is for.
+    #[serde(default)]
+    pub asset_id: Option<i64>,
+    /// The piece of evidence it was found in.
+    #[serde(default)]
+    pub found_evidence_id: Option<i64>,
+    /// The operation log entry it was found in. One of the two at most.
+    #[serde(default)]
+    pub found_log_id: Option<i64>,
+}
+
+/// What to change; a field that is left out stays as it is. Not `Debug`.
+#[derive(Deserialize, Default)]
+pub struct UpdateCredentialInput {
+    pub kind: Option<String>,
+    pub system: Option<String>,
+    pub account: Option<String>,
+    /// A new secret value.
+    pub secret: Option<String>,
+    pub found: Option<String>,
+    pub status: Option<String>,
+    pub notes: Option<String>,
+    /// The asset it is for; 0 takes it off.
+    pub asset_id: Option<i64>,
+    /// The piece of evidence it was found in; 0 takes the link off.
+    pub found_evidence_id: Option<i64>,
+    /// The operation log entry it was found in; 0 takes the link off.
+    pub found_log_id: Option<i64>,
+}
+
+/// Reads the body of a credential request. A body that does not fit is
+/// refused with a fixed message: the parser's own message can quote a value.
+pub fn credential_input<T: for<'de> Deserialize<'de>>(
+    body: serde_json::Value,
+) -> Result<T, AppError> {
+    serde_json::from_value(body).map_err(|_| AppError::invalid(MSG_CREDENTIAL_INPUT))
+}
+
+/// The stored credentials without their secrets. Refused where this RFWT
+/// does not seal its secrets, since there is no store then.
+pub async fn list_credentials(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+) -> Result<Vec<crate::model::Credential>, AppError> {
+    token.require_engagement(engagement_id)?;
+    ensure_engagement_exists(pool, engagement_id).await?;
+    super::credentials::list(pool, engagement_id).await
+}
+
+pub async fn add_credential(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    input: AddCredentialInput,
+) -> Result<i64, AppError> {
+    writable(pool, token, engagement_id).await?;
+    let source = credential_source(input.found_evidence_id, input.found_log_id)?.flatten();
+    super::credentials::add(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        super::credentials::NewEntry {
+            kind: &input.kind,
+            system: &input.system,
+            account: &input.account,
+            secret: &input.secret,
+            found: &input.found,
+            status: &input.status,
+            notes: &input.notes,
+            asset_id: input.asset_id,
+            source,
+        },
+    )
+    .await
+}
+
+/// Changes an entry, most often its status. Every change is written to the
+/// activity log, never with the secret.
+pub async fn update_credential(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    entry_id: i64,
+    input: UpdateCredentialInput,
+) -> Result<(), AppError> {
+    writable(pool, token, engagement_id).await?;
+    let source = credential_source(input.found_evidence_id, input.found_log_id)?;
+    super::credentials::update(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        entry_id,
+        super::credentials::Change {
+            kind: input.kind.as_deref(),
+            system: input.system.as_deref(),
+            account: input.account.as_deref(),
+            secret: input.secret.as_deref(),
+            found: input.found.as_deref(),
+            status: input.status.as_deref(),
+            notes: input.notes.as_deref(),
+            asset_id: input.asset_id.map(|id| (id != 0).then_some(id)),
+            source,
+        },
+    )
+    .await
+}
+
+/// The secret of one entry, for a token that was given the permission to
+/// read secrets when it was made; any other token gets
+/// [`AppError::Forbidden`], whatever its scope. The read is written to the
+/// activity log under the token's name. Reading changes nothing, so a
+/// read-only token with the permission can do it, also on a closed
+/// engagement.
+///
+/// A refused attempt is written to the activity log of the engagement that
+/// was asked for, under the token's name: a token without the permission,
+/// and a token that is for another engagement. The answer to the token is
+/// the same as before, whether or not the entry is there.
+pub async fn reveal_credential(
+    pool: &SqlitePool,
+    token: &AuthenticatedToken,
+    engagement_id: i64,
+    entry_id: i64,
+) -> Result<zeroize::Zeroizing<String>, AppError> {
+    use super::credentials::Refusal;
+    // The refusals stand whether or not they could be written down.
+    if let Err(refused) = token.require_engagement(engagement_id) {
+        if ensure_engagement_exists(pool, engagement_id).await.is_ok() {
+            let _ = super::credentials::note_refused(
+                pool,
+                engagement_id,
+                &token.actor_user(),
+                entry_id,
+                Refusal::TokenOfAnotherEngagement,
+            )
+            .await;
+        }
+        return Err(refused);
+    }
+    ensure_engagement_exists(pool, engagement_id).await?;
+    if !super::tokens::may_read_secrets(pool, token.id).await? {
+        let _ = super::credentials::note_refused(
+            pool,
+            engagement_id,
+            &token.actor_user(),
+            entry_id,
+            Refusal::TokenWithoutPermission,
+        )
+        .await;
+        return Err(AppError::Forbidden);
+    }
+    super::credentials::reveal(
+        pool,
+        engagement_id,
+        &token.actor_user(),
+        entry_id,
+        super::credentials::Via::Api,
     )
     .await
 }

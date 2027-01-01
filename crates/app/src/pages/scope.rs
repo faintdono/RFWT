@@ -136,7 +136,7 @@ pub fn ScopePage() -> impl IntoView {
                     .collect_view();
                 let rules = roe.rules;
                 view! {
-                    <Title text=format!("Scope | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Scope | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Scope"</h1>

@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
-use super::{AppError, hex};
+use super::{AppError, hex, seal};
 
 /// The instance id for a public key: the first 128 bits of its SHA-256, hex.
 pub fn fingerprint(public_key: &[u8; 32]) -> String {
@@ -40,6 +40,20 @@ pub fn new_uuid() -> Result<String, AppError> {
     ))
 }
 
+/// This instance's private key, opened if it is stored sealed.
+pub async fn signing_key(conn: &mut SqliteConnection) -> Result<SigningKey, AppError> {
+    ensure(conn).await?;
+    let (stored,): (Vec<u8>,) = sqlx::query_as("SELECT private_key FROM instance")
+        .fetch_one(&mut *conn)
+        .await?;
+    let private = seal::open(seal::INSTANCE_KEY.row(1), &stored)?;
+    let bytes: &[u8; 32] = private.as_slice().try_into().map_err(|_| {
+        eprintln!("the instance private key has the wrong length");
+        AppError::Internal
+    })?;
+    Ok(SigningKey::from_bytes(bytes))
+}
+
 /// This instance's id, creating the key pair if the database has none yet.
 /// Call inside the caller's write transaction.
 pub async fn ensure(conn: &mut SqliteConnection) -> Result<String, AppError> {
@@ -52,6 +66,7 @@ pub async fn ensure(conn: &mut SqliteConnection) -> Result<String, AppError> {
     let key = SigningKey::from_bytes(&random::<32>()?);
     let public = key.verifying_key().to_bytes();
     let id = fingerprint(&public);
+    let private = seal::seal(&mut *conn, seal::INSTANCE_KEY.row(1), &key.to_bytes()).await?;
     // OR IGNORE: if another connection won the race, use its key.
     sqlx::query(
         "INSERT OR IGNORE INTO instance (singleton, id, public_key, private_key)
@@ -59,7 +74,7 @@ pub async fn ensure(conn: &mut SqliteConnection) -> Result<String, AppError> {
     )
     .bind(&id)
     .bind(public.as_slice())
-    .bind(key.to_bytes().as_slice())
+    .bind(private)
     .execute(&mut *conn)
     .await?;
     let (id,): (String,) = sqlx::query_as("SELECT id FROM instance")

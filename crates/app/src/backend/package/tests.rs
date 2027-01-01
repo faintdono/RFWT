@@ -208,6 +208,12 @@ async fn refuses_short_passphrases_and_missing_files() {
 // encryption alone does not stop them; signatures and chains must.
 
 fn entries_of(file: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    // A package written in pieces keeps the same entries in its head.
+    if crypto::in_pieces(file) {
+        let prelude = stream::read_prelude(&mut &file[..], None).unwrap();
+        let (head, _) = stream::open_head(&prelude, &Unlock::Passphrase(PASS)).unwrap();
+        return archive::read(&head).unwrap().into_iter().collect();
+    }
     archive::read(&crypto::decrypt(file, PASS).unwrap())
         .unwrap()
         .into_iter()
@@ -2241,6 +2247,700 @@ async fn a_return_cannot_plant_or_change_infrastructure_it_does_not_own() {
     assert!(!has_finding(&hub, hub_eid, "Never arrives").await);
 }
 
+// Credentials -----------------------------------------------------------
+
+use crate::backend::credentials::tests::{seal_on, whole_database};
+
+fn credential_row(uuid: &str, account: &str, secret: &str, origin: &str) -> CredentialData {
+    CredentialData {
+        uuid: uuid.into(),
+        kind: "password".into(),
+        system: "dc01.acme.test".into(),
+        account: account.into(),
+        secret: secret.into(),
+        found: "In a script on the file share".into(),
+        status: "valid".into(),
+        notes: "Domain admin".into(),
+        asset: None,
+        added_by: "Tess Tester".into(),
+        created_at: "2026-01-02T10:02:00Z".into(),
+        updated_at: "2026-01-02T10:03:00Z".into(),
+        origin: origin.into(),
+    }
+}
+
+#[test]
+fn credentials_survive_build_and_open_and_stay_out_of_empty_packages() {
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let make = |contents: &Contents| {
+        build(
+            contents,
+            Header {
+                kind: Kind::Return,
+                seq: 1,
+                parent_id: None,
+                created_at: "2026-01-02T18:00:00Z".into(),
+                schema_version: 38,
+            },
+            &key,
+            PASS,
+            FAST,
+            &Randomness {
+                salt: [1u8; 16],
+                nonce: [2u8; 24],
+            },
+        )
+        .unwrap()
+    };
+    let mut c = golden_contents();
+    c.credentials = vec![
+        credential_row(
+            "88888888-8888-4888-8888-888888888888",
+            "svc_backup",
+            "Zz-package-canary",
+            "tester-instance",
+        ),
+        CredentialData {
+            kind: "token".into(),
+            account: String::new(),
+            asset: Some("77777777-7777-4777-8777-777777777777".into()),
+            ..credential_row(
+                "99999999-9999-4999-8999-999999999999",
+                "",
+                "Zz-package-canary-2",
+                "tester-instance",
+            )
+        },
+    ];
+    let built = make(&c);
+    // The file is encrypted: the secret is not in it as it was given.
+    assert!(
+        !built
+            .file
+            .windows("Zz-package-canary".len())
+            .any(|w| w == b"Zz-package-canary")
+    );
+    let entries = entries_of(&built.file);
+    assert!(entries.contains_key("credentials.json"));
+    let opened = open(&built.file, PASS).unwrap();
+    assert_eq!(opened.contents.credentials, c.credentials);
+    assert_eq!(opened.contents, c);
+    // Printing an opened package does not print a secret.
+    let printed = format!("{opened:?}");
+    assert!(printed.contains("svc_backup") && !printed.contains("Zz-package-canary"));
+
+    // Without any there is no entry, so a package that carries none is the
+    // same bytes as before the store existed, and an older RFWT opens it.
+    c.credentials.clear();
+    let plain = make(&c);
+    assert!(!entries_of(&plain.file).contains_key("credentials.json"));
+    assert_eq!(plain.file, make(&golden_contents()).file);
+
+    // What an RFWT does with an entry it does not know, which is what one
+    // from before the store does with `credentials.json`: it refuses the
+    // package whole, even correctly signed.
+    let mut unknown = entries.clone();
+    let list = unknown.remove("credentials.json").unwrap();
+    unknown.insert("from-a-newer-rfwt.json".into(), list);
+    resign(&mut unknown, &key);
+    assert_eq!(
+        open(&repack(&unknown), PASS).unwrap_err(),
+        PackageError::format("unknown entry from-a-newer-rfwt.json")
+    );
+
+    // A changed list is a changed package: refused before anything is read.
+    let mut tampered = entries.clone();
+    edit_json(&mut tampered, "credentials.json", |v| {
+        v[0]["status"] = "invalid".into()
+    });
+    assert_eq!(
+        open(&repack(&tampered), PASS).unwrap_err(),
+        PackageError::tampered("entry credentials.json was changed")
+    );
+    // So is one with the list taken out.
+    let mut removed = entries.clone();
+    removed.remove("credentials.json");
+    assert!(matches!(
+        open(&repack(&removed), PASS).unwrap_err(),
+        PackageError::Tampered(_)
+    ));
+    // A signed list of the wrong shape is refused without quoting it.
+    let mut misshapen = entries;
+    edit_json(&mut misshapen, "credentials.json", |v| {
+        v[0]["kind"] = serde_json::json!(["Zz-package-canary"])
+    });
+    resign(&mut misshapen, &key);
+    let refused = open(&repack(&misshapen), PASS).unwrap_err().to_string();
+    assert!(
+        refused.contains("credentials.json") && !refused.contains("Zz-package-canary"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn credentials_travel_and_are_sealed_again_by_the_receiver() {
+    use crate::backend::{
+        assets,
+        credentials::{self, Change, NewEntry, Via},
+        seal,
+    };
+    use import::{apply, import_issue};
+    let hub_dir = TempDir::new("cred-hub");
+    let field_dir = TempDir::new("cred-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    seal_on(&hub, 61).await;
+    let count = async |pool: &SqlitePool, sql: &'static str| {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .0
+    };
+    let sealed_secret = async |pool: &SqlitePool, account: &'static str| {
+        sqlx::query_as::<_, (String,)>("SELECT secret FROM credentials WHERE account = ?")
+            .bind(account)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            .0
+    };
+
+    // The PM stores a credential on an asset; both go out with the handoff.
+    let dc = assets::add(&hub, hub_eid, &pm(), "host", "DC01", "10.0.0.1", "")
+        .await
+        .unwrap();
+    let pm_entry = credentials::add(
+        &hub,
+        hub_eid,
+        &pm(),
+        NewEntry {
+            kind: "password",
+            system: "dc01",
+            account: "pm_found",
+            secret: "Zz-from-the-pm",
+            asset_id: Some(dc),
+            ..NewEntry::default()
+        },
+    )
+    .await
+    .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(entries_of(&issue.file).contains_key("credentials.json"));
+    let field = empty_instance().await;
+    seal_on(&field, 62).await;
+    let eid = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&issue.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap()
+    .engagement_id;
+    let (tess_id,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = 'tess'")
+        .fetch_one(&field)
+        .await
+        .unwrap();
+    let tess = user(tess_id, "tess");
+    let (foreign_entry,): (i64,) = sqlx::query_as(
+        "SELECT c.id FROM credentials c JOIN assets a ON a.id = c.asset_id
+         WHERE c.account = 'pm_found' AND a.name = 'DC01' AND c.origin_instance IS NOT NULL",
+    )
+    .fetch_one(&field)
+    .await
+    .expect("the PM's entry arrives on the field copy, on its asset");
+    // Sealed there with the field copy's own key, not copied as the PM's
+    // RFWT stored it, and nowhere plain.
+    let on_field = sealed_secret(&field, "pm_found").await;
+    assert!(seal::is_sealed(on_field.as_bytes()));
+    assert_ne!(on_field, sealed_secret(&hub, "pm_found").await);
+    assert!(!whole_database(&field).await.contains("Zz-from-the-pm"));
+    assert_eq!(
+        credentials::reveal(&field, eid, &tess, foreign_entry, Via::Page)
+            .await
+            .unwrap()
+            .as_str(),
+        "Zz-from-the-pm"
+    );
+    // The PM's entry is read-only on the field copy.
+    let valid = || Change {
+        status: Some("valid"),
+        ..Change::default()
+    };
+    assert!(
+        credentials::update(&field, eid, &tess, foreign_entry, valid())
+            .await
+            .is_err()
+    );
+    assert!(
+        credentials::delete(&field, eid, &tess, foreign_entry)
+            .await
+            .is_err()
+    );
+
+    // The tester's find reaches the PM.
+    let found = credentials::add(
+        &field,
+        eid,
+        &tess,
+        NewEntry {
+            kind: "hash",
+            system: "dc01",
+            account: "krbtgt",
+            secret: "Zz-from-the-tester",
+            ..NewEntry::default()
+        },
+    )
+    .await
+    .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.credentials.added, 1);
+    assert_eq!(applied.changes.credentials_left_out, 0);
+    assert!(
+        applied.changes.to_string().contains("credentials +1 ~0 -0"),
+        "{}",
+        applied.changes
+    );
+    let (hub_found,): (i64,) = sqlx::query_as(
+        "SELECT id FROM credentials WHERE account = 'krbtgt' AND origin_instance IS NOT NULL",
+    )
+    .fetch_one(&hub)
+    .await
+    .expect("the entry arrives under the tester's RFWT");
+    assert_eq!(
+        credentials::reveal(&hub, hub_eid, &pm(), hub_found, Via::Page)
+            .await
+            .unwrap()
+            .as_str(),
+        "Zz-from-the-tester"
+    );
+    assert!(!whole_database(&hub).await.contains("Zz-from-the-tester"));
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM credentials WHERE account = 'pm_found' AND origin_instance IS NULL"
+        )
+        .await,
+        1,
+        "the PM's own entry is not taken over by its relay"
+    );
+    // The activity log travelled with it, and names no secret.
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM activity WHERE action = 'credential.added'
+               AND summary = 'Added the hash of \"krbtgt\" for \"dc01\" to the credentials, Not tried'"
+        )
+        .await,
+        1
+    );
+
+    // A new secret and a new status follow from their owner. A return that
+    // changes nothing about an entry leaves its sealed value as it is.
+    let before = sealed_secret(&hub, "krbtgt").await;
+    let again = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&again.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.credentials, import::Count::default());
+    assert_eq!(sealed_secret(&hub, "krbtgt").await, before);
+    credentials::update(
+        &field,
+        eid,
+        &tess,
+        found,
+        Change {
+            secret: Some("Zz-rotated-by-tester"),
+            status: Some("valid"),
+            ..Change::default()
+        },
+    )
+    .await
+    .unwrap();
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.credentials.changed, 1);
+    assert_eq!(
+        credentials::reveal(&hub, hub_eid, &pm(), hub_found, Via::Page)
+            .await
+            .unwrap()
+            .as_str(),
+        "Zz-rotated-by-tester"
+    );
+    assert_eq!(
+        count(
+            &hub,
+            "SELECT COUNT(*) FROM credentials WHERE account = 'krbtgt' AND status = 'valid'"
+        )
+        .await,
+        1
+    );
+
+    // Removed by its owner, an entry is removed on the other side; then the
+    // final return hands what is left of the tester's to the PM.
+    credentials::delete(&hub, hub_eid, &pm(), pm_entry)
+        .await
+        .unwrap();
+    let again = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&again.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.credentials.removed, 1);
+    assert_eq!(
+        count(
+            &field,
+            "SELECT COUNT(*) FROM credentials WHERE account = 'krbtgt' AND origin_instance IS NULL"
+        )
+        .await,
+        1,
+        "the relay of the tester's own entry changed it"
+    );
+    assert_eq!(count(&field, "SELECT COUNT(*) FROM credentials").await, 1);
+    let last = make(&field, &field_dir.0, eid, Kind::Final, PASS, FAST)
+        .await
+        .unwrap();
+    apply(&hub, &hub_dir.0, &open(&last.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    let (adopted,): (i64,) = sqlx::query_as(
+        "SELECT id FROM credentials WHERE account = 'krbtgt' AND origin_instance IS NULL",
+    )
+    .fetch_one(&hub)
+    .await
+    .expect("the PM owns the tester's entry after the final return");
+    credentials::update(
+        &hub,
+        hub_eid,
+        &pm(),
+        adopted,
+        Change {
+            status: Some("changed"),
+            ..Change::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        credentials::reveal(&hub, hub_eid, &pm(), adopted, Via::Page)
+            .await
+            .unwrap()
+            .as_str(),
+        "Zz-rotated-by-tester"
+    );
+}
+
+#[tokio::test]
+async fn a_receiver_without_sealing_leaves_credentials_out_and_says_so() {
+    use crate::backend::credentials::{self, NewEntry, Via};
+    use import::{apply, import_issue, preview};
+    let hub_dir = TempDir::new("cred-plain-hub");
+    let field_dir = TempDir::new("cred-plain-field");
+    // The PM's RFWT does no hardening; the tester's seals its secrets.
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    assert!(!entries_of(&issue.file).contains_key("credentials.json"));
+    let field = empty_instance().await;
+    seal_on(&field, 63).await;
+    let done = import_issue(
+        &field,
+        &field_dir.0,
+        &open(&issue.file, PASS).unwrap(),
+        "tess",
+        true,
+    )
+    .await
+    .unwrap();
+    let (eid, tess) = (done.engagement_id, user(done.user_id, "tess"));
+    for (account, secret) in [
+        ("admin", "Zz-plain-canary-1"),
+        ("guest", "Zz-plain-canary-2"),
+    ] {
+        credentials::add(
+            &field,
+            eid,
+            &tess,
+            NewEntry {
+                kind: "password",
+                system: "portal",
+                account,
+                secret,
+                ..NewEntry::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    new_finding(&field, eid, done.user_id, "Arrives with the return").await;
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let opened = open(&back.file, PASS).unwrap();
+    assert_eq!(opened.contents.credentials.len(), 2);
+
+    // The preview and the import both say that two were left out, and why;
+    // everything else in the return is applied.
+    let previewed = preview(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    assert_eq!(previewed.changes.credentials_left_out, 2);
+    let applied = apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    assert_eq!(applied.changes.credentials_left_out, 2);
+    assert_eq!(applied.changes.credentials, import::Count::default());
+    let line = applied.changes.to_string();
+    assert!(
+        line.contains("2 stored credentials NOT imported (this RFWT does not seal its secrets)"),
+        "{line}"
+    );
+    assert!(
+        applied.changes.warnings.iter().any(|w| {
+            w.contains("2 stored credentials in this file were NOT imported")
+                && w.contains("RFWT_SECRETS_KEY_FILE")
+        }),
+        "{:?}",
+        applied.changes.warnings
+    );
+    assert!(has_finding(&hub, hub_eid, "Arrives with the return").await);
+    // The record of the package and the activity log keep the sentence.
+    let (note,): (String,) =
+        sqlx::query_as("SELECT note FROM packages WHERE direction = 'in' ORDER BY rowid DESC")
+            .fetch_one(&hub)
+            .await
+            .unwrap();
+    assert!(note.contains("2 stored credentials"), "{note}");
+    let (logged,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM activity WHERE action = 'package.imported'
+           AND summary LIKE '%2 stored credentials NOT imported%'",
+    )
+    .fetch_one(&hub)
+    .await
+    .unwrap();
+    assert_eq!(logged, 1);
+    // Nothing of them is stored: no row, and neither secret anywhere.
+    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM credentials")
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    let all = whole_database(&hub).await;
+    assert!(
+        !all.contains("Zz-plain-canary"),
+        "a secret was stored plain"
+    );
+
+    // Once the PM's RFWT seals its secrets, the next return brings them.
+    seal_on(&hub, 64).await;
+    let back = make(&field, &field_dir.0, eid, Kind::Return, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(&hub, &hub_dir.0, &open(&back.file, PASS).unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(applied.changes.credentials.added, 2);
+    assert_eq!(applied.changes.credentials_left_out, 0);
+    let (entry,): (i64,) = sqlx::query_as("SELECT id FROM credentials WHERE account = 'admin'")
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    assert_eq!(
+        credentials::reveal(&hub, hub_eid, &pm(), entry, Via::Page)
+            .await
+            .unwrap()
+            .as_str(),
+        "Zz-plain-canary-1"
+    );
+    assert!(!whole_database(&hub).await.contains("Zz-plain-canary"));
+}
+
+#[tokio::test]
+async fn a_return_cannot_plant_or_change_credentials_it_does_not_own() {
+    use crate::backend::credentials::{self, NewEntry, Via};
+    use import::apply;
+
+    let hub_dir = TempDir::new("cred-foreign-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    seal_on(&hub, 65).await;
+    let own = credentials::add(
+        &hub,
+        hub_eid,
+        &pm(),
+        NewEntry {
+            kind: "password",
+            system: "dc01.acme.test",
+            account: "pm_own",
+            secret: "Zz-the-pms-own",
+            status: "valid",
+            ..NewEntry::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (own_uuid,): (String,) = sqlx::query_as("SELECT uuid FROM credentials WHERE id = ?")
+        .bind(own)
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    let field_dir = TempDir::new("cred-foreign-field");
+    let (_field, _, mut opened) =
+        stranger_return(&hub, &hub_dir.0, hub_eid, &field_dir.0, "Honest finding").await;
+    let signer = opened.manifest.signer.instance_id.clone();
+    // That field copy does not seal its secrets, so it stored and relays
+    // nothing; what follows is what a dishonest one could send.
+    assert!(opened.contents.credentials.is_empty());
+
+    // One under a third RFWT's name, which no later import could change or
+    // remove; the PM's own entry rewritten, once as the PM's and once
+    // claimed as the sender's; and an honest one.
+    let (me,): (String,) = sqlx::query_as("SELECT id FROM instance")
+        .fetch_one(&hub)
+        .await
+        .unwrap();
+    opened.contents.credentials.extend([
+        credential_row(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "planted",
+            "Zz-planted",
+            "0123456789abcdef0123456789abcdef",
+        ),
+        CredentialData {
+            status: "invalid".into(),
+            ..credential_row(&own_uuid, "pm_own", "Zz-overwritten", &me)
+        },
+        CredentialData {
+            status: "invalid".into(),
+            ..credential_row(&own_uuid, "pm_own", "Zz-overwritten", &signer)
+        },
+        credential_row(
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "honest",
+            "Zz-honest",
+            &signer,
+        ),
+    ]);
+
+    let applied = apply(&hub, &hub_dir.0, &opened, true).await.unwrap();
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM credentials WHERE engagement_id = ? AND account = 'planted'",
+            hub_eid
+        )
+        .await,
+        0,
+        "an entry named as another RFWT's was added"
+    );
+    assert!(
+        applied
+            .changes
+            .warnings
+            .iter()
+            .any(|w| w.contains("another RFWT")),
+        "{:?}",
+        applied.changes.warnings
+    );
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM credentials
+             WHERE engagement_id = ? AND account = 'pm_own' AND status = 'valid'
+               AND origin_instance IS NULL",
+            hub_eid
+        )
+        .await,
+        1,
+        "a return changed or took over the PM's own entry"
+    );
+    assert_eq!(
+        credentials::reveal(&hub, hub_eid, &pm(), own, Via::Page)
+            .await
+            .unwrap()
+            .as_str(),
+        "Zz-the-pms-own",
+        "a return replaced the secret of the PM's own entry"
+    );
+    assert_eq!(
+        text(
+            &hub,
+            "SELECT origin_instance FROM credentials
+             WHERE engagement_id = ? AND account = 'honest'",
+            hub_eid
+        )
+        .await,
+        Some(signer),
+        "the sender's own entry is added under its own name"
+    );
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM credentials WHERE engagement_id = ?",
+            hub_eid
+        )
+        .await,
+        2
+    );
+    let all = whole_database(&hub).await;
+    for secret in ["Zz-planted", "Zz-overwritten", "Zz-honest"] {
+        assert!(!all.contains(secret), "{secret} is stored plain");
+    }
+
+    // What is not a kind or a status, or has no secret, refuses the package
+    // whole, on an RFWT that seals and on one that does not.
+    let plain_dir = TempDir::new("cred-foreign-plain-hub");
+    let (plain_hub, plain_eid) = hub_with_tester(&plain_dir.0).await;
+    for (hub, dir, eid) in [
+        (&hub, &hub_dir.0, hub_eid),
+        (&plain_hub, &plain_dir.0, plain_eid),
+    ] {
+        for broken in ["kind", "status", "secret"] {
+            let (_field, _, mut bad) = stranger_return(
+                hub,
+                dir,
+                eid,
+                &TempDir::new("cred-foreign-bad").0,
+                "Never arrives",
+            )
+            .await;
+            let bad_signer = bad.manifest.signer.instance_id.clone();
+            let mut row = credential_row(
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                "broken",
+                "Zz-broken",
+                &bad_signer,
+            );
+            match broken {
+                "kind" => row.kind = "certificate".into(),
+                "status" => row.status = "on fire".into(),
+                _ => row.secret = String::new(),
+            }
+            bad.contents.credentials.push(row);
+            let refused = apply(hub, dir, &bad, true).await.unwrap_err();
+            assert!(matches!(refused, PackageError::Format(_)), "{broken}");
+            assert!(!refused.to_string().contains("Zz-broken"));
+            assert!(!has_finding(hub, eid, "Never arrives").await);
+        }
+    }
+}
+
 // Live ----------------------------------------------------------------
 
 #[tokio::test]
@@ -3385,7 +4085,11 @@ async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
     assert_eq!(ret.manifest.omitted, vec![pm_file.clone()]);
     // A file that leaves evidence out says so in its format, so an RFWT
     // from before this existed refuses it as "newer", not as "tampered".
-    assert_eq!(ret.manifest.format, FORMAT_LEFT_OUT);
+    // This one goes to a PM's RFWT that reads packages in pieces, so it is
+    // written that way, which such an RFWT refuses as "newer" as well; the
+    // older format's own name for it is checked in
+    // `the_file_version_follows_what_the_other_side_reads`.
+    assert_eq!(ret.manifest.format, FORMAT_PIECES);
     let opened = open_with(&ret.file, Unlock::Key(&hub_key)).unwrap();
     assert_eq!(
         opened.contents.blobs.keys().collect::<Vec<_>>(),
@@ -3507,7 +4211,8 @@ async fn files_the_receiver_holds_are_left_out_and_never_taken_on_trust() {
         .await
         .unwrap();
     assert!(full.manifest.omitted.is_empty());
-    assert_eq!(full.manifest.format, FORMAT);
+    // Written in pieces, as every file for this PM's RFWT is by now.
+    assert_eq!(full.manifest.format, FORMAT_PIECES);
     let opened = open_with(&full.file, Unlock::Key(&hub_key)).unwrap();
     assert_eq!(opened.contents.blobs.len(), 3);
     apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
@@ -4202,16 +4907,9 @@ async fn evidence_and_log_entries_keep_their_asset_links_in_handoff_files() {
 }
 
 /// The start of a PNG that says it is `w` by `h` pixels.
-fn sized_png(w: u32, h: u32, tag: u8) -> Vec<u8> {
-    let mut v = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
-    v.extend_from_slice(&w.to_be_bytes());
-    v.extend_from_slice(&h.to_be_bytes());
-    v.extend_from_slice(&[tag; 16]);
-    v
-}
-
 #[tokio::test]
 async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
+    use crate::backend::redact_image::testing::{is_redacted, png as real_png};
     use crate::backend::{AppError, redaction};
     use crate::model::Region;
     use import::{apply, import_issue};
@@ -4219,67 +4917,100 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
     let hub_dir = TempDir::new("imgred-hub");
     let field_dir = TempDir::new("imgred-field");
     let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
-    let shot = one(
+    // A screenshot that is a real picture; the example's own is not.
+    let original = real_png(100, 50, 3);
+    let finding = one(
+        &hub,
+        "SELECT MIN(id) FROM findings WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let shot = files::store_screenshot(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        EvidenceOwner::Finding(finding),
+        1,
+        "Admin console",
+        "admin.png",
+        &original,
+    )
+    .await
+    .unwrap()
+    .id;
+    let not_a_picture = one(
         &hub,
         "SELECT MIN(id) FROM evidence WHERE engagement_id = ? AND kind = 'screenshot'",
         hub_eid,
     )
     .await;
+    assert_ne!(not_a_picture, shot);
     let boxes = [Region {
         x: 10,
         y: 10,
         w: 20,
         h: 20,
     }];
-    let copy = sized_png(100, 50, 7);
     let tess = user(2, "tess");
 
-    // Refused: no box, a box outside the image, something that is no PNG.
-    for (bytes, regions) in [
-        (copy.clone(), vec![]),
-        (
-            copy.clone(),
-            vec![Region {
-                x: 90,
-                y: 10,
-                w: 20,
-                h: 20,
-            }],
-        ),
-        (b"GIF89a not a png".to_vec(), boxes.to_vec()),
+    // Refused: no box, a box outside the image, boxes drawn on a picture of
+    // another size, and a file that cannot be decoded.
+    let outside = [Region {
+        x: 90,
+        y: 10,
+        w: 20,
+        h: 20,
+    }];
+    for (id, regions, seen, why) in [
+        (shot, &[][..], Some((100, 50)), "at least one box"),
+        (shot, &outside[..], Some((100, 50)), "outside the image"),
+        (shot, &boxes[..], Some((50, 100)), "as 50 by 100 pixels"),
+        (not_a_picture, &boxes[..], None, "could not be read"),
     ] {
-        assert!(matches!(
-            redaction::save_image(
-                &hub,
-                &hub_dir.0,
-                hub_eid,
-                &pm(),
-                true,
-                shot,
-                &bytes,
-                &regions
-            )
-            .await,
-            Err(AppError::Invalid(_))
-        ));
+        match redaction::save_image(&hub, &hub_dir.0, hub_eid, &pm(), true, id, regions, seen).await
+        {
+            Err(AppError::Invalid(message)) => assert!(message.contains(why), "{message}"),
+            other => panic!("expected a refusal about {why}, got {other:?}"),
+        }
     }
     assert_eq!(redaction::shown_file(&hub, shot).await.unwrap(), None);
 
-    let info = redaction::save_image(&hub, &hub_dir.0, hub_eid, &pm(), true, shot, &copy, &boxes)
-        .await
-        .unwrap();
+    let info = redaction::save_image(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        &pm(),
+        true,
+        shot,
+        &boxes,
+        Some((100, 50)),
+    )
+    .await
+    .unwrap();
     assert_eq!(info.spans, 1);
     let (name, mime) = redaction::shown_file(&hub, shot).await.unwrap().unwrap();
     assert_eq!(mime, "image/png");
-    assert_eq!(std::fs::read(hub_dir.0.join(&name)).unwrap(), copy);
+    // The copy was made here: the original with that box black, nothing else.
+    let copy = std::fs::read(hub_dir.0.join(&name)).unwrap();
+    assert!(is_redacted(&original, &copy, &boxes));
+    assert_eq!(info.redacted_sha256, files::sha256_hex(&copy));
     // The original file and its hash are as they were.
-    let (original_sha,): (String,) = sqlx::query_as("SELECT sha256 FROM evidence WHERE id = ?")
-        .bind(shot)
-        .fetch_one(&hub)
-        .await
-        .unwrap();
+    let (original_sha, original_name): (String, String) =
+        sqlx::query_as("SELECT sha256, file_name FROM evidence WHERE id = ?")
+            .bind(shot)
+            .fetch_one(&hub)
+            .await
+            .unwrap();
     assert_eq!(info.original_sha256, original_sha);
     assert_ne!(info.redacted_sha256, original_sha);
+    assert_eq!(
+        std::fs::read(hub_dir.0.join(&original_name)).unwrap(),
+        original
+    );
+    // Every stored copy holds when checked again, as `rfwt-server verify` does.
+    let reports = redaction::verify_copies(&hub, &hub_dir.0).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!((reports[0].evidence_id, &reports[0].problem), (shot, &None));
 
     // The original: the PM and the person who made the copy, nobody else.
     redaction::allow_original_file(&hub, hub_eid, &pm(), true, true, shot)
@@ -4320,7 +5051,7 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
         .engagement_id;
     let field_shot = one(
         &field,
-        "SELECT MIN(id) FROM evidence WHERE engagement_id = ? AND kind = 'screenshot'",
+        "SELECT id FROM evidence WHERE engagement_id = ? AND title = 'Admin console'",
         eid,
     )
     .await;
@@ -4384,7 +5115,15 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
 
     // Made again, the old copy's file goes; removed, the original shows again
     // and the next file takes the redaction away on the field copy too.
-    let second = sized_png(100, 50, 8);
+    let more = [
+        boxes[0],
+        Region {
+            x: 60,
+            y: 5,
+            w: 30,
+            h: 8,
+        },
+    ];
     redaction::save_image(
         &hub,
         &hub_dir.0,
@@ -4392,13 +5131,40 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
         &pm(),
         true,
         shot,
-        &second,
-        &boxes,
+        &more,
+        Some((100, 50)),
     )
     .await
     .unwrap();
     assert!(!hub_dir.0.join(&name).exists());
     let (second_name, _) = redaction::shown_file(&hub, shot).await.unwrap().unwrap();
+    assert!(is_redacted(
+        &original,
+        &std::fs::read(hub_dir.0.join(&second_name)).unwrap(),
+        &more
+    ));
+    // The replaced copy reaches the field copy as a change, checked again.
+    let replaced = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let applied = apply(
+        &field,
+        &field_dir.0,
+        &open(&replaced.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.changes.redactions.changed, 1, "{}", applied.changes);
+    let (field_second, _) = redaction::shown_file(&field, field_shot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(is_redacted(
+        &original,
+        &std::fs::read(field_dir.0.join(&field_second)).unwrap(),
+        &more
+    ));
     redaction::remove(&hub, hub_eid, &pm(), true, shot)
         .await
         .unwrap();
@@ -4421,7 +5187,236 @@ async fn a_redacted_screenshot_is_shown_and_sent_as_its_copy() {
         redaction::shown_file(&field, field_shot).await.unwrap(),
         None
     );
-    assert!(!field_dir.0.join(&field_name).exists());
+    assert!(!field_dir.0.join(&field_second).exists());
+}
+
+/// A handoff file is made on another RFWT, so the redacted copy of a
+/// screenshot in it is held against the original and its boxes before it is
+/// stored: on a first import, and when it replaces a copy already here.
+#[tokio::test]
+async fn an_imported_copy_must_be_its_original_with_the_boxes_painted() {
+    use crate::backend::redact_image::testing::{
+        is_redacted, png as real_png, with_pixel_changed, written_again,
+    };
+    use crate::backend::redaction;
+    use crate::model::Region;
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("imgcheck-hub");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let original = real_png(100, 50, 3);
+    let finding = one(
+        &hub,
+        "SELECT MIN(id) FROM findings WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+    let shot = files::store_screenshot(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        EvidenceOwner::Finding(finding),
+        1,
+        "Admin console",
+        "admin.png",
+        &original,
+    )
+    .await
+    .unwrap()
+    .id;
+    let boxes = [Region {
+        x: 10,
+        y: 10,
+        w: 20,
+        h: 20,
+    }];
+    redaction::save_image(&hub, &hub_dir.0, hub_eid, &pm(), true, shot, &boxes, None)
+        .await
+        .unwrap();
+    let issue = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let good = open(&issue.file, PASS).unwrap();
+    let good_copy = {
+        let r = good.contents.redactions.iter().find(|r| r.image.is_some());
+        good.contents.blobs[&r.unwrap().redacted_sha256].clone()
+    };
+    assert!(is_redacted(&original, &good_copy, &boxes));
+    let another = real_png(100, 50, 9);
+
+    // The package with its copy swapped for `bytes`, as its maker could.
+    let with_copy = |bytes: &[u8]| {
+        let mut pkg = open(&issue.file, PASS).unwrap();
+        let sha = files::sha256_hex(bytes);
+        pkg.contents.blobs.insert(sha.clone(), bytes.to_vec());
+        pkg.contents
+            .redactions
+            .iter_mut()
+            .find(|r| r.image.is_some())
+            .unwrap()
+            .redacted_sha256 = sha;
+        pkg
+    };
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        (
+            "hides nothing: the original, written again",
+            written_again(&original),
+            "inside a box and is not black",
+        ),
+        (
+            "hides nothing: the original's own file",
+            original.clone(),
+            "inside a box and is not black",
+        ),
+        (
+            "one pixel inside the box left unpainted",
+            with_pixel_changed(&good_copy, 29, 29),
+            "pixel at 29, 29 is inside a box",
+        ),
+        (
+            "one pixel changed outside the box",
+            with_pixel_changed(&good_copy, 30, 29),
+            "outside its boxes, first at pixel 30, 29",
+        ),
+        (
+            "another picture under the same title",
+            another.clone(),
+            "outside its boxes, first at pixel 0, 0",
+        ),
+        ("another size", real_png(120, 50, 3), "size of the original"),
+        (
+            "cut short",
+            good_copy[..good_copy.len() / 2].to_vec(),
+            "could not be read",
+        ),
+    ];
+
+    // A first import: refused, and nothing of the copy is kept.
+    for (what, bytes, why) in &cases {
+        let dir = TempDir::new("imgcheck-first");
+        let field = empty_instance().await;
+        let refused = import_issue(&field, &dir.0, &with_copy(bytes), "tess", true)
+            .await
+            .expect_err(what);
+        let message = refused.to_string();
+        assert!(
+            message.contains("Admin console") && message.contains(why),
+            "{what}: {message}"
+        );
+        let (stored,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM evidence_redactions")
+            .fetch_one(&field)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "{what}");
+        let left = std::fs::read_dir(&dir.0).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "{what}: no file of a refused import stays");
+    }
+    // The copy is checked against the screenshot here, not against a file
+    // the package points at.
+    let mut repointed = open(&issue.file, PASS).unwrap();
+    let other_sha = files::sha256_hex(&another);
+    repointed.contents.blobs.insert(other_sha.clone(), another);
+    repointed
+        .contents
+        .redactions
+        .iter_mut()
+        .find(|r| r.image.is_some())
+        .unwrap()
+        .original_sha256 = other_sha;
+    let dir = TempDir::new("imgcheck-repointed");
+    let message = import_issue(&empty_instance().await, &dir.0, &repointed, "tess", true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("made from a different file"), "{message}");
+
+    // A correct copy is accepted; then each bad one, arriving as a change to
+    // it, is refused and the copy already here stays.
+    let field_dir = TempDir::new("imgcheck-field");
+    let field = empty_instance().await;
+    let eid = import_issue(&field, &field_dir.0, &good, "tess", true)
+        .await
+        .unwrap()
+        .engagement_id;
+    let field_shot = one(
+        &field,
+        "SELECT id FROM evidence WHERE engagement_id = ? AND title = 'Admin console'",
+        eid,
+    )
+    .await;
+    let shown = redaction::shown_file(&field, field_shot).await.unwrap();
+    let (kept, _) = shown.clone().unwrap();
+    // The hub's next file, which the field copy has not had yet.
+    let update = make(&hub, &hub_dir.0, hub_eid, Kind::Issue, PASS, FAST)
+        .await
+        .unwrap();
+    let with_copy = |bytes: &[u8]| {
+        let mut pkg = open(&update.file, PASS).unwrap();
+        let sha = files::sha256_hex(bytes);
+        pkg.contents.blobs.insert(sha.clone(), bytes.to_vec());
+        pkg.contents
+            .redactions
+            .iter_mut()
+            .find(|r| r.image.is_some())
+            .unwrap()
+            .redacted_sha256 = sha;
+        pkg
+    };
+    for (what, bytes, why) in &cases {
+        for preview in [true, false] {
+            let message = apply(&field, &field_dir.0, &with_copy(bytes), preview)
+                .await
+                .expect_err(what)
+                .to_string();
+            assert!(message.contains(why), "{what}: {message}");
+        }
+        assert_eq!(
+            redaction::shown_file(&field, field_shot).await.unwrap(),
+            shown,
+            "{what}"
+        );
+        assert_eq!(std::fs::read(field_dir.0.join(&kept)).unwrap(), good_copy);
+    }
+    // The same file again changes nothing and decodes nothing.
+    let again = apply(
+        &field,
+        &field_dir.0,
+        &open(&update.file, PASS).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.changes.redactions.changed, 0, "{}", again.changes);
+    assert_eq!(
+        redaction::verify_copies(&field, &field_dir.0)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.problem.is_some())
+            .count(),
+        0
+    );
+
+    // A copy stored before copies were checked is found by the check that
+    // `rfwt-server verify` runs, and is left where it is.
+    let unpainted = written_again(&original);
+    std::fs::write(field_dir.0.join(&kept), &unpainted).unwrap();
+    sqlx::query("UPDATE evidence_redactions SET redacted_sha256 = ? WHERE evidence_id = ?")
+        .bind(files::sha256_hex(&unpainted))
+        .bind(field_shot)
+        .execute(&field)
+        .await
+        .unwrap();
+    let reports = redaction::verify_copies(&field, &field_dir.0)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    let problem = reports[0].problem.as_deref().unwrap();
+    assert!(
+        problem.contains("inside a box and is not black"),
+        "{problem}"
+    );
+    assert_eq!(std::fs::read(field_dir.0.join(&kept)).unwrap(), unpainted);
 }
 
 #[tokio::test]
@@ -4812,3 +5807,260 @@ async fn a_receipt_after_a_return_keeps_later_returns_small() {
     let applied = apply(&hub, &hub_dir.0, &last, false).await.unwrap();
     assert_eq!(applied.receipt_for, None);
 }
+
+// Sealed secrets (backend::seal) -------------------------------------------
+
+fn secrets_key(byte: u8) -> crate::backend::seal::KeySource {
+    crate::backend::seal::KeySource::Key(zeroize::Zeroizing::new([byte; 32]))
+}
+
+/// Whether the handoff secrets and the private key of `pool` are stored
+/// sealed. Panics if some are and some are not.
+async fn stores_sealed_secrets(pool: &SqlitePool) -> bool {
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+        "SELECT CAST(secret AS BLOB) FROM handoff_pairings
+         UNION ALL SELECT private_key FROM instance",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(rows.len() >= 2, "a handoff secret and a private key");
+    let sealed = rows
+        .iter()
+        .filter(|(v,)| crate::backend::seal::is_sealed(v))
+        .count();
+    assert!(sealed == 0 || sealed == rows.len(), "half sealed");
+    sealed > 0
+}
+
+/// One whole handoff: a file and a code out, a return back, feedback out and
+/// a second return back, with nothing typed after the code.
+async fn handoff_round(seal_hub: bool, seal_field: bool) {
+    use crate::backend::seal;
+    use collect::{Lock, make_for};
+    use crypto::Mode;
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("seal-hub");
+    let field_dir = TempDir::new("seal-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    // The PM's RFWT had its key before sealing was turned on; the field copy
+    // is new and makes its key already sealed.
+    let hub_key = key_of(&hub).await;
+    if seal_hub {
+        assert!(matches!(
+            seal::start(&hub, Some(&secrets_key(21))).await,
+            Ok(seal::Started::Sealed {
+                turned_on: true,
+                sealed_now: 1
+            })
+        ));
+    }
+    let field = empty_instance().await;
+    if seal_field {
+        seal::start(&field, Some(&secrets_key(22))).await.unwrap();
+    }
+    // Sealing does not change who this RFWT is or how it signs.
+    assert_eq!(key_of(&hub).await.to_bytes(), hub_key.to_bytes());
+
+    // 1. The handoff file. What travels is the plain one-time secret, inside
+    //    the encrypted and signed file; nothing sealed leaves this RFWT.
+    let handoff = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let in_file = handoff.0.manifest.pairing.clone().unwrap();
+    let secret = in_file.secret.unwrap();
+    assert_eq!(secret.len(), 64);
+    assert!(secret.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        handoff.0.manifest.signer.instance_id,
+        crate::backend::identity::fingerprint(&hub_key.verifying_key().to_bytes())
+    );
+    let archive = crypto::decrypt(&handoff.0.file, &handoff.1).unwrap();
+    assert!(!archive.windows(7).any(|w| w == b"sealed:"));
+    assert_eq!(stores_sealed_secrets(&hub).await, seal_hub);
+
+    // 2. The field copy opens it with the code and keeps the secret.
+    let opened = open(&handoff.0.file, &handoff.1).unwrap();
+    let done = import_issue(&field, &field_dir.0, &opened, "tess", false)
+        .await
+        .unwrap();
+    let eid = done.engagement_id;
+    assert_eq!(stores_sealed_secrets(&field).await, seal_field);
+
+    // 3. A return: encrypted to the PM's key, with the proof made from the
+    //    secret. The PM's RFWT accepts it with no fingerprint check.
+    new_finding(&field, eid, done.user_id, "Stored XSS").await;
+    let ret = make_for(&field, &field_dir.0, eid, Kind::Return, Lock::Manager)
+        .await
+        .unwrap();
+    assert_eq!(crypto::mode(&ret.file).unwrap(), Mode::Key);
+    assert_eq!(
+        ret.manifest.pairing.as_ref().unwrap().proof.as_deref(),
+        Some(
+            pairing::proof(
+                &secret,
+                &ret.manifest.signer.public_key,
+                &ret.manifest.engagement_uuid
+            )
+            .as_str()
+        )
+    );
+    let opened = open_with(&ret.file, Unlock::Key(&key_of(&hub).await)).unwrap();
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "Stored XSS").await);
+
+    // 4. Feedback goes back encrypted to the field copy's key.
+    let feedback = make_for(
+        &hub,
+        &hub_dir.0,
+        hub_eid,
+        Kind::Issue,
+        Lock::Person { user_id: 2 },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crypto::mode(&feedback.file).unwrap(), Mode::Key);
+    let opened = open_with(&feedback.file, Unlock::Key(&key_of(&field).await)).unwrap();
+    apply(&field, &field_dir.0, &opened, false).await.unwrap();
+
+    // 5. The next return still imports with nothing typed.
+    new_finding(&field, eid, done.user_id, "IDOR on invoices").await;
+    let opened = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "IDOR on invoices").await);
+
+    assert_eq!(stores_sealed_secrets(&hub).await, seal_hub);
+    assert_eq!(stores_sealed_secrets(&field).await, seal_field);
+    for pool in [&hub, &field] {
+        let chains = activity::verify(pool).await.unwrap();
+        assert!(chains.iter().all(|c| c.problem.is_none()), "{chains:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_whole_handoff_round_works_with_sealed_secrets() {
+    handoff_round(true, true).await;
+}
+
+#[tokio::test]
+async fn a_handoff_round_works_when_only_one_side_seals() {
+    handoff_round(true, false).await;
+    handoff_round(false, true).await;
+}
+
+#[tokio::test]
+async fn after_a_lost_key_the_engagement_is_handed_off_again() {
+    use crate::backend::seal;
+    use import::apply;
+
+    let hub_dir = TempDir::new("lost-hub");
+    let old_dir = TempDir::new("lost-old");
+    let new_dir = TempDir::new("lost-new");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    seal::start(&hub, Some(&secrets_key(23))).await.unwrap();
+    let old_key = key_of(&hub).await;
+
+    // A paired field copy, and a second handoff code not used yet.
+    let first = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let (old_field, old_eid, old_user) = field_copy_from(&first, &old_dir.0, "tess").await;
+    new_finding(&old_field, old_eid, old_user, "Before the loss").await;
+    let opened = return_of(&old_field, &old_dir.0, old_eid, Kind::Return, &old_key).await;
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    let findings = one(
+        &hub,
+        "SELECT COUNT(*) FROM findings WHERE engagement_id = ?",
+        hub_eid,
+    )
+    .await;
+
+    // The key is lost: the sealed secrets are discarded.
+    let discarded = seal::discard(&hub).await.unwrap();
+    assert!(discarded.identity && discarded.handoffs >= 1);
+    assert_eq!(seal::start(&hub, None).await, Ok(seal::Started::Plain));
+    let new_key = key_of(&hub).await;
+    assert_ne!(new_key.to_bytes(), old_key.to_bytes());
+    // Findings and the record of what happened are untouched.
+    assert_eq!(
+        one(
+            &hub,
+            "SELECT COUNT(*) FROM findings WHERE engagement_id = ?",
+            hub_eid
+        )
+        .await,
+        findings
+    );
+    assert!(has_finding(&hub, hub_eid, "Before the loss").await);
+
+    // The old field copy's returns are encrypted to the old key, which is
+    // gone: nothing opens them any more.
+    new_finding(&old_field, old_eid, old_user, "Sent to the old key").await;
+    let stale = collect::make_for(
+        &old_field,
+        &old_dir.0,
+        old_eid,
+        Kind::Return,
+        collect::Lock::Manager,
+    )
+    .await
+    .unwrap();
+    assert!(open_with(&stale.file, Unlock::Key(&new_key)).is_err());
+
+    // A new handoff file pairs a new field copy, and its return comes in.
+    let second = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    // The old field copy does not take the new file: it was issued by what
+    // is, to it, another RFWT. The pentester makes a new copy from the file.
+    let opened = open(&second.0.file, &second.1).unwrap();
+    assert!(matches!(
+        apply(&old_field, &old_dir.0, &opened, false).await,
+        Err(PackageError::Rejected(_))
+    ));
+    let (field, eid, user) = field_copy_from(&second, &new_dir.0, "tess").await;
+    assert!(has_finding(&field, eid, "Before the loss").await);
+    new_finding(&field, eid, user, "After the loss").await;
+    let opened = return_of(&field, &new_dir.0, eid, Kind::Return, &new_key).await;
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "After the loss").await);
+    let chains = activity::verify(&hub).await.unwrap();
+    assert!(chains.iter().all(|c| c.problem.is_none()), "{chains:?}");
+}
+
+#[tokio::test]
+async fn a_field_copy_that_lost_its_key_comes_back_with_a_new_handoff_file() {
+    use crate::backend::seal;
+    use import::{apply, import_issue};
+
+    let hub_dir = TempDir::new("lostf-hub");
+    let field_dir = TempDir::new("lostf-field");
+    let (hub, hub_eid) = hub_with_tester(&hub_dir.0).await;
+    let hub_key = key_of(&hub).await;
+    let field = empty_instance().await;
+    seal::start(&field, Some(&secrets_key(24))).await.unwrap();
+    let first = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let opened = open(&first.0.file, &first.1).unwrap();
+    let done = import_issue(&field, &field_dir.0, &opened, "tess", false)
+        .await
+        .unwrap();
+    let eid = done.engagement_id;
+    let opened = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+
+    // The field copy loses its key. Its work is still there.
+    new_finding(&field, eid, done.user_id, "Found before the loss").await;
+    let discarded = seal::discard(&field).await.unwrap();
+    assert!(discarded.identity && discarded.handoffs == 1);
+    assert_eq!(seal::start(&field, None).await, Ok(seal::Started::Plain));
+    assert!(has_finding(&field, eid, "Found before the loss").await);
+
+    // The PM makes a new handoff file for tess; the same field copy takes it
+    // with the new code, and its next return brings the work in.
+    let second = hand_off(&hub, &hub_dir.0, hub_eid, 2).await;
+    let opened = open(&second.0.file, &second.1).unwrap();
+    apply(&field, &field_dir.0, &opened, false).await.unwrap();
+    let opened = return_of(&field, &field_dir.0, eid, Kind::Return, &hub_key).await;
+    apply(&hub, &hub_dir.0, &opened, false).await.unwrap();
+    assert!(has_finding(&hub, hub_eid, "Found before the loss").await);
+}
+
+// Packages written in pieces ----------------------------------------------------
+
+#[path = "tests_pieces.rs"]
+mod pieces;

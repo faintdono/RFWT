@@ -232,6 +232,13 @@ pub async fn record_incoming(
     .bind(&m.parent_id)
     .execute(&mut *conn)
     .await?;
+    // What the signer's RFWT reads, as its newest accepted package says: the
+    // next package made for it is written to suit.
+    sqlx::query("UPDATE peers SET package_format = ? WHERE instance_id = ?")
+        .bind(i64::from(m.reads.unwrap_or(0)))
+        .bind(&m.signer.instance_id)
+        .execute(&mut *conn)
+        .await?;
     for head in &m.chains {
         sqlx::query(
             "INSERT INTO package_chain_heads (package_id, instance_id, lseq, hash)

@@ -45,7 +45,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::PackageError;
 
-const MAGIC: &[u8; 8] = b"RFWTPKG\0";
+pub(super) const MAGIC: &[u8; 8] = b"RFWTPKG\0";
 const VERSION: u16 = 1;
 const KDF_ARGON2ID: u8 = 1;
 pub const HEADER_LEN: usize = 8 + 2 + 1 + 12 + 16 + 24;
@@ -72,11 +72,28 @@ pub fn mode(file: &[u8]) -> Result<Mode, PackageError> {
     match (u16::from_be_bytes([file[8], file[9]]), file[10]) {
         (VERSION, KDF_ARGON2ID) => Ok(Mode::Passphrase),
         (VERSION_KEY, KEX_X25519) => Ok(Mode::Key),
-        (version, _) if version != VERSION && version != VERSION_KEY => Err(PackageError::format(
-            format!("package format {version} is not supported by this version of RFWT"),
-        )),
+        // Written in pieces (see `stream`): the same two locks.
+        (super::stream::VERSION, KDF_ARGON2ID) => Ok(Mode::Passphrase),
+        (super::stream::VERSION, KEX_X25519) => Ok(Mode::Key),
+        (version, _)
+            if version != VERSION
+                && version != VERSION_KEY
+                && version != super::stream::VERSION =>
+        {
+            Err(PackageError::format(format!(
+                "package format {version} is not supported by this version of RFWT"
+            )))
+        }
         _ => Err(PackageError::format("unknown key derivation")),
     }
+}
+
+/// Whether a file that starts with these bytes is written in pieces (file
+/// version 3) and must not be read whole.
+pub fn in_pieces(start: &[u8]) -> bool {
+    start.len() >= 10
+        && &start[..8] == MAGIC
+        && u16::from_be_bytes([start[8], start[9]]) == super::stream::VERSION
 }
 
 fn shared_key(shared: &[u8; 32], one_time: &[u8; 32], recipient: &[u8; 32]) -> [u8; 32] {
@@ -89,7 +106,7 @@ fn shared_key(shared: &[u8; 32], one_time: &[u8; 32], recipient: &[u8; 32]) -> [
 }
 
 /// The X25519 form of an RFWT's Ed25519 public key.
-fn x25519_public(ed25519_public: &[u8; 32]) -> Result<[u8; 32], PackageError> {
+pub(super) fn x25519_public(ed25519_public: &[u8; 32]) -> Result<[u8; 32], PackageError> {
     Ok(VerifyingKey::from_bytes(ed25519_public)
         .map_err(|_| PackageError::format("bad recipient key"))?
         .to_montgomery()
@@ -141,6 +158,12 @@ pub fn open_sealed(file: &[u8], key: &SigningKey) -> Result<Vec<u8>, PackageErro
     if mode(file)? != Mode::Key || file.len() < KEY_HEADER_LEN + 16 {
         return Err(PackageError::format("not a package encrypted to a key"));
     }
+    let version = u16::from_be_bytes([file[8], file[9]]);
+    if version != VERSION_KEY {
+        return Err(PackageError::format(format!(
+            "package format {version} is not supported by this version of RFWT"
+        )));
+    }
     let one_time: [u8; 32] = file[11..43].try_into().expect("32 bytes");
     let recipient: [u8; 32] = file[43..75].try_into().expect("32 bytes");
     let nonce: [u8; 24] = file[75..99].try_into().expect("24 bytes");
@@ -191,7 +214,7 @@ impl KdfParams {
 
     /// Upper bounds accepted when opening, so a crafted header cannot make
     /// the reader allocate gigabytes or spin for minutes.
-    fn within_limits(&self) -> bool {
+    pub(super) fn within_limits(&self) -> bool {
         (8..=1024 * 1024).contains(&self.m_cost_kib)
             && (1..=16).contains(&self.t_cost)
             && (1..=8).contains(&self.p_cost)
@@ -214,7 +237,11 @@ impl Randomness {
     }
 }
 
-fn derive_key(passphrase: &str, salt: &[u8], p: KdfParams) -> Result<[u8; 32], PackageError> {
+pub(super) fn derive_key(
+    passphrase: &str,
+    salt: &[u8],
+    p: KdfParams,
+) -> Result<[u8; 32], PackageError> {
     let params = Params::new(p.m_cost_kib, p.t_cost, p.p_cost, Some(32))
         .map_err(|_| PackageError::format("invalid key derivation settings"))?;
     let mut key = [0u8; 32];

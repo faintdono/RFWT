@@ -120,7 +120,9 @@ pub fn routes(setup: Arc<Setup>, app: AppState) -> Router {
         .route("/setup/account", post(create_account))
         .route(
             "/setup/handoff",
-            post(open_handoff).layer(DefaultBodyLimit::max(package::MAX_PACKAGE_BYTES)),
+            // No fixed limit: the file is taken in pieces to disk, and only
+            // after the setup code, which the form sends first (see below).
+            post(open_handoff).layer(DefaultBodyLimit::disable()),
         )
         .route("/setup/handoff/confirm", post(confirm_handoff))
         .layer(axum::middleware::from_fn(crate::security_headers))
@@ -209,20 +211,50 @@ async fn create_account(
 
 /// `POST /setup/handoff`: opens the PM's file and shows who signed it. Nothing
 /// is imported until the person confirms.
-async fn open_handoff(State(state): State<SetupState>, mut form: Multipart) -> Response {
+///
+/// Nobody is signed in yet, so the setup code is what allows the upload: the
+/// form sends it before the file, and a file that arrives without the right
+/// code before it is not read. The file then goes to disk as it arrives, up
+/// to the package limit and only while enough disk is free.
+async fn open_handoff(
+    State(state): State<SetupState>,
+    headers: axum::http::HeaderMap,
+    mut form: Multipart,
+) -> Response {
+    use crate::package_io::{self, Refused};
+
     let setup = &state.setup;
-    let (mut code, mut passphrase, mut bytes) = (String::new(), String::new(), None);
+    let files_dir = &state.app.files_dir;
+    let limit = package_io::upload_limit();
+    let (mut code, mut passphrase, mut upload) = (String::new(), String::new(), None);
+    let mut refused = None;
     loop {
         match form.next_field().await {
             Ok(Some(field)) => match field.name() {
                 Some("code") => code = field.text().await.unwrap_or_default(),
                 Some("passphrase") => passphrase = field.text().await.unwrap_or_default(),
-                Some("file") => bytes = field.bytes().await.ok(),
+                Some("file") if setup.code_matches(&code) && !setup.is_done() => {
+                    let taken = match package_io::admit(
+                        files_dir,
+                        package_io::declared_len(&headers),
+                        limit,
+                    ) {
+                        Ok(()) => package_io::receive(field, files_dir, limit).await,
+                        Err(why) => Err(why),
+                    };
+                    match taken {
+                        Ok(received) => upload = Some(received),
+                        Err(why) => {
+                            refused = Some(why);
+                            break;
+                        }
+                    }
+                }
                 _ => {}
             },
             Ok(None) => break,
             Err(_) => {
-                bytes = None;
+                upload = None;
                 break;
             }
         }
@@ -240,15 +272,35 @@ async fn open_handoff(State(state): State<SetupState>, mut form: Multipart) -> R
     if !setup.code_matches(&code) {
         return fail("That setup code is not right. It is shown where RFWT was started.");
     }
-    let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
+    match refused {
+        Some(Refused::TooLarge) => {
+            return fail(
+                "That file is larger than the largest package this RFWT takes \
+                 (RFWT_MAX_PACKAGE_GB).",
+            );
+        }
+        Some(Refused::DiskFull) => return fail(package::disk::MSG_DISK_FULL),
+        Some(Refused::Failed) => {
+            return fail("The upload broke off before the whole file arrived. Try again.");
+        }
+        None => {}
+    }
+    let Some(upload) = upload.filter(|u| u.len > 0) else {
         return fail("Choose the handoff file your PM sent (it ends in .rfwtpkg).");
     };
     // A handoff code is accepted however it was typed; anything else is a
-    // passphrase the PM chose, exactly as typed.
-    let opened = match package::open_typed(&bytes, &passphrase) {
+    // passphrase the PM chose, exactly as typed. The evidence files of a
+    // package written in pieces are unpacked beside the upload and checked;
+    // they wait there, outside the workspace, until the person confirms.
+    let opened = package::open_file_typed(&upload.path(), &passphrase, files_dir);
+    drop(upload);
+    let opened = match opened {
         Ok(opened) => opened,
         Err(PackageError::WrongPassphraseOrDamaged) => {
             return fail("Wrong code or passphrase, or the file is damaged.");
+        }
+        Err(PackageError::Invalid(m)) if m == package::disk::MSG_DISK_FULL => {
+            return fail(package::disk::MSG_DISK_FULL);
         }
         Err(PackageError::Invalid(_)) => {
             return fail(
