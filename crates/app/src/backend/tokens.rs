@@ -133,8 +133,23 @@ pub async fn authenticate_bearer(
     })
 }
 
+/// Whether the token may read the secrets of stored credentials (see
+/// [`super::credentials`]). Asked of the database each time, so it holds
+/// for the token as it is now. A token has this only if it was chosen when
+/// the token was made; a token that is gone has it not.
+pub async fn may_read_secrets(pool: &SqlitePool, token_id: i64) -> Result<bool, AppError> {
+    let row: Option<(bool,)> =
+        sqlx::query_as("SELECT read_secrets FROM api_tokens WHERE id = ? AND revoked_at IS NULL")
+            .bind(token_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.is_some_and(|(allowed,)| allowed))
+}
+
 /// Generates a new API token and stores its SHA-256 hash.
 /// `expires_in_days`: `None` or `Some(0)` means no expiration.
+/// The token cannot read the secrets of stored credentials; see
+/// [`create_with`].
 pub async fn create(
     pool: &SqlitePool,
     creator_user_id: i64,
@@ -142,6 +157,30 @@ pub async fn create(
     scope: TokenScope,
     engagement_id: Option<i64>,
     expires_in_days: Option<i64>,
+) -> Result<CreatedApiToken, AppError> {
+    create_with(
+        pool,
+        creator_user_id,
+        name,
+        scope,
+        engagement_id,
+        expires_in_days,
+        false,
+    )
+    .await
+}
+
+/// [`create`], saying whether the token may read the secrets of stored
+/// credentials. That is a permission of its own, apart from the scope, and
+/// cannot be given to a token later.
+pub async fn create_with(
+    pool: &SqlitePool,
+    creator_user_id: i64,
+    name: &str,
+    scope: TokenScope,
+    engagement_id: Option<i64>,
+    expires_in_days: Option<i64>,
+    read_secrets: bool,
 ) -> Result<CreatedApiToken, AppError> {
     let name = required("Token name", name, 100)?;
     let engagement_name = match engagement_id {
@@ -179,8 +218,8 @@ pub async fn create(
     let hash = token_hash(&token);
 
     let (id, expires_iso): (i64, Option<String>) = sqlx::query_as(
-        "INSERT INTO api_tokens (name, token_prefix, token_hash, scope, engagement_id, created_by, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO api_tokens (name, token_prefix, token_hash, scope, engagement_id, created_by, expires_at, read_secrets)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id, CASE WHEN expires_at IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%SZ', expires_at, 'unixepoch') END",
     )
     .bind(&name)
@@ -190,6 +229,7 @@ pub async fn create(
     .bind(engagement_id)
     .bind(creator_user_id)
     .bind(expires_at)
+    .bind(read_secrets)
     .fetch_one(pool)
     .await?;
 
@@ -201,6 +241,7 @@ pub async fn create(
         scope,
         engagement_name,
         expires_at: expires_iso,
+        read_secrets,
     })
 }
 
@@ -221,11 +262,12 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<ApiTokenSummary>, AppError> {
         Option<String>,
         Option<String>,
         Option<String>,
+        bool,
     )> = sqlx::query_as(
         "SELECT t.id, t.name, t.token_prefix, t.scope, t.engagement_id, e.name,
                 u.display_name, t.created_at, t.expires_at,
                 CASE WHEN t.expires_at IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%SZ', t.expires_at, 'unixepoch') END,
-                t.last_used_at, t.revoked_at
+                t.last_used_at, t.revoked_at, t.read_secrets
          FROM api_tokens t
          JOIN users u ON u.id = t.created_by
          LEFT JOIN engagements e ON e.id = t.engagement_id
@@ -248,6 +290,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<ApiTokenSummary>, AppError> {
         expires_at,
         last_used_at,
         revoked_at,
+        read_secrets,
     ) in rows
     {
         let scope = TokenScope::from_key(&scope_key).ok_or(AppError::Internal)?;
@@ -265,6 +308,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<ApiTokenSummary>, AppError> {
             last_used_at,
             revoked_at,
             is_expired,
+            read_secrets,
         });
     }
     Ok(out)
@@ -403,6 +447,41 @@ mod tests {
         );
         let listed = list(&pool).await.unwrap();
         assert!(listed[0].is_expired);
+    }
+
+    #[tokio::test]
+    async fn reading_secrets_is_off_unless_chosen_when_the_token_is_made() {
+        let pool = pool().await;
+        // A token from before the permission existed, as the migration
+        // leaves it, and one made now without asking for it.
+        sqlx::query(
+            "INSERT INTO api_tokens (name, token_prefix, token_hash, scope, created_by)
+             VALUES ('old', 'rfwt_old', x'00', 'read-write', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let plain = create(&pool, 1, "plain", TokenScope::ReadWrite, None, None)
+            .await
+            .unwrap();
+        let chosen = create_with(&pool, 1, "loot", TokenScope::Read, None, None, true)
+            .await
+            .unwrap();
+        assert!(!plain.read_secrets && chosen.read_secrets);
+        assert!(!may_read_secrets(&pool, 1).await.unwrap());
+        assert!(!may_read_secrets(&pool, plain.id).await.unwrap());
+        assert!(may_read_secrets(&pool, chosen.id).await.unwrap());
+        // The list for administrators says which token has it.
+        let listed = list(&pool).await.unwrap();
+        let has: Vec<(&str, bool)> = listed
+            .iter()
+            .map(|t| (t.name.as_str(), t.read_secrets))
+            .collect();
+        assert_eq!(has, [("loot", true), ("plain", false), ("old", false)]);
+        // Revoked or deleted, the permission is gone with the token.
+        revoke(&pool, chosen.id).await.unwrap();
+        assert!(!may_read_secrets(&pool, chosen.id).await.unwrap());
+        assert!(!may_read_secrets(&pool, 999).await.unwrap());
     }
 
     #[test]

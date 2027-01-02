@@ -3,6 +3,13 @@
 //! Every query goes through [`SCOPE`], so a row is only returned when its
 //! engagement exists and the reader may see it. `deleted_items` (the trash)
 //! is never queried.
+//!
+//! Stored credentials are found by what the list of them shows: the system,
+//! the account, where it was found and the notes. The secret column is not
+//! named in any query here, so a secret is neither searched nor returned.
+//! Seeing that an entry exists needs what the Credentials page needs:
+//! membership, or a token of the engagement. Where this RFWT does not seal
+//! its secrets there is no store and nothing of it is searched.
 
 use sqlx::{AssertSqlSafe, SqlitePool};
 
@@ -53,7 +60,7 @@ macro_rules! first_item {
     };
 }
 
-const SOURCES: [Source; 5] = [
+const SOURCES: [Source; 6] = [
     Source {
         kind: SearchKind::Finding,
         from: "findings x JOIN engagements e ON e.id = x.engagement_id",
@@ -136,6 +143,21 @@ const SOURCES: [Source; 5] = [
             ("Note", "x.note"),
         ],
     },
+    // Never `x.secret`: see the top of this file.
+    Source {
+        kind: SearchKind::Credential,
+        from: "credentials x JOIN engagements e ON e.id = x.engagement_id",
+        title: "CASE WHEN x.account = '' THEN x.system ELSE x.account || ' on ' || x.system END",
+        finding: "NULL",
+        item: "NULL",
+        list: "NULL",
+        fields: &[
+            ("System", "x.system"),
+            ("Account", "x.account"),
+            ("Where it was found", "x.found"),
+            ("Notes", "x.notes"),
+        ],
+    },
 ];
 
 impl Source {
@@ -192,7 +214,7 @@ fn like_pattern(query: &str) -> String {
 }
 
 /// Percent-encodes a value for a query string.
-fn encode(value: &str) -> String {
+pub(super) fn encode(value: &str) -> String {
     value
         .bytes()
         .map(|b| {
@@ -234,7 +256,11 @@ async fn search(pool: &SqlitePool, reader: Reader, query: &str) -> Result<Search
         hits: Vec::new(),
         truncated: Vec::new(),
     };
+    let store = super::credentials::available(pool).await?;
     for source in &SOURCES {
+        if source.kind == SearchKind::Credential && !store {
+            continue;
+        }
         // Only the fixed text in `SOURCES` is formatted in; values are bound.
         let mut rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(source.sql()))
             .bind(&pattern)
@@ -273,6 +299,7 @@ async fn search(pool: &SqlitePool, reader: Reader, query: &str) -> Result<Search
                 SearchKind::Oplog if field == "Output" => format!("{base}/oplog"),
                 SearchKind::Oplog => format!("{base}/oplog?q={}", encode(query)),
                 SearchKind::Cleanup => format!("{base}/cleanup"),
+                SearchKind::Credential => format!("{base}/credentials"),
             };
             results.hits.push(WorkspaceHit {
                 kind: source.kind,
@@ -393,8 +420,11 @@ mod tests {
         assert_eq!(engagements(&ann), [1]);
         // Finding, evidence, oplog, two checklist items and cleanup.
         assert_eq!(ann.hits.len(), 6);
+        // Stored credentials have a test of their own: they need sealing.
         for kind in SearchKind::ALL {
-            assert!(ann.hits.iter().any(|h| h.kind == kind), "{kind:?}");
+            if kind != SearchKind::Credential {
+                assert!(ann.hits.iter().any(|h| h.kind == kind), "{kind:?}");
+            }
         }
         assert!(for_user(&pool, 2, "marker2").await.unwrap().hits.is_empty());
         let bob = for_user(&pool, 3, "needle").await.unwrap();
@@ -535,6 +565,121 @@ mod tests {
         let cleanup = r.hits.iter().filter(|h| h.kind == SearchKind::Cleanup);
         assert_eq!(cleanup.count(), PER_KIND);
         assert_eq!(r.truncated, [SearchKind::Cleanup]);
+    }
+
+    #[tokio::test]
+    async fn credentials_are_found_by_what_their_list_shows_and_never_by_the_secret() {
+        use crate::backend::credentials::{self, NewEntry};
+        const SECRET: &str = "Zz-needle-hunter2";
+        let pool = pool().await;
+        let admin = crate::model::CurrentUser {
+            id: 1,
+            username: "admin".into(),
+            display_name: "A".into(),
+            is_admin: true,
+        };
+        let credential_hits = |r: &SearchResults| {
+            r.hits
+                .iter()
+                .filter(|h| h.kind == SearchKind::Credential)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // Without sealing there is no store: a row that is there is not found.
+        run(
+            &pool,
+            "INSERT INTO credentials (engagement_id, kind, system, account, added_by)
+               VALUES (1, 'password', 'leftover needle', 'x', 'A')",
+        )
+        .await;
+        assert!(credential_hits(&for_user(&pool, 2, "needle").await.unwrap()).is_empty());
+        run(&pool, "DELETE FROM credentials").await;
+
+        credentials::tests::seal_on(&pool, 7).await;
+        for engagement in [1, 2] {
+            let system = format!("dc0{engagement}.corp.test");
+            credentials::add(
+                &pool,
+                engagement,
+                &admin,
+                NewEntry {
+                    kind: "password",
+                    system: &system,
+                    account: "svc_backup",
+                    secret: SECRET,
+                    found: "in a script on the share \\\\files\\it",
+                    notes: "domain admin, careful",
+                    ..NewEntry::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // By system, account, where it was found and notes; the first field
+        // that matches is named.
+        for (query, field) in [
+            ("dc01.corp", "System"),
+            ("SVC_BACK", "Account"),
+            ("script on the share", "Where it was found"),
+            ("careful", "Notes"),
+        ] {
+            let r = for_user(&pool, 2, query).await.unwrap();
+            let hits = credential_hits(&r);
+            assert_eq!(hits.len(), 1, "{query}");
+            let hit = &hits[0];
+            assert_eq!(hit.field, field);
+            assert_eq!(hit.engagement_id, 1);
+            assert_eq!(hit.title, "svc_backup on dc01.corp.test");
+            assert_eq!(hit.href, "/engagements/1/credentials");
+        }
+        // Never by the secret, plain or sealed, and no answer carries it.
+        for query in [SECRET, "hunter2", "sealed:v1", "needle"] {
+            for r in [
+                for_user(&pool, 2, query).await.unwrap(),
+                for_token(&pool, &token(None), query).await.unwrap(),
+            ] {
+                assert!(credential_hits(&r).is_empty(), "{query}");
+            }
+        }
+        for r in [
+            for_user(&pool, 2, "svc_backup").await.unwrap(),
+            for_token(&pool, &token(None), "svc_backup").await.unwrap(),
+        ] {
+            let text = serde_json::to_string(&r).unwrap();
+            assert!(text.contains("svc_backup"));
+            assert!(
+                !text.contains("hunter2") && !text.contains("sealed:v1"),
+                "{text}"
+            );
+        }
+        // The same people and tokens as the Credentials page: a member of
+        // the engagement (a viewer too), not an administrator who is none.
+        let engagements_of = |r: &SearchResults| {
+            credential_hits(r)
+                .iter()
+                .map(|h| h.engagement_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            engagements_of(&for_user(&pool, 2, "svc_backup").await.unwrap()),
+            [1]
+        );
+        assert_eq!(
+            engagements_of(&for_user(&pool, 3, "svc_backup").await.unwrap()),
+            [2]
+        );
+        assert!(engagements_of(&for_user(&pool, 1, "svc_backup").await.unwrap()).is_empty());
+        let scoped = for_token(&pool, &token(Some(2)), "svc_backup")
+            .await
+            .unwrap();
+        assert_eq!(engagements_of(&scoped), [2]);
+        let mut all = engagements_of(&for_token(&pool, &token(None), "svc_backup").await.unwrap());
+        all.sort_unstable();
+        assert_eq!(all, [1, 2]);
+        // No query names the secret column.
+        for source in &SOURCES {
+            assert!(!source.sql().contains("secret"), "{:?}", source.kind);
+        }
     }
 
     /// Not a test: prints how long search, the live marker and a write take

@@ -18,15 +18,16 @@
 //! go to the most recent change.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::{Kind, Opened, PackageError, history, pairing};
-use crate::backend::{activity, files, identity};
+use super::{Kind, Opened, PackageError, disk, history, pairing};
+use crate::backend::{activity, files, identity, server_log};
 
 /// Not a password hash: no password ever verifies against it.
 pub const NO_PASSWORD: &str = "!";
@@ -114,6 +115,11 @@ pub struct Changes {
     pub cleanup: Count,
     pub assets: Count,
     pub infrastructure: Count,
+    /// Stored credentials.
+    pub credentials: Count,
+    /// Stored credentials the package carried that were not stored here,
+    /// because this RFWT does not seal its secrets.
+    pub credentials_left_out: u32,
     pub assignees: Count,
     pub scope: Count,
     /// CWE and ATT&CK ids on findings and log entries.
@@ -138,6 +144,7 @@ impl fmt::Display for Changes {
             ("cleanup items", self.cleanup),
             ("assets", self.assets),
             ("infrastructure items", self.infrastructure),
+            ("credentials", self.credentials),
             ("assignees", self.assignees),
             ("scope entries", self.scope),
             ("CWE/ATT&CK ids", self.taxonomy),
@@ -145,6 +152,12 @@ impl fmt::Display for Changes {
             if !c.is_empty() {
                 parts.push(format!("{name} +{} ~{} -{}", c.added, c.changed, c.removed));
             }
+        }
+        if self.credentials_left_out > 0 {
+            parts.push(format!(
+                "{} stored credentials NOT imported (this RFWT does not seal its secrets)",
+                self.credentials_left_out
+            ));
         }
         if self.reviews > 0 {
             parts.push(format!("{} reviews", self.reviews));
@@ -268,6 +281,17 @@ pub async fn import_issue(
             .bind(tester_id)
             .execute(&mut *conn)
             .await?;
+        let who = server_log::account_label(conn, tester_id).await?;
+        server_log::append(
+            conn,
+            server_log::Actor::Rfwt,
+            "account.enabled",
+            &format!(
+                "Enabled the account {who}, the pentester this field copy was issued for; it \
+                 cannot sign in until its password is set"
+            ),
+        )
+        .await?;
         let (eid,): (i64,) = sqlx::query_as(
             "INSERT INTO engagements (uuid, name, client, kind, starts_on, ends_on, status,
                                       created_at, managed_by, handoff_state)
@@ -315,6 +339,17 @@ pub async fn import_issue(
                 } else {
                     ", fingerprint NOT confirmed"
                 }
+            ),
+        )
+        .await?;
+        server_log::append(
+            conn,
+            server_log::Actor::Rfwt,
+            "engagement.created",
+            &format!(
+                "Created the engagement \"{}\" as a field copy, from a handoff file signed by \
+                 the RFWT {}",
+                engagement.name, pkg.manifest.signer.instance_id
             ),
         )
         .await?;
@@ -522,7 +557,7 @@ async fn merge_existing(
     history::record_incoming(conn, pkg, eid).await?;
     note_peer_files(conn, eid, pkg).await?;
     note(conn, pkg, &changes).await?;
-    let receipt_for = if pkg.manifest.kind == Kind::Return && !pkg.contents.blobs.is_empty() {
+    let receipt_for = if pkg.manifest.kind == Kind::Return && pkg.contents.file_count() > 0 {
         pairing::person(conn, eid, signer).await?
     } else {
         None
@@ -591,6 +626,8 @@ async fn adopt(conn: &mut SqliteConnection, eid: i64, signer: &str) -> Result<()
          WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE infrastructure SET origin_instance = NULL
          WHERE engagement_id = ?1 AND origin_instance = ?2",
+        "UPDATE credentials SET origin_instance = NULL
+         WHERE engagement_id = ?1 AND origin_instance = ?2",
         "UPDATE finding_assets SET origin_instance = NULL
          WHERE origin_instance = ?2
            AND finding_id IN (SELECT id FROM findings WHERE engagement_id = ?1)",
@@ -653,7 +690,7 @@ async fn people(
                         p.username
                     )));
                 }
-                sqlx::query_as::<_, (i64,)>(
+                let (id,) = sqlx::query_as::<_, (i64,)>(
                     "INSERT INTO users (uuid, username, display_name, password_hash, is_admin,
                                         disabled)
                      VALUES (?, ?, ?, ?, 0, 1) RETURNING id",
@@ -663,8 +700,19 @@ async fn people(
                 .bind(&p.display_name)
                 .bind(NO_PASSWORD)
                 .fetch_one(&mut *conn)
-                .await?
-                .0
+                .await?;
+                server_log::append(
+                    conn,
+                    server_log::Actor::Rfwt,
+                    "account.created",
+                    &format!(
+                        "Created the account {} from a handoff file, to name the person in the \
+                         engagement; it is disabled and has no password",
+                        server_log::label(&p.username, &p.display_name)
+                    ),
+                )
+                .await?;
+                id
             }
         };
         ids.insert(p.uuid.clone(), id);
@@ -695,14 +743,72 @@ async fn note_peer_files(
     Ok(())
 }
 
-/// Screenshot files written during an import: removed again if it fails;
-/// files of replaced or deleted evidence removed once it succeeds.
+/// Where the bytes of an evidence file come from during an import.
+enum FileSource<'p> {
+    /// Held in memory, in the package.
+    Bytes(Cow<'p, [u8]>),
+    /// Unpacked from the package into its own folder, and checked against
+    /// the signed manifest there.
+    Unpacked(&'p Path),
+    /// This RFWT's own copy of a file the sender left out, checked against
+    /// the hash a moment ago.
+    Held(PathBuf),
+    /// A preview wrote no file for a row it added earlier in the same merge.
+    /// That row's file was checked then, and a preview stores nothing.
+    Preview,
+}
+
+impl FileSource<'_> {
+    /// The file in memory, for comparing an image. `None` in a preview that
+    /// has nothing to read, and for a file too large to be an image.
+    async fn image(&self) -> Result<Option<Cow<'_, [u8]>>, PackageError> {
+        let path = match self {
+            Self::Bytes(bytes) => return Ok(Some(Cow::Borrowed(bytes))),
+            Self::Preview => return Ok(None),
+            Self::Unpacked(path) => *path,
+            Self::Held(path) => path.as_path(),
+        };
+        let too_large = || {
+            PackageError::Rejected(
+                "a file that should be a screenshot is too large to be one".into(),
+            )
+        };
+        let len = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| PackageError::Internal)?
+            .len();
+        if len > super::MAX_IMAGE_BYTES {
+            return Err(too_large());
+        }
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|_| PackageError::Internal)?;
+        Ok(Some(Cow::Owned(bytes)))
+    }
+}
+
+/// Evidence files put into the files folder during an import: removed again
+/// if it fails; files of replaced or deleted evidence removed once it
+/// succeeds.
+///
+/// A file is put there under a new random name before the database row that
+/// names it is committed, so until the commit nothing refers to it and no
+/// page can show it: the commit is the one step that makes an import's
+/// files part of the workspace. Every name is first noted in a small list
+/// beside the unpacked packages (see [`disk`]); if RFWT stops in the middle,
+/// [`recover`] reads the list at the next start and removes the files that
+/// no row names.
 struct Files<'a> {
     dir: &'a Path,
     written: Vec<String>,
     obsolete: Vec<String>,
     /// A preview: names are handed out but nothing is written or removed.
     dry: bool,
+    /// The list of names this import put into the files folder.
+    journal: Option<PathBuf>,
+    /// Unpacked files already linked into the files folder once: a second
+    /// use gets a copy of its own, so no two rows share one file on disk.
+    linked: HashSet<PathBuf>,
 }
 
 impl<'a> Files<'a> {
@@ -715,6 +821,8 @@ impl<'a> Files<'a> {
             written: Vec::new(),
             obsolete: Vec::new(),
             dry: false,
+            journal: None,
+            linked: HashSet::new(),
         })
     }
 
@@ -725,19 +833,82 @@ impl<'a> Files<'a> {
             written: Vec::new(),
             obsolete: Vec::new(),
             dry: true,
+            journal: None,
+            linked: HashSet::new(),
         }
     }
 
-    async fn write(&mut self, bytes: &[u8]) -> Result<String, PackageError> {
+    /// A new name in the files folder, noted in the list before the file
+    /// exists.
+    fn name(&mut self) -> Result<String, PackageError> {
+        use std::io::Write as _;
         let name = files::random_name()?;
+        if !self.dry {
+            let journal = match &self.journal {
+                Some(path) => path.clone(),
+                None => {
+                    let root = disk::incoming(self.dir);
+                    std::fs::create_dir_all(&root).map_err(|e| io_error(self.dir, e))?;
+                    let path = root.join(format!("{JOURNAL_PREFIX}{}", files::random_name()?));
+                    self.journal.insert(path).clone()
+                }
+            };
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&journal)
+                .and_then(|mut list| {
+                    list.write_all(format!("{name}\n").as_bytes())?;
+                    list.sync_data()
+                })
+                .map_err(|e| io_error(self.dir, e))?;
+        }
+        self.written.push(name.clone());
+        Ok(name)
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<String, PackageError> {
+        let name = self.name()?;
         if self.dry {
-            self.written.push(name.clone());
             return Ok(name);
         }
         tokio::fs::write(self.dir.join(&name), bytes)
             .await
             .map_err(|e| io_error(self.dir, e))?;
-        self.written.push(name.clone());
+        Ok(name)
+    }
+
+    /// Puts an evidence file into the files folder under a new name. A file
+    /// unpacked from the package is linked in, which takes no time and no
+    /// second copy on disk (the folder it was unpacked into is on the same
+    /// file system, and is removed afterwards); where the file system has
+    /// no links, and for this RFWT's own copy of a file, it is copied.
+    async fn store(&mut self, source: &FileSource<'_>) -> Result<String, PackageError> {
+        let (from, link) = match source {
+            FileSource::Bytes(bytes) => return self.write(bytes).await,
+            FileSource::Preview => return self.name(),
+            FileSource::Unpacked(path) => (*path, true),
+            FileSource::Held(path) => (path.as_path(), false),
+        };
+        let name = self.name()?;
+        if self.dry {
+            return Ok(name);
+        }
+        let to = self.dir.join(&name);
+        let linked =
+            link && !self.linked.contains(from) && tokio::fs::hard_link(from, &to).await.is_ok();
+        if linked {
+            self.linked.insert(from.to_owned());
+        } else {
+            tokio::fs::copy(from, &to).await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::StorageFull {
+                    eprintln!("files folder {}: {e}", self.dir.display());
+                    PackageError::Invalid(disk::MSG_DISK_FULL.into())
+                } else {
+                    io_error(self.dir, e)
+                }
+            })?;
+        }
         Ok(name)
     }
 
@@ -751,7 +922,68 @@ impl<'a> Files<'a> {
             self.written
         };
         files::remove(self.dir, gone).await;
+        if let Some(journal) = self.journal {
+            let _ = tokio::fs::remove_file(&journal).await;
+            if let Some(root) = journal.parent() {
+                disk::tidy(root);
+            }
+        }
     }
+}
+
+/// Start of the name of an import's list of file names in the `incoming`
+/// folder.
+const JOURNAL_PREFIX: &str = "import-";
+
+/// Cleans up after an RFWT that stopped in the middle of receiving,
+/// unpacking or importing a package. Call it once at start, before requests
+/// are served.
+///
+/// An import that did not finish left a list of the file names it put into
+/// the files folder. If its transaction was committed, rows name those files
+/// and they stay. If not, nothing names them: they are removed, so a package
+/// that was not imported leaves nothing behind. Then everything in the
+/// `incoming` folder goes: uploads and unpacked packages are only ever
+/// temporary.
+pub async fn recover(pool: &SqlitePool, files_dir: &Path) -> Result<(), PackageError> {
+    let root = disk::incoming(files_dir);
+    let lists: Vec<PathBuf> = match std::fs::read_dir(&root) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(JOURNAL_PREFIX))
+            .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|e| e.path())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for list in lists {
+        let names = std::fs::read_to_string(&list).unwrap_or_default();
+        for name in names.lines() {
+            // Names are server-generated hex; anything else is not ours.
+            if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let (in_use,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM evidence v WHERE v.file_name = ?1)
+                     OR EXISTS (SELECT 1 FROM evidence_redactions r WHERE r.file_name = ?1)
+                     OR EXISTS (SELECT 1 FROM deleted_items d WHERE d.file_name = ?1)
+                     OR EXISTS (SELECT 1 FROM deleted_items d
+                                WHERE d.kind = 'evidence'
+                                  AND d.data ->> '$.redaction.file_name' = ?1)
+                     OR EXISTS (SELECT 1 FROM redaction_files_to_remove t
+                                WHERE t.file_name = ?1)",
+            )
+            .bind(name)
+            .fetch_one(pool)
+            .await?;
+            if !in_use {
+                eprintln!("removing evidence file {name}: left by an import that did not finish");
+                files::remove(files_dir, [name.to_owned()]).await;
+            }
+        }
+    }
+    disk::clear(files_dir);
+    Ok(())
 }
 
 fn io_error(dir: &Path, e: std::io::Error) -> PackageError {
@@ -1023,6 +1255,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         self.cleanup().await?;
         self.assets().await?;
         self.infrastructure().await?;
+        self.credentials().await?;
         self.taxonomy().await?;
         self.deletions(files).await?;
         // After the findings exist (and the removed ones are gone).
@@ -1347,19 +1580,22 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
-    /// The bytes of an evidence file: from the package, or, when the sender
-    /// left it out because this RFWT already has it, from this RFWT's own
-    /// copy, checked against the hash. A copy that is missing or changed
-    /// refuses the import; nothing is ever taken on trust.
-    async fn file_bytes(
+    /// Where an evidence file comes from: the package, or, when the sender
+    /// left it out because this RFWT already has it, this RFWT's own copy,
+    /// checked against the hash. A copy that is missing or changed refuses
+    /// the import; nothing is ever taken on trust.
+    async fn file_source(
         &mut self,
         files: &Files<'_>,
         sha: &str,
         title: &str,
-    ) -> Result<std::borrow::Cow<'p, [u8]>, PackageError> {
+    ) -> Result<FileSource<'p>, PackageError> {
         let pkg = self.pkg;
         if let Some(bytes) = pkg.contents.blobs.get(sha) {
-            return Ok(std::borrow::Cow::Borrowed(bytes));
+            return Ok(FileSource::Bytes(Cow::Borrowed(bytes)));
+        }
+        if let Some(file) = pkg.contents.files.get(sha) {
+            return Ok(FileSource::Unpacked(&file.path));
         }
         if !pkg.manifest.omitted.iter().any(|s| s == sha) {
             return Err(PackageError::format(format!("missing file {sha}")));
@@ -1378,18 +1614,16 @@ impl<'c, 'p> Merge<'c, 'p> {
             return Err(PackageError::Internal);
         }
         // A preview wrote no file for a row it added earlier in this merge.
-        // That row's bytes were checked against `sha` then, and a preview
+        // That row's file was checked against `sha` then, and a preview
         // does not store what this returns.
         if files.dry && files.written.contains(&name) {
-            return Ok(std::borrow::Cow::Borrowed(&[]));
+            return Ok(FileSource::Preview);
         }
-        let bytes = tokio::fs::read(files.dir.join(&name))
-            .await
-            .map_err(|_| missing())?;
-        if super::sha256_hex(&bytes) != sha {
-            return Err(missing());
+        let path = files.dir.join(&name);
+        match super::heavy(|| super::hash_file(&path)) {
+            Ok((found, _)) if found == sha => Ok(FileSource::Held(path)),
+            _ => Err(missing()),
         }
-        Ok(std::borrow::Cow::Owned(bytes))
     }
 
     async fn evidence(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
@@ -1405,8 +1639,8 @@ impl<'c, 'p> Merge<'c, 'p> {
             match self.decide(&format!("evidence \"{}\"", v.title), local, &v.origin) {
                 Act::Insert => {
                     let file_name = if matches!(v.kind.as_str(), "screenshot" | "file") {
-                        let bytes = self.file_bytes(files, &v.sha256, &v.title).await?;
-                        Some(files.write(&bytes).await?)
+                        let source = self.file_source(files, &v.sha256, &v.title).await?;
+                        Some(files.store(&source).await?)
                     } else {
                         None
                     };
@@ -1457,9 +1691,9 @@ impl<'c, 'p> Merge<'c, 'p> {
                         let file_name = if matches!(v.kind.as_str(), "screenshot" | "file")
                             && sha != v.sha256
                         {
-                            let bytes = self.file_bytes(files, &v.sha256, &v.title).await?;
+                            let source = self.file_source(files, &v.sha256, &v.title).await?;
                             files.obsolete.extend(file.clone());
-                            Some(files.write(&bytes).await?)
+                            Some(files.store(&source).await?)
                         } else {
                             file
                         };
@@ -1658,6 +1892,41 @@ impl<'c, 'p> Merge<'c, 'p> {
         Ok(())
     }
 
+    /// Checks the pixels of a screenshot's redacted copy before it is stored:
+    /// it must be the screenshot this RFWT holds, with the boxes the package
+    /// names painted black and nothing else changed. The copy was made on
+    /// another RFWT, so nothing about it is taken on trust; a copy that fails
+    /// refuses the whole package, because leaving it out would show the
+    /// original here where the sender showed a redacted copy.
+    async fn verify_copy(
+        &mut self,
+        files: &Files<'_>,
+        r: &super::RedactionData,
+        copy: &[u8],
+        evidence_sha256: &str,
+        title: &str,
+    ) -> Result<(), PackageError> {
+        if r.original_sha256 != evidence_sha256 {
+            return Err(PackageError::Rejected(format!(
+                "the redacted copy of screenshot \"{title}\" was made from a different file than the screenshot"
+            )));
+        }
+        let source = self.file_source(files, evidence_sha256, title).await?;
+        // A preview that added the screenshot a moment ago wrote no file to
+        // read back; the import itself checks the copy.
+        let Some(original) = source.image().await? else {
+            return Ok(());
+        };
+        let boxes = r.image.as_ref().map_or(Vec::new(), |i| i.regions.clone());
+        crate::backend::redact_image::verify_copy(original.into_owned(), copy.to_vec(), boxes)
+            .await
+            .map_err(|why| {
+                PackageError::Rejected(format!(
+                    "the redacted copy of screenshot \"{title}\" was not accepted. {why} Redact it again on the RFWT that sent this file, then send a new file"
+                ))
+            })
+    }
+
     /// Redacted copies, once the evidence they belong to is in place. The
     /// original always arrives with the evidence itself.
     async fn redactions(&mut self, files: &mut Files<'_>) -> Result<(), PackageError> {
@@ -1665,26 +1934,53 @@ impl<'c, 'p> Merge<'c, 'p> {
         for r in &pkg.contents.redactions {
             // The copy of a screenshot is a file in the package, checked
             // against its name when the package was opened; it must be the
-            // one type the pages show as a redacted copy.
-            let copy: Option<&[u8]> = match &r.image {
+            // one type the pages show as a redacted copy. Its pixels are
+            // checked further down, once it is known that it will be stored.
+            let not_a_copy = || {
+                PackageError::tampered(
+                    "the redacted copy of a screenshot is not a PNG image with its boxes inside it",
+                )
+            };
+            let copy: Option<Cow<'p, [u8]>> = match &r.image {
                 None => None,
                 Some(_) => {
-                    let bytes = pkg.contents.blobs.get(&r.redacted_sha256).ok_or_else(|| {
-                        PackageError::format(format!("missing file {}", r.redacted_sha256))
-                    })?;
+                    // From memory, or from where the package was unpacked: a
+                    // copy is an image, so one too large to be an image is
+                    // refused without being read.
+                    let bytes: Cow<'p, [u8]> = match (
+                        pkg.contents.blobs.get(&r.redacted_sha256),
+                        pkg.contents.files.get(&r.redacted_sha256),
+                    ) {
+                        (Some(bytes), _) => Cow::Borrowed(bytes.as_slice()),
+                        (None, Some(file)) => {
+                            if file.len > super::MAX_IMAGE_BYTES {
+                                return Err(not_a_copy());
+                            }
+                            Cow::Owned(
+                                tokio::fs::read(&file.path)
+                                    .await
+                                    .map_err(|_| PackageError::Internal)?,
+                            )
+                        }
+                        (None, None) => {
+                            return Err(PackageError::format(format!(
+                                "missing file {}",
+                                r.redacted_sha256
+                            )));
+                        }
+                    };
                     let boxes = r.image.as_ref().map_or(&[][..], |i| &i.regions[..]);
                     if !r.body.is_empty()
                         || !r.body2.is_empty()
                         || !r.spans.is_empty()
-                        || crate::backend::redaction::check_copy(bytes, boxes).is_err()
+                        || crate::backend::redact_image::check_copy(&bytes, boxes).is_err()
                     {
-                        return Err(PackageError::tampered(
-                            "the redacted copy of a screenshot is not a PNG image with its boxes inside it",
-                        ));
+                        return Err(not_a_copy());
                     }
-                    Some(bytes.as_slice())
+                    Some(bytes)
                 }
             };
+            let copy: Option<&[u8]> = copy.as_deref();
             if copy.is_none()
                 && r.redacted_sha256 != crate::backend::evidence::text_digest(&r.body, &r.body2)
             {
@@ -1696,14 +1992,14 @@ impl<'c, 'p> Merge<'c, 'p> {
                 Some(i) => serde_json::to_string(&i.regions).map_err(|_| PackageError::Internal)?,
                 None => "[]".to_owned(),
             };
-            let evidence: Option<(i64, String)> = sqlx::query_as(
-                "SELECT id, kind FROM evidence WHERE uuid = ? AND engagement_id = ?",
+            let evidence: Option<(i64, String, String, String)> = sqlx::query_as(
+                "SELECT id, kind, sha256, title FROM evidence WHERE uuid = ? AND engagement_id = ?",
             )
             .bind(&r.evidence_uuid)
             .bind(self.eid)
             .fetch_optional(&mut *self.conn)
             .await?;
-            let Some((evidence_id, kind)) = evidence else {
+            let Some((evidence_id, kind, evidence_sha256, title)) = evidence else {
                 continue;
             };
             // A copy with boxes belongs to a screenshot, redacted text to text
@@ -1743,6 +2039,10 @@ impl<'c, 'p> Merge<'c, 'p> {
                                 .into(),
                         );
                         continue;
+                    }
+                    if let Some(bytes) = copy {
+                        self.verify_copy(files, r, bytes, &evidence_sha256, &title)
+                            .await?;
                     }
                     let file_name = match copy {
                         Some(bytes) => Some(files.write(bytes).await?),
@@ -1786,6 +2086,10 @@ impl<'c, 'p> Merge<'c, 'p> {
                     .await?;
                     if same {
                         continue;
+                    }
+                    if let Some(bytes) = copy {
+                        self.verify_copy(files, r, bytes, &evidence_sha256, &title)
+                            .await?;
                     }
                     let file_name = match copy {
                         Some(bytes) => Some(files.write(bytes).await?),
@@ -1872,6 +2176,176 @@ impl<'c, 'p> Merge<'c, 'p> {
                 Act::Skip => {}
             }
         }
+        Ok(())
+    }
+
+    // Credentials ------------------------------------------------------------
+
+    /// Stored credentials, after the assets an entry can name. The same
+    /// rules as for every owned row: the signer adds and changes its own,
+    /// the PM also passes on other people's, and nothing a package says
+    /// changes a row this RFWT owns.
+    ///
+    /// A secret is stored here only sealed, with this RFWT's own key. Where
+    /// this RFWT does not seal its secrets, the entries are not stored at
+    /// all: they are counted, and the result of the import says so.
+    async fn credentials(&mut self) -> Result<(), PackageError> {
+        use crate::backend::seal;
+        use crate::model::{CredentialKind, CredentialStatus};
+        let pkg = self.pkg;
+        // Checked before anything is left out or stored, so a package is
+        // refused for the same reasons on every RFWT. No message quotes a
+        // secret.
+        for c in &pkg.contents.credentials {
+            if CredentialKind::from_key(&c.kind).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown credential kind {}",
+                    c.kind
+                )));
+            }
+            if CredentialStatus::from_key(&c.status).is_none() {
+                return Err(PackageError::format(format!(
+                    "unknown credential status {}",
+                    c.status
+                )));
+            }
+            if c.secret.is_empty() {
+                return Err(PackageError::format("a credential without a secret"));
+            }
+        }
+        if !seal::is_on(self.conn).await? {
+            // Entries of this RFWT's own are never applied from a package,
+            // so they are not counted as left out either.
+            let left_out = pkg
+                .contents
+                .credentials
+                .iter()
+                .filter(|c| self.owner(&c.origin) != self.me)
+                .count() as u32;
+            if left_out > 0 {
+                self.changes.credentials_left_out = left_out;
+                self.changes.warnings.push(format!(
+                    "{left_out} stored credentials in this file were NOT imported: RFWT keeps \
+                     credentials only sealed, and this RFWT does not seal its secrets. Start \
+                     it with RFWT_SECRETS_KEY_FILE or RFWT_SECRETS_PASSPHRASE set \
+                     (docs/deployment.md), then import the sender's next file: it carries \
+                     them again"
+                ));
+            }
+            return Ok(());
+        }
+        for c in &pkg.contents.credentials {
+            let local = self
+                .local(
+                    "SELECT id, origin_instance FROM credentials
+                     WHERE uuid = ? AND engagement_id = ?",
+                    &c.uuid,
+                )
+                .await?;
+            let owner = self.owner(&c.origin).to_owned();
+            let act = self.decide("a stored credential", local, &c.origin);
+            if matches!(act, Act::Skip) {
+                continue;
+            }
+            let asset: Option<(i64,)> = match &c.asset {
+                Some(uuid) => {
+                    sqlx::query_as("SELECT id FROM assets WHERE uuid = ? AND engagement_id = ?")
+                        .bind(uuid)
+                        .bind(self.eid)
+                        .fetch_optional(&mut *self.conn)
+                        .await?
+                }
+                None => None,
+            };
+            let asset = asset.map(|(id,)| id);
+            match act {
+                Act::Insert => {
+                    // The row first: a sealed value is bound to its row id.
+                    let (id,): (i64,) = sqlx::query_as(
+                        "INSERT INTO credentials (uuid, engagement_id, kind, system, account,
+                                                  found, status, notes, asset_id, added_by,
+                                                  created_at, updated_at, origin_instance)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                    )
+                    .bind(&c.uuid)
+                    .bind(self.eid)
+                    .bind(&c.kind)
+                    .bind(&c.system)
+                    .bind(&c.account)
+                    .bind(&c.found)
+                    .bind(&c.status)
+                    .bind(&c.notes)
+                    .bind(asset)
+                    .bind(&c.added_by)
+                    .bind(&c.created_at)
+                    .bind(&c.updated_at)
+                    .bind(&owner)
+                    .fetch_one(&mut *self.conn)
+                    .await?;
+                    self.seal_credential(id, &c.secret).await?;
+                    self.changes.credentials.added += 1;
+                }
+                Act::Update(id) => {
+                    let changed = sqlx::query(
+                        "UPDATE credentials SET kind = ?1, system = ?2, account = ?3,
+                                found = ?4, status = ?5, notes = ?6, asset_id = ?7
+                         WHERE id = ?8 AND (kind IS NOT ?1 OR system IS NOT ?2
+                             OR account IS NOT ?3 OR found IS NOT ?4 OR status IS NOT ?5
+                             OR notes IS NOT ?6 OR asset_id IS NOT ?7)",
+                    )
+                    .bind(&c.kind)
+                    .bind(&c.system)
+                    .bind(&c.account)
+                    .bind(&c.found)
+                    .bind(&c.status)
+                    .bind(&c.notes)
+                    .bind(asset)
+                    .bind(id)
+                    .execute(&mut *self.conn)
+                    .await?
+                    .rows_affected();
+                    // The secret is sealed again only when it is another
+                    // one: a sealed value differs each time it is made.
+                    let stored: (Option<String>,) =
+                        sqlx::query_as("SELECT secret FROM credentials WHERE id = ?")
+                            .bind(id)
+                            .fetch_one(&mut *self.conn)
+                            .await?;
+                    let same = match stored.0.as_deref() {
+                        Some(sealed) if seal::is_sealed(sealed.as_bytes()) => {
+                            seal::open_text(seal::CREDENTIAL_SECRET.row(id), sealed)
+                                .is_ok_and(|plain| plain.as_str() == c.secret)
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        self.seal_credential(id, &c.secret).await?;
+                    }
+                    if changed > 0 || !same {
+                        sqlx::query("UPDATE credentials SET updated_at = ? WHERE id = ?")
+                            .bind(&c.updated_at)
+                            .bind(id)
+                            .execute(&mut *self.conn)
+                            .await?;
+                        self.changes.credentials.changed += 1;
+                    }
+                }
+                Act::Skip => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Seals `secret` with this RFWT's key for the credential row `id`.
+    async fn seal_credential(&mut self, id: i64, secret: &str) -> Result<(), PackageError> {
+        use crate::backend::seal;
+        let sealed =
+            seal::seal_text_only(self.conn, seal::CREDENTIAL_SECRET.row(id), secret).await?;
+        sqlx::query("UPDATE credentials SET secret = ? WHERE id = ?")
+            .bind(sealed)
+            .bind(id)
+            .execute(&mut *self.conn)
+            .await?;
         Ok(())
     }
 
@@ -2315,6 +2789,7 @@ impl<'c, 'p> Merge<'c, 'p> {
         let cleanup = keep(c.cleanup.iter().map(|x| &x.uuid).collect());
         let assets = keep(c.assets.assets.iter().map(|x| &x.uuid).collect());
         let infrastructure = keep(c.infrastructure.iter().map(|x| &x.uuid).collect());
+        let credentials = keep(c.credentials.iter().map(|x| &x.uuid).collect());
         let asset_links: BTreeSet<String> = c
             .assets
             .links
@@ -2350,7 +2825,14 @@ impl<'c, 'p> Merge<'c, 'p> {
             &'a BTreeSet<String>,
             Option<fn(&mut Changes) -> &mut u32>,
         );
-        let plan: [Step; 12] = [
+        let plan: [Step; 13] = [
+            (
+                "SELECT id, uuid FROM credentials
+                 WHERE engagement_id = ?1 AND origin_instance = ?2",
+                "DELETE FROM credentials WHERE id = ?",
+                &credentials,
+                Some(|c| &mut c.credentials.removed),
+            ),
             (
                 "SELECT id, uuid FROM infrastructure
                  WHERE engagement_id = ?1 AND origin_instance = ?2",

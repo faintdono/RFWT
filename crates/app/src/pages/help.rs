@@ -114,7 +114,7 @@ pub fn HelpPage() -> impl IntoView {
                 </dd>
                 <dt>"Context"</dt>
                 <dd>
-                    "Scope: targets, testing windows, contacts and rules. Assets: hosts and applications with their addresses. Infrastructure: the team's own redirectors, domains, C2 servers and implants, each with its status; it is in the JSON export and in handoff files, and in nothing written for the client. Team: who is on the engagement, and as what."
+                    "Scope: targets, testing windows, contacts and rules. Assets: hosts and applications with their addresses. Infrastructure: the team's own redirectors, domains, C2 servers and implants, each with its status; it is in the JSON export and in handoff files, and in nothing written for the client. Credentials: passwords, hashes, tokens and keys found during the work; the secret values are stored sealed, are shown one at a time and each time is logged; the page is there only where whoever runs this RFWT has turned on sealing of its secrets (docs/deployment.md, \"Sealing RFWT's secrets\"). Team: who is on the engagement, and as what."
                 </dd>
                 <dt>"Deliver"</dt>
                 <dd>

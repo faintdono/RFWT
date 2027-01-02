@@ -321,7 +321,7 @@ pub fn ChecklistPage() -> impl IntoView {
                                 let lists = StoredValue::new(lists);
 
                                 view! {
-                                    <Title text=format!("Checklist | {ename} | RFWT")/>
+                                    <Title text=crate::pages::title_text(format!("Checklist | {ename} | RFWT"))/>
                                     <header class=PAGE_HEADER>
                                         <div class=PAGE_TITLE>
                                             <h1>"Checklist"</h1>

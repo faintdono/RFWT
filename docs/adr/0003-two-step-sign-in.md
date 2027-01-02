@@ -27,6 +27,12 @@ authenticator app, with ten single-use recovery codes.
 - The shared secret must be readable to check codes, so it is stored unencrypted
   until encryption at rest exists. Anyone who can read the database can generate
   codes. Recovery codes are stored as SHA-256 hashes.
+  Since ADR-0005 the secret can be sealed with a key the operator supplies,
+  and recovery codes are 80 random bits (they were 40, which could be found
+  from a copy of the database). Only the hash of a code is stored, so its
+  length cannot be read back: codes are marked when they are made
+  (`recovery_codes.strong`), and a person whose codes lack the mark is told
+  to set two-step sign-in up again.
 - Codes depend on the server clock; an isolated server needs a time source.
 - It is optional per user. Requiring it for everyone is not decided.
 - An administrator who loses both device and recovery codes, with no second

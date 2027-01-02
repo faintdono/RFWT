@@ -14,6 +14,7 @@ use crate::backend::{
     self, AppError,
     auth::{self, Need},
     date, limit, required,
+    server_log::{self, Actor},
 };
 
 #[cfg(feature = "ssr")]
@@ -135,12 +136,33 @@ fn set_cookie(value: &str) -> Result<(), AppError> {
 
 // Users (administrators) ---------------------------------------------------
 
+/// Whether this RFWT's own secrets are sealed (docs/deployment.md), as one
+/// sentence for administrators.
+#[server]
+pub async fn secrets_state() -> Result<String, ServerFnError> {
+    run(async {
+        let (state, _) = auth::require_admin().await?;
+        Ok(match crate::backend::seal::status(&state.pool).await? {
+            Some(sealing) => format!(
+                "RFWT's stored secrets are sealed (since {}, key from {}).",
+                sealing.since, sealing.setting
+            ),
+            None => "RFWT's stored secrets are not sealed.".to_owned(),
+        })
+    })
+    .await
+}
+
 #[server]
 pub async fn list_users() -> Result<Vec<UserSummary>, ServerFnError> {
     run(async {
         let (state, _) = auth::require_admin().await?;
-        let rows: Vec<(i64, String, String, bool, bool, String, bool)> = sqlx::query_as(
-            "SELECT id, username, display_name, is_admin, disabled, created_at, totp_secret IS NOT NULL
+        // The last two: two-step sign-in is on, and how many of the
+        // account's recovery codes are old short ones.
+        type Row = (i64, String, String, bool, bool, String, bool, i64);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, username, display_name, is_admin, disabled, created_at, totp_secret IS NOT NULL,
+                    (SELECT COUNT(*) FROM recovery_codes r WHERE r.user_id = users.id AND r.strong = 0)
              FROM users ORDER BY username",
         )
         .fetch_all(&state.pool)
@@ -148,8 +170,9 @@ pub async fn list_users() -> Result<Vec<UserSummary>, ServerFnError> {
         Ok(rows
             .into_iter()
             .map(
-                |(id, username, display_name, is_admin, disabled, created_at, mfa)| UserSummary {
+                |(id, username, display_name, is_admin, disabled, created_at, mfa, old)| UserSummary {
                     mfa,
+                    old_recovery_codes: old,
                     id,
                     username,
                     display_name,
@@ -171,7 +194,7 @@ pub async fn create_user(
     is_admin: Option<String>,
 ) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
+        let (state, me) = auth::require_admin().await?;
         let username = auth::validate_username(&username)?;
         let display_name = required("Display name", &display_name, 100)?;
         auth::validate_password(&password)?;
@@ -179,8 +202,8 @@ pub async fn create_user(
         sqlx::query(
             "INSERT INTO users (username, display_name, password_hash, is_admin) VALUES (?, ?, ?, ?)",
         )
-        .bind(username)
-        .bind(display_name)
+        .bind(&username)
+        .bind(&display_name)
         .bind(hash)
         .bind(is_admin.is_some())
         .execute(&state.pool)
@@ -192,6 +215,21 @@ pub async fn create_user(
                 e.into()
             }
         })?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&me),
+            "account.created",
+            format!(
+                "Created the account {}{}",
+                server_log::label(&username, &display_name),
+                if is_admin.is_some() {
+                    ", an administrator"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -202,7 +240,7 @@ pub async fn create_user(
 #[server]
 pub async fn reset_password(user_id: i64, password: String) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
+        let (state, me) = auth::require_admin().await?;
         auth::validate_password(&password)?;
         let hash = auth::hash_password(password).await?;
         let username: Option<(String,)> =
@@ -214,6 +252,14 @@ pub async fn reset_password(user_id: i64, password: String) -> Result<(), Server
         let (username,) = username.ok_or(AppError::NotFound)?;
         auth::revoke_sessions(&state.pool, user_id, None).await?;
         backend::security::clear_failures(&state.pool, &username).await?;
+        server_log::record_account(
+            &state.pool,
+            Actor::Person(&me),
+            "account.password_reset",
+            user_id,
+            |who| format!("Reset the password of {who} and signed them out everywhere"),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -239,6 +285,19 @@ pub async fn set_user_disabled(user_id: i64, disabled: bool) -> Result<(), Serve
         if disabled {
             auth::revoke_sessions(&state.pool, user_id, None).await?;
         }
+        let action = if disabled {
+            "account.disabled"
+        } else {
+            "account.enabled"
+        };
+        server_log::record_account(&state.pool, Actor::Person(&me), action, user_id, |who| {
+            if disabled {
+                format!("Disabled the account {who} and signed it out everywhere")
+            } else {
+                format!("Enabled the account {who}")
+            }
+        })
+        .await?;
         Ok(())
     })
     .await
@@ -274,6 +333,13 @@ pub async fn change_password(
             .await?;
         let headers = auth::request_headers().await?;
         auth::revoke_sessions(&state.pool, me.id, Some(&headers)).await?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&me),
+            "account.password_changed",
+            "Changed their own password; their other sessions were signed out",
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -319,9 +385,10 @@ pub async fn list_groups() -> Result<Vec<Group>, ServerFnError> {
 #[server]
 pub async fn create_group(name: String) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
+        let (state, me) = auth::require_admin().await?;
+        let name = required("Group name", &name, 100)?;
         sqlx::query("INSERT INTO user_groups (name) VALUES (?)")
-            .bind(required("Group name", &name, 100)?)
+            .bind(&name)
             .execute(&state.pool)
             .await
             .map_err(|e| {
@@ -331,6 +398,13 @@ pub async fn create_group(name: String) -> Result<(), ServerFnError> {
                     e.into()
                 }
             })?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&me),
+            "group.created",
+            format!("Created the group \"{name}\""),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -340,14 +414,20 @@ pub async fn create_group(name: String) -> Result<(), ServerFnError> {
 #[server]
 pub async fn delete_group(group_id: i64) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
-        let done = sqlx::query("DELETE FROM user_groups WHERE id = ?")
-            .bind(group_id)
-            .execute(&state.pool)
-            .await?;
-        if done.rows_affected() == 0 {
-            return Err(AppError::NotFound);
-        }
+        let (state, me) = auth::require_admin().await?;
+        let deleted: Option<(String,)> =
+            sqlx::query_as("DELETE FROM user_groups WHERE id = ? RETURNING name")
+                .bind(group_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        let (name,) = deleted.ok_or(AppError::NotFound)?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&me),
+            "group.deleted",
+            format!("Deleted the group \"{name}\""),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -356,7 +436,7 @@ pub async fn delete_group(group_id: i64) -> Result<(), ServerFnError> {
 #[server]
 pub async fn add_group_member(group_id: i64, username: String) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
+        let (state, me) = auth::require_admin().await?;
         let (user_id,) = user_by_username(&state.pool, &username).await?;
         sqlx::query("INSERT INTO user_group_members (group_id, user_id) VALUES (?, ?)")
             .bind(group_id)
@@ -371,6 +451,15 @@ pub async fn add_group_member(group_id: i64, username: String) -> Result<(), Ser
                 sqlx::Error::Database(d) if d.is_foreign_key_violation() => AppError::NotFound,
                 _ => e.into(),
             })?;
+        let group = backend::activity::group_name(&state.pool, group_id).await?;
+        server_log::record_account(
+            &state.pool,
+            Actor::Person(&me),
+            "group.member_added",
+            user_id,
+            |who| format!("Added {who} to the group \"{group}\""),
+        )
+        .await?;
         Ok(())
     })
     .await
@@ -379,12 +468,23 @@ pub async fn add_group_member(group_id: i64, username: String) -> Result<(), Ser
 #[server]
 pub async fn remove_group_member(group_id: i64, user_id: i64) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
-        sqlx::query("DELETE FROM user_group_members WHERE group_id = ? AND user_id = ?")
+        let (state, me) = auth::require_admin().await?;
+        let done = sqlx::query("DELETE FROM user_group_members WHERE group_id = ? AND user_id = ?")
             .bind(group_id)
             .bind(user_id)
             .execute(&state.pool)
             .await?;
+        if done.rows_affected() > 0 {
+            let group = backend::activity::group_name(&state.pool, group_id).await?;
+            server_log::record_account(
+                &state.pool,
+                Actor::Person(&me),
+                "group.member_removed",
+                user_id,
+                |who| format!("Removed {who} from the group \"{group}\""),
+            )
+            .await?;
+        }
         Ok(())
     })
     .await
@@ -691,6 +791,19 @@ pub async fn create_engagement(
             format!("Created the engagement {}", name.trim()),
         )
         .await?;
+        // The engagement's own log ends up out of sight if the engagement is
+        // deleted, so that it existed is also on record above it.
+        server_log::record(
+            &state.pool,
+            Actor::Person(&user),
+            "engagement.created",
+            format!(
+                "Created the engagement \"{}\" for the client \"{}\"",
+                name.trim(),
+                client.trim()
+            ),
+        )
+        .await?;
         leptos_axum::redirect(&format!("/engagements/{id}"));
         Ok(())
     })
@@ -967,13 +1080,15 @@ pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), Serv
         count("DELETE FROM scope_rules WHERE engagement_id = ?").execute(&mut *tx).await?;
         // Links to findings go with them (ON DELETE CASCADE).
         count("DELETE FROM infrastructure WHERE engagement_id = ?").execute(&mut *tx).await?;
+        count("DELETE FROM credentials WHERE engagement_id = ?").execute(&mut *tx).await?;
         count("DELETE FROM assets WHERE engagement_id = ?").execute(&mut *tx).await?;
-        count(
+        let tokens = count(
             "UPDATE api_tokens SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE engagement_id = ? AND revoked_at IS NULL",
         )
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
         sqlx::query(
             "UPDATE engagements SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
                     deleted_by = ?, scope = '' WHERE id = ?",
@@ -993,6 +1108,15 @@ pub async fn delete_engagement(id: i64, confirm_name: String) -> Result<(), Serv
             "engagement.deleted",
             format!(
                 "Deleted the engagement \"{name}\" with {findings} findings, {evidence} pieces of evidence, its checklists and operation log"
+            ),
+        )
+        .await?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&user),
+            "engagement.deleted",
+            format!(
+                "Deleted the engagement \"{name}\" with {findings} findings and {evidence} pieces of evidence; API tokens limited to it that were revoked: {tokens}"
             ),
         )
         .await?;
@@ -1462,6 +1586,7 @@ pub async fn get_finding(id: i64, finding_id: i64) -> Result<Finding, ServerFnEr
             .collect::<Result<Vec<_>, AppError>>()?;
         attach_links(&state.pool, &mut evidence).await?;
         backend::redaction::overlay(&state.pool, &mut evidence).await?;
+        backend::redaction::note_old_copies(&state.pool, &state.files_dir, &mut evidence).await?;
         let handoff: Option<(String, String, bool)> = sqlx::query_as(
             "SELECT f.review_state, f.review_note, f.origin_instance IS NOT NULL
              FROM findings f JOIN engagements e ON e.id = f.engagement_id
@@ -1978,6 +2103,7 @@ pub async fn list_engagement_evidence(id: i64) -> Result<Vec<Evidence>, ServerFn
             .collect::<Result<Vec<_>, AppError>>()?;
         attach_links(&state.pool, &mut evidence).await?;
         backend::redaction::overlay(&state.pool, &mut evidence).await?;
+        backend::redaction::note_old_copies(&state.pool, &state.files_dir, &mut evidence).await?;
         Ok(evidence)
     })
     .await
@@ -2304,6 +2430,12 @@ pub async fn list_checklist_evidence(
             e.evidence.links = links.remove(&e.evidence.id).unwrap_or_default();
         }
         backend::redaction::overlay(&state.pool, list.iter_mut().map(|e| &mut e.evidence)).await?;
+        backend::redaction::note_old_copies(
+            &state.pool,
+            &state.files_dir,
+            list.iter_mut().map(|e| &mut e.evidence),
+        )
+        .await?;
         Ok(list)
     })
     .await
@@ -2795,6 +2927,8 @@ pub async fn create_api_token(
     scope: String,
     engagement_id: String,
     expires_in_days: String,
+    // A checkbox: sent only when it is ticked.
+    #[server(default)] read_secrets: Option<String>,
 ) -> Result<CreatedApiToken, ServerFnError> {
     run(async move {
         let (state, admin) = auth::require_admin().await?;
@@ -2813,15 +2947,43 @@ pub async fn create_api_token(
                     .map_err(|_| AppError::invalid("Invalid expiration period."))?,
             ),
         };
-        backend::tokens::create(
+        let created = backend::tokens::create_with(
             &state.pool,
             admin.id,
             &name,
             scope,
             engagement_id,
             expires_in_days,
+            read_secrets.is_some(),
         )
-        .await
+        .await?;
+        // The name, what it may do and until when. Never the token itself.
+        server_log::record(
+            &state.pool,
+            Actor::Person(&admin),
+            "token.created",
+            format!(
+                "Created the API token \"{}\": scope {}, {}, {}{}",
+                created.name,
+                created.scope.key(),
+                match &created.engagement_name {
+                    Some(name) => format!("limited to the engagement \"{name}\""),
+                    None => "not limited to one engagement".to_owned(),
+                },
+                match &created.expires_at {
+                    Some(at) => format!("expires {at}"),
+                    None => "never expires".to_owned(),
+                },
+                // Worth its own words: such a token reads stored credentials.
+                if read_secrets.is_some() {
+                    ", may read stored secrets"
+                } else {
+                    ""
+                },
+            ),
+        )
+        .await?;
+        Ok(created)
     })
     .await
 }
@@ -2829,8 +2991,16 @@ pub async fn create_api_token(
 #[server]
 pub async fn revoke_api_token(token_id: i64) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
-        backend::tokens::revoke(&state.pool, token_id).await
+        let (state, admin) = auth::require_admin().await?;
+        let name = api_token_name(&state.pool, token_id).await?;
+        backend::tokens::revoke(&state.pool, token_id).await?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&admin),
+            "token.revoked",
+            format!("Revoked the API token \"{name}\""),
+        )
+        .await
     })
     .await
 }
@@ -2838,10 +3008,29 @@ pub async fn revoke_api_token(token_id: i64) -> Result<(), ServerFnError> {
 #[server]
 pub async fn delete_api_token(token_id: i64) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
-        backend::tokens::delete(&state.pool, token_id).await
+        let (state, admin) = auth::require_admin().await?;
+        let name = api_token_name(&state.pool, token_id).await?;
+        backend::tokens::delete(&state.pool, token_id).await?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&admin),
+            "token.deleted",
+            format!("Deleted the API token \"{name}\" from the list; it no longer works"),
+        )
+        .await
     })
     .await
+}
+
+/// The name an API token was given, for the server log.
+#[cfg(feature = "ssr")]
+async fn api_token_name(pool: &sqlx::SqlitePool, token_id: i64) -> Result<String, AppError> {
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM api_tokens WHERE id = ?")
+        .bind(token_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -3238,17 +3427,19 @@ async fn confirm_password(
     Ok(())
 }
 
-/// How many recovery codes are left, or `None` when two-step sign-in is off.
+/// How many recovery codes are left and how many of them are old short
+/// ones, or `None` when two-step sign-in is off.
 #[server]
-pub async fn totp_status() -> Result<Option<i64>, ServerFnError> {
+pub async fn totp_status() -> Result<Option<TwoStepStatus>, ServerFnError> {
     run(async move {
         let (state, me) = auth::require_user().await?;
         if !backend::totp::enabled(&state.pool, me.id).await? {
             return Ok(None);
         }
-        Ok(Some(
-            backend::totp::recovery_left(&state.pool, me.id).await?,
-        ))
+        Ok(Some(TwoStepStatus {
+            left: backend::totp::recovery_left(&state.pool, me.id).await?,
+            old: backend::totp::old_recovery_codes(&state.pool, me.id).await?,
+        }))
     })
     .await
 }
@@ -3271,6 +3462,13 @@ pub async fn confirm_totp(code: String) -> Result<Vec<String>, ServerFnError> {
         let codes = backend::totp::confirm(&state.pool, me.id, &code).await?;
         let headers = auth::request_headers().await?;
         auth::revoke_sessions(&state.pool, me.id, Some(&headers)).await?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&me),
+            "account.two_step_on",
+            "Turned two-step sign-in on for their own account",
+        )
+        .await?;
         Ok(codes)
     })
     .await
@@ -3294,7 +3492,14 @@ pub async fn disable_totp(current: String, code: String) -> Result<(), ServerFnE
             backend::security::record_failure(&state.pool, &me.username).await?;
             return Err(AppError::invalid("That code does not match."));
         }
-        backend::totp::disable(&state.pool, me.id).await
+        backend::totp::disable(&state.pool, me.id).await?;
+        server_log::record(
+            &state.pool,
+            Actor::Person(&me),
+            "account.two_step_off",
+            "Turned two-step sign-in off for their own account",
+        )
+        .await
     })
     .await
 }
@@ -3303,9 +3508,22 @@ pub async fn disable_totp(current: String, code: String) -> Result<(), ServerFnE
 #[server]
 pub async fn reset_totp(user_id: i64) -> Result<(), ServerFnError> {
     run(async move {
-        let (state, _) = auth::require_admin().await?;
+        let (state, me) = auth::require_admin().await?;
         backend::totp::disable(&state.pool, user_id).await?;
         auth::revoke_sessions(&state.pool, user_id, None).await?;
+        server_log::record_account(
+            &state.pool,
+            Actor::Person(&me),
+            "account.two_step_reset",
+            user_id,
+            |who| {
+                format!(
+                    "Reset two-step sign-in for {who}: it is off, and they were signed out \
+                     everywhere"
+                )
+            },
+        )
+        .await?;
         Ok(())
     })
     .await

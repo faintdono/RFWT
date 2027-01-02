@@ -2,7 +2,7 @@
 
 use sqlx::SqlitePool;
 
-use super::AppError;
+use super::{AppError, server_log};
 
 /// Failed sign-ins allowed per account within [`LOCKOUT_SECS`].
 pub const MAX_FAILURES: i64 = 5;
@@ -32,6 +32,8 @@ pub async fn locked_for(pool: &SqlitePool, username: &str) -> Result<Option<i64>
     }))
 }
 
+/// Counts one failed sign-in. The failure that locks an account is written
+/// to the server log; single failures and sign-ins are not.
 pub async fn record_failure(pool: &SqlitePool, username: &str) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO login_failures (username, at) VALUES (?, ?)")
@@ -39,6 +41,36 @@ pub async fn record_failure(pool: &SqlitePool, username: &str) -> Result<(), App
         .bind(now())
         .execute(&mut *tx)
         .await?;
+    let (failures,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM login_failures WHERE username = ? AND at > ?")
+            .bind(username)
+            .bind(now() - LOCKOUT_SECS)
+            .fetch_one(&mut *tx)
+            .await?;
+    // Exactly the failure that locks it: nothing is counted while locked.
+    // Only for a real account, and under the name the account has: what was
+    // typed into the form can be anything, a password included.
+    if failures == MAX_FAILURES {
+        let account: Option<(String, String)> =
+            sqlx::query_as("SELECT username, display_name FROM users WHERE username = ?")
+                .bind(username)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((username, display_name)) = account {
+            server_log::append(
+                &mut tx,
+                server_log::Actor::Rfwt,
+                "account.locked",
+                &format!(
+                    "Locked the account {} for {} minutes after {MAX_FAILURES} wrong passwords \
+                     or codes",
+                    server_log::label(&username, &display_name),
+                    LOCKOUT_SECS / 60
+                ),
+            )
+            .await?;
+        }
+    }
     // Keep the table small: anything outside the window is irrelevant.
     sqlx::query("DELETE FROM login_failures WHERE at <= ?")
         .bind(now() - LOCKOUT_SECS)

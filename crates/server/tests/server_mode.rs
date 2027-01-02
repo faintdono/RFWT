@@ -363,9 +363,21 @@ async fn released_database_upgrades_in_place() {
             .foreign_keys(true);
         let pool = SqlitePool::connect_with(options).await.unwrap();
         released.run(&pool).await.unwrap();
-        bootstrap_admin(&pool, ADMIN, PASSWORD.to_owned())
+        // The account as the released binary made it. Today's
+        // `bootstrap_admin` also writes to the server log, which a released
+        // database does not have.
+        let hash = rfwt_app::backend::auth::hash_password(PASSWORD.to_owned())
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO users (username, display_name, password_hash, is_admin)
+             VALUES (?1, ?1, ?2, 1)",
+        )
+        .bind(ADMIN)
+        .bind(hash)
+        .execute(&pool)
+        .await
+        .unwrap();
         // Plain SQL only: current application code may expect newer columns.
         // This is what the released binary wrote for an engagement in use.
         sqlx::raw_sql(
@@ -415,6 +427,26 @@ async fn released_database_upgrades_in_place() {
     assert_eq!(chains.len(), 1);
     assert_eq!(chains[0].problem, None);
     assert_eq!(chains[0].entries, 2);
+
+    // The server log starts at the upgrade and says so: this RFWT had an
+    // account and an engagement that it has no entries for.
+    let log: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT actor, action, summary FROM server_log ORDER BY lseq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(log.len(), 1, "{log:#?}");
+    assert_eq!(
+        (log[0].0.as_str(), log[0].1.as_str()),
+        ("RFWT", "log.started")
+    );
+    assert!(
+        log[0].2.contains("already in use") && log[0].2.contains("was not recorded"),
+        "{}",
+        log[0].2
+    );
+    let server_log = rfwt_app::backend::server_log::verify(&pool).await.unwrap();
+    assert_eq!(server_log.problem, None);
 
     let (engagement,): (i64,) = sqlx::query_as("SELECT id FROM engagements LIMIT 1")
         .fetch_one(&pool)
@@ -1875,6 +1907,639 @@ async fn infrastructure_is_for_members_and_stays_out_of_what_the_client_gets() {
     assert_eq!(count("SELECT COUNT(*) FROM infrastructure").await, 1);
 }
 
+/// The credential store: not there without sealing; with it, entries are
+/// added by contributors, listed without their secrets, and a secret is
+/// read one at a time by a contributor or by a token that was given that
+/// permission, each time on the record. Nothing written for the client has
+/// an entry, and the JSON export has them without their secrets.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn credentials_need_sealing_and_secrets_are_read_one_at_a_time_on_the_record() {
+    use rfwt_app::backend::{credentials::MSG_NEEDS_SEALING, seal};
+    use rfwt_app::credentials_api::{
+        AddCredential, DeleteCredential, ListCredentials, RevealCredential, SetCredentialStatus,
+    };
+    const SECRET: &str = "Zz-canary-41-hunter2";
+
+    let _serial = serial();
+    let dir = TempDir::new("credentials");
+    let (router, pool, engagement) = start(dir.path()).await;
+    let (other,): (i64,) = sqlx::query_as(
+        "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+         VALUES ('Other', 'C', 'Web', '2026-01-01', '2026-01-31', 'active') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let hash = rfwt_app::backend::auth::hash_password(PASSWORD.to_owned())
+        .await
+        .unwrap();
+    let (vera_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('vera', 'Vera', ?)
+         RETURNING id",
+    )
+    .bind(&hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO members (engagement_id, user_id, role) VALUES (?, ?, 'viewer')")
+        .bind(engagement)
+        .bind(vera_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let admin = sign_in(&router).await;
+    let vera = sign_in_as(&router, "vera").await;
+    let count = async |sql: &'static str| -> i64 {
+        sqlx::query_as::<_, (i64,)>(sql)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .0
+    };
+    let new = |e: i64| {
+        format!(
+            "id={e}&kind=password&system=zzdc01&account=zzsvc&secret={SECRET}&found=zzshare&status=valid&notes=zznote"
+        )
+    };
+    let api = |token: &str, method: &str, uri: String, body: String| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let mcp = |tool: &str, arguments: String| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+        )
+    };
+    let rest = format!("/api/v1/engagements/{engagement}/credentials");
+    let writer = tokens::create(&pool, vera_id, "rw", TokenScope::ReadWrite, None, None)
+        .await
+        .unwrap()
+        .token;
+    let page_of = async |cookie: &str| {
+        let page = send(
+            &router,
+            get(
+                &format!("/engagements/{engagement}/credentials"),
+                Some(cookie),
+            ),
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        body_string(page).await
+    };
+
+    // Without sealing, which is how RFWT runs unless someone turns it on:
+    // the page says what the store needs and offers nothing, and the server
+    // functions, the REST API and MCP refuse with the same sentence.
+    let html = page_of(&admin).await;
+    for text in [
+        "The credential store needs sealing",
+        "RFWT_SECRETS_KEY_FILE",
+        "docs/deployment.md",
+    ] {
+        assert!(html.contains(text), "the page lacks {text:?}");
+    }
+    assert!(!html.contains("Add credential") && !html.contains("name=\"secret\""));
+    assert!(
+        html.contains(&format!("/engagements/{engagement}/credentials\"")),
+        "the menu has no link to the page"
+    );
+    let (status, text) = call(&router, AddCredential::PATH, Some(&admin), &new(engagement)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(text.contains("does not seal its secrets"), "{text}");
+    let body = r#"{"kind":"password","system":"zzdc01","secret":"Zz-over-rest"}"#;
+    for request in [
+        api(&writer, "GET", rest.clone(), String::new()),
+        api(&writer, "POST", rest.clone(), body.into()),
+    ] {
+        let refused = send(&router, request).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body_string(refused)
+                .await
+                .contains("does not seal its secrets")
+        );
+    }
+    let listed = mcp(
+        "get_credentials",
+        format!(r#"{{"engagement_id":{engagement}}}"#),
+    );
+    let refused = send(&router, api(&writer, "POST", "/mcp".into(), listed.clone())).await;
+    let text = body_string(refused).await;
+    assert!(
+        text.contains("\"isError\":true") && text.contains("does not seal its secrets"),
+        "{text}"
+    );
+    assert!(MSG_NEEDS_SEALING.contains("does not seal its secrets"));
+    assert_eq!(count("SELECT COUNT(*) FROM credentials").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM secrets_sealing").await, 0);
+
+    // Whoever runs this RFWT turns sealing on.
+    let key_file = dir.path().join("secrets.key");
+    std::fs::write(&key_file, "5a".repeat(32)).unwrap();
+    seal::start(
+        &pool,
+        Some(&seal::KeySource::from_key_file(&key_file).unwrap()),
+    )
+    .await
+    .unwrap();
+
+    // A contributor adds an entry; a viewer, a stranger to the engagement
+    // and someone signed out do not.
+    let (status, text) = call(&router, AddCredential::PATH, Some(&admin), &new(engagement)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = call(&router, AddCredential::PATH, Some(&vera), &new(engagement)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&router, AddCredential::PATH, Some(&admin), &new(other)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&router, AddCredential::PATH, None, &new(engagement)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(count("SELECT COUNT(*) FROM credentials").await, 1);
+    let (entry, stored): (i64, String) =
+        sqlx::query_as("SELECT id, secret FROM credentials WHERE account = 'zzsvc'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(stored.starts_with("sealed:v1:") && !stored.contains(SECRET));
+
+    // Every member sees that the entry exists. The list, as the page asks
+    // for it and as the server renders it, has no secret in any form.
+    for cookie in [&admin, &vera] {
+        let (status, text) = call(
+            &router,
+            ListCredentials::PATH,
+            Some(cookie),
+            &format!("id={engagement}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("zzsvc") && text.contains("zzdc01"), "{text}");
+        assert!(
+            !text.contains(SECRET) && !text.contains("sealed:v1"),
+            "{text}"
+        );
+    }
+    let (status, _) = call(
+        &router,
+        ListCredentials::PATH,
+        Some(&admin),
+        &format!("id={other}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let html = page_of(&admin).await;
+    for text in [
+        "Passwords",
+        "zzsvc",
+        "zzdc01",
+        "zzshare",
+        "Valid",
+        "Show secret",
+        "Save status",
+        "Add credential",
+        "written to the activity log",
+    ] {
+        assert!(html.contains(text), "the page lacks {text:?}");
+    }
+    assert!(
+        !html.contains(SECRET) && !html.contains("sealed:v1"),
+        "the rendered page holds the secret"
+    );
+    // The secret field hides what is typed and is not filled in by the browser.
+    let field = opening_tag(&html, "name=\"secret\"");
+    assert!(
+        field.contains("type=\"password\"") && field.contains("autocomplete=\"off\""),
+        "{field}"
+    );
+    // A viewer reads the list and gets no control, Show included.
+    let html = page_of(&vera).await;
+    assert!(html.contains("zzsvc"));
+    for control in ["Show secret", "Save status", "Add credential"] {
+        assert!(!html.contains(control), "a viewer is offered {control:?}");
+    }
+    assert!(!html.contains(SECRET));
+
+    // Showing: a contributor gets the secret, and it is on the record
+    // before they have it. A viewer, a stranger and nobody get nothing.
+    let reveal = |e: i64| format!("id={e}&entry_id={entry}");
+    let revealed = async || {
+        count(
+            "SELECT COUNT(*) FROM activity WHERE action = 'credential.revealed'
+               AND actor = 'admin'
+               AND summary = 'Showed the secret value of the password of \"zzsvc\" for \"zzdc01\"'",
+        )
+        .await
+    };
+    for (cookie, refused) in [
+        (Some(vera.as_str()), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, text) =
+            call(&router, RevealCredential::PATH, cookie, &reveal(engagement)).await;
+        assert_eq!(status, refused);
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    let (status, text) = call(
+        &router,
+        RevealCredential::PATH,
+        Some(&admin),
+        &reveal(other),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!text.contains(SECRET));
+    assert_eq!(
+        count("SELECT COUNT(*) FROM activity WHERE action = 'credential.revealed'").await,
+        0,
+        "a refused reveal was logged as one"
+    );
+    let (status, text) = call(
+        &router,
+        RevealCredential::PATH,
+        Some(&admin),
+        &reveal(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains(SECRET), "{text}");
+    assert_eq!(revealed().await, 1);
+
+    // Tokens. None of the scopes reads a secret; only a token that was
+    // given the permission when it was made does, and each read is logged
+    // under its name.
+    let reader = tokens::create(&pool, vera_id, "ro", TokenScope::Read, None, None)
+        .await
+        .unwrap()
+        .token;
+    let loot = tokens::create_with(&pool, vera_id, "loot", TokenScope::Read, None, None, true)
+        .await
+        .unwrap()
+        .token;
+    let elsewhere = tokens::create_with(
+        &pool,
+        vera_id,
+        "other",
+        TokenScope::ReadWrite,
+        Some(other),
+        None,
+        true,
+    )
+    .await
+    .unwrap()
+    .token;
+    let secret_of = format!("{rest}/{entry}/secret");
+    let read_secret = mcp(
+        "reveal_credential",
+        format!(r#"{{"engagement_id":{engagement},"credential_id":{entry}}}"#),
+    );
+    for request in [
+        api(&reader, "GET", rest.clone(), String::new()),
+        api(&reader, "POST", "/mcp".into(), listed.clone()),
+        api(&loot, "GET", rest.clone(), String::new()),
+    ] {
+        let response = send(&router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_string(response).await;
+        assert!(text.contains("zzsvc") && text.contains("valid"), "{text}");
+        assert!(
+            !text.contains(SECRET) && !text.contains("sealed:v1"),
+            "{text}"
+        );
+    }
+    for token in [&reader, &writer] {
+        let refused = send(&router, api(token, "GET", secret_of.clone(), String::new())).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let text = body_string(refused).await;
+        assert!(
+            text.contains("cannot read the secrets") && !text.contains(SECRET),
+            "{text}"
+        );
+        let refused = send(
+            &router,
+            api(token, "POST", "/mcp".into(), read_secret.clone()),
+        )
+        .await;
+        let text = body_string(refused).await;
+        assert!(
+            text.contains("\"isError\":true")
+                && text.contains("cannot read the secrets")
+                && !text.contains(SECRET),
+            "{text}"
+        );
+    }
+    for request in [
+        api(&elsewhere, "GET", secret_of.clone(), String::new()),
+        api(&elsewhere, "GET", rest.clone(), String::new()),
+    ] {
+        let denied = send(&router, request).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        assert!(!body_string(denied).await.contains("zz"));
+    }
+    let denied = send(
+        &router,
+        api(&elsewhere, "POST", "/mcp".into(), read_secret.clone()),
+    )
+    .await;
+    assert!(!body_string(denied).await.contains(SECRET));
+    assert_eq!(
+        count("SELECT COUNT(*) FROM activity WHERE summary LIKE '%through the API%'").await,
+        0
+    );
+    // The refusals above are on the record of the engagement that was asked
+    // for: the viewer, the two tokens without the permission (each asked
+    // twice within a minute, which is written once) and the token of
+    // another engagement. None of them holds the secret.
+    for (reason, rows) in [
+        ("a viewer cannot read secrets", 1),
+        (
+            "this API token was not given the permission to read secrets",
+            2,
+        ),
+        ("this API token is for another engagement", 1),
+    ] {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM activity WHERE engagement_id = ? AND action = 'credential.refused'
+               AND summary = 'Was refused the secret value of the password of \"zzsvc\" for \"zzdc01\": ' || ?",
+        )
+        .bind(engagement)
+        .bind(reason)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, rows, "{reason}");
+    }
+    assert_eq!(
+        count("SELECT COUNT(*) FROM activity WHERE action = 'credential.refused'").await,
+        4
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM activity WHERE action = 'credential.refused' AND actor = 'other (API)'").await,
+        1
+    );
+    let given = send(&router, api(&loot, "GET", secret_of.clone(), String::new())).await;
+    assert_eq!(given.status(), StatusCode::OK);
+    assert_eq!(
+        given.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+    assert!(body_string(given).await.contains(SECRET));
+    let given = send(&router, api(&loot, "POST", "/mcp".into(), read_secret)).await;
+    let text = body_string(given).await;
+    assert!(
+        text.contains(SECRET) && !text.contains("\"isError\":true"),
+        "{text}"
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM activity WHERE action = 'credential.revealed'
+               AND actor = 'loot (API)'
+               AND summary = 'Read the secret value of the password of \"zzsvc\" for \"zzdc01\" through the API'"
+        )
+        .await,
+        2
+    );
+
+    // Adding and changing over the API need read-write, as everywhere. A
+    // body that cannot be read is refused without repeating it.
+    let token_entry = r#"{"kind":"token","system":"zzjira","secret":"Zz-api-canary"}"#;
+    let denied = send(
+        &router,
+        api(&reader, "POST", rest.clone(), token_entry.into()),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied = send(
+        &router,
+        api(&loot, "POST", rest.clone(), token_entry.into()),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let misshapen = send(
+        &router,
+        api(
+            &writer,
+            "POST",
+            rest.clone(),
+            r#"{"kind":"token","system":"zzjira","secret":["Zz-array-canary"]}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(misshapen.status(), StatusCode::BAD_REQUEST);
+    assert!(!body_string(misshapen).await.contains("Zz-array-canary"));
+    let created = send(
+        &router,
+        api(&writer, "POST", rest.clone(), token_entry.into()),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let text = body_string(created).await;
+    assert!(!text.contains("Zz-api-canary"), "{text}");
+    let made: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let jira = made["id"].as_i64().unwrap();
+    let invalid = mcp(
+        "update_credential",
+        format!(r#"{{"engagement_id":{engagement},"credential_id":{jira},"status":"invalid"}}"#),
+    );
+    let refused = send(
+        &router,
+        api(&reader, "POST", "/mcp".into(), invalid.clone()),
+    )
+    .await;
+    assert!(body_string(refused).await.contains("\"isError\":true"));
+    let done = send(&router, api(&writer, "POST", "/mcp".into(), invalid)).await;
+    let text = body_string(done).await;
+    assert!(!text.contains("\"isError\":true"), "{text}");
+    let changed = send(
+        &router,
+        api(
+            &writer,
+            "PATCH",
+            format!("{rest}/{jira}"),
+            r#"{"status":"changed"}"#.into(),
+        ),
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM credentials WHERE system = 'zzjira' AND status = 'changed'")
+            .await,
+        1
+    );
+
+    // The full JSON export lists the entries without their secrets; nothing
+    // written for the client names one. The Export page says so.
+    let export = send(
+        &router,
+        get(
+            &format!("/engagements/{engagement}/export.json"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(export.status(), StatusCode::OK);
+    let json = body_string(export).await;
+    assert!(
+        json.contains("\"credentials\"") && json.contains("zzsvc") && json.contains("zzjira"),
+        "the JSON export lacks the credentials"
+    );
+    for secret in [SECRET, "Zz-api-canary", "sealed:v1"] {
+        assert!(!json.contains(secret), "the JSON export holds {secret}");
+    }
+    for file in [
+        "report.md",
+        "sysreptor.json",
+        "summary.md",
+        "defenders.md",
+        "defenders.csv",
+    ] {
+        let response = send(
+            &router,
+            get(&format!("/engagements/{engagement}/{file}"), Some(&admin)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{file}");
+        let text = body_string(response).await;
+        for own in ["zzsvc", "zzdc01", "zzjira", "zzshare", "zznote", SECRET] {
+            assert!(!text.contains(own), "{file} names the stored {own}");
+        }
+    }
+    let page = send(
+        &router,
+        get(&format!("/engagements/{engagement}/export"), Some(&admin)),
+    )
+    .await;
+    assert!(
+        body_string(page)
+            .await
+            .contains("without their secret values")
+    );
+
+    // A closed engagement is read-only, and a secret can still be read by
+    // those who could before.
+    sqlx::query("UPDATE engagements SET status = 'closed' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = call(&router, AddCredential::PATH, Some(&admin), &new(engagement)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        SetCredentialStatus::PATH,
+        Some(&admin),
+        &format!("id={engagement}&entry_id={entry}&status=invalid"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &router,
+        DeleteCredential::PATH,
+        Some(&admin),
+        &reveal(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let closed = send(
+        &router,
+        api(&writer, "POST", rest.clone(), token_entry.into()),
+    )
+    .await;
+    assert_eq!(closed.status(), StatusCode::BAD_REQUEST);
+    let (status, text) = call(
+        &router,
+        RevealCredential::PATH,
+        Some(&admin),
+        &reveal(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains(SECRET));
+    assert_eq!(revealed().await, 2);
+    let (status, _) = call(
+        &router,
+        RevealCredential::PATH,
+        Some(&vera),
+        &reveal(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let html = page_of(&admin).await;
+    assert!(html.contains("Show secret") && !html.contains("Save status"));
+    let given = send(&router, api(&loot, "GET", secret_of, String::new())).await;
+    assert_eq!(given.status(), StatusCode::OK);
+    sqlx::query("UPDATE engagements SET status = 'active' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Removing: gone with its secret, nothing in the trash, and on record.
+    let trash = count("SELECT COUNT(*) FROM deleted_items").await;
+    let (status, _) = call(
+        &router,
+        DeleteCredential::PATH,
+        Some(&vera),
+        &reveal(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, text) = call(
+        &router,
+        DeleteCredential::PATH,
+        Some(&admin),
+        &reveal(engagement),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        count("SELECT COUNT(*) FROM credentials WHERE account = 'zzsvc'").await,
+        0
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM deleted_items").await, trash);
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM activity WHERE action = 'credential.deleted'
+               AND summary = 'Removed the password of \"zzsvc\" for \"zzdc01\" from the credentials, last Valid'"
+        )
+        .await,
+        1
+    );
+    // No log entry of any kind ever held a secret.
+    for secret in [SECRET, "Zz-api-canary", "Zz-array-canary", "Zz-over-rest"] {
+        let (held,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM activity WHERE instr(summary, ?1) OR instr(actor, ?1)",
+        )
+        .bind(secret)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(held, 0, "the activity log holds {secret}");
+    }
+
+    // Deleting the engagement takes its credentials with it.
+    sqlx::query("UPDATE engagements SET name = 'Gone' WHERE id = ?")
+        .bind(engagement)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM credentials").await, 1);
+    let (status, text) = call(
+        &router,
+        rfwt_app::api::DeleteEngagement::PATH,
+        Some(&admin),
+        &format!("id={engagement}&confirm_name=Gone"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(count("SELECT COUNT(*) FROM credentials").await, 0);
+}
+
 /// A local workspace with no account yet, as `rfwt-server local` starts it:
 /// its own folder, an empty database and the first-run pages.
 async fn start_unset(
@@ -1989,6 +2654,19 @@ async fn a_new_local_workspace_is_set_up_in_the_browser() {
         StatusCode::OK
     );
     sign_in(&router).await;
+
+    // A local workspace keeps the server log too: where it starts, and the
+    // account made on the first-run page. Refused attempts wrote nothing.
+    let log: Vec<(String, String)> =
+        sqlx::query_as("SELECT action, summary FROM server_log ORDER BY lseq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        log.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+        ["log.started", "account.created"]
+    );
+    assert!(log[1].1.contains(ADMIN) && !log[1].1.contains(PASSWORD));
 }
 
 #[tokio::test]
@@ -2175,6 +2853,38 @@ async fn a_handoff_file_opened_in_the_browser_becomes_a_field_copy() {
             && !c.to_str().unwrap().contains("Max-Age=0")),
         "tess can sign in"
     );
+
+    // A field copy has one person, who is not an administrator and so has
+    // no Administration pages. The server log is written all the same, and
+    // she cannot read it.
+    let cookie = sign_in_as(&router, "tess").await;
+    let log: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT actor, action, summary FROM server_log ORDER BY lseq")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let actions: Vec<&str> = log.iter().map(|(_, a, _)| a.as_str()).collect();
+    assert_eq!(actions[0], "log.started");
+    for expect in [
+        "account.created",
+        "account.enabled",
+        "engagement.created",
+        "account.password_set",
+    ] {
+        assert!(actions.contains(&expect), "{expect} is missing: {log:#?}");
+    }
+    assert_eq!(actions.last(), Some(&"account.password_set"));
+    for (actor, _, summary) in &log {
+        assert_eq!(actor, "RFWT");
+        assert!(!summary.contains(PASSWORD) && !summary.contains(&code));
+    }
+    for uri in ["/admin/activity", "/admin/activity/csv"] {
+        let r = send(&router, get(uri, Some(&cookie))).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{uri}");
+        assert!(!body_string(r).await.contains("account.created"));
+    }
+    let chain = rfwt_app::backend::server_log::verify(&pool).await.unwrap();
+    assert_eq!(chain.problem, None);
 }
 
 /// Signs in and returns the session cookie.
@@ -2556,6 +3266,352 @@ async fn the_whole_handoff_needs_one_code_and_no_passphrase() {
             .await
             .unwrap();
     assert_ne!(state.as_deref(), Some("returned"));
+}
+
+// Large packages: taken to disk and sent in pieces -------------------------
+
+/// What is in the folder where uploads and unpacked packages wait.
+fn incoming(files_dir: &Path) -> Vec<String> {
+    match std::fs::read_dir(files_dir.join("incoming")) {
+        Ok(entries) => entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn packages_in_pieces_are_uploaded_to_disk_and_downloaded_as_a_stream() {
+    use rfwt_app::backend::package::{self, KdfParams, Kind, collect, import, pairing};
+
+    const FAST: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let _serial = serial();
+    let hub_dir = TempDir::new("pieces-hub");
+    let field_dir = TempDir::new("pieces-field");
+    let hub_files = hub_dir.path().join("files");
+    let field_files = field_dir.path().join("files");
+    let (hub, hub_pool, engagement) = start(hub_dir.path()).await;
+    let pm = sign_in(&hub).await;
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&hub_pool)
+    .await
+    .unwrap();
+    let (tess_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess' RETURNING user_id",
+    )
+    .bind(engagement)
+    .fetch_one(&hub_pool)
+    .await
+    .unwrap();
+    // Someone with an account here who is not on the engagement.
+    let hash: (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE username = ?")
+        .bind(ADMIN)
+        .fetch_one(&hub_pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('olaf', 'Olaf', ?)",
+    )
+    .bind(&hash.0)
+    .execute(&hub_pool)
+    .await
+    .unwrap();
+    let outsider = sign_in_as(&hub, "olaf").await;
+
+    // A field copy made from a handoff with a code, holding a capture of
+    // more than two pieces. Its return goes to a PM's RFWT that reads
+    // pieces, so it is written in pieces.
+    let code = pairing::new_code().unwrap();
+    let handoff = collect::make_for(
+        &hub_pool,
+        &hub_files,
+        engagement,
+        Kind::Issue,
+        collect::Lock::Handoff {
+            code: &code,
+            params: FAST,
+            user_id: tess_id,
+        },
+    )
+    .await
+    .unwrap();
+    let field = connect(&db_url(field_dir.path())).await.unwrap();
+    let opened = package::open(&handoff.file, &code).unwrap();
+    let copy = import::import_issue(&field, &field_files, &opened, "tess", false)
+        .await
+        .unwrap();
+    let (finding,): (i64,) = sqlx::query_as(
+        "INSERT INTO findings (engagement_id, title, severity, created_by)
+         VALUES (?, 'Cleartext protocol', 'high', ?) RETURNING id",
+    )
+    .bind(copy.engagement_id)
+    .bind(copy.user_id)
+    .fetch_one(&field)
+    .await
+    .unwrap();
+    let capture: Vec<u8> = (0..2 * 1024 * 1024 + 4321u32)
+        .map(|i| i.wrapping_mul(2_654_435_761).to_be_bytes()[0])
+        .collect();
+    rfwt_app::backend::files::store_upload(
+        &field,
+        &field_files,
+        copy.engagement_id,
+        rfwt_app::model::EvidenceOwner::Finding(finding),
+        copy.user_id,
+        "Capture",
+        "capture.pcap",
+        &capture,
+    )
+    .await
+    .unwrap();
+    let ret = collect::make_for(
+        &field,
+        &field_files,
+        copy.engagement_id,
+        Kind::Return,
+        collect::Lock::Manager,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&ret.file[8..10], &[0, 3], "written in pieces");
+
+    let upload = |cookie: Option<&str>, file: &[u8]| {
+        let (content_type, body) = multipart(&[], file);
+        let mut request = Request::post(format!("/engagements/{engagement}/package/import"))
+            .header(header::CONTENT_TYPE, content_type);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request.body(Body::from(body)).unwrap()
+    };
+    let location = |r: Response<Body>| {
+        let l = r.headers()[header::LOCATION].to_str().unwrap().to_owned();
+        l.split_once('?').map(|(_, q)| q.to_owned()).unwrap_or(l)
+    };
+    let evidence = || async {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM evidence WHERE engagement_id = ?")
+            .bind(engagement)
+            .fetch_one(&hub_pool)
+            .await
+            .unwrap();
+        n
+    };
+    // Everything in the files folder, the `incoming` folder included.
+    let in_files = || std::fs::read_dir(&hub_files).map_or(0, |entries| entries.count());
+    let files_before = in_files();
+    let before = evidence().await;
+    let untouched = |what: &str| {
+        assert!(
+            incoming(&hub_files).is_empty(),
+            "{what}: something was written"
+        );
+        assert_eq!(in_files(), files_before, "{what}: the files folder changed");
+    };
+
+    // Nobody signed in, and someone who is not on the engagement: refused
+    // before a byte of the file is taken, whatever its size.
+    let r = send(&hub, upload(None, &ret.file)).await;
+    assert_eq!(r.headers()[header::LOCATION], "/login");
+    untouched("no session");
+    let r = send(&hub, upload(Some(&outsider), &ret.file)).await;
+    assert!(
+        r.status() == StatusCode::FORBIDDEN || r.status() == StatusCode::NOT_FOUND,
+        "{}",
+        r.status()
+    );
+    untouched("not a member");
+
+    // A request that says it is larger than the package limit is refused on
+    // what it says, before anything is read.
+    let mut too_large = upload(Some(&pm), &ret.file);
+    too_large
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, (65u64 * 1024 * 1024 * 1024).into());
+    assert_eq!(location(send(&hub, too_large).await), "import=too-large");
+    untouched("too large");
+
+    // Cut short on the way, and changed on the way: refused, and nothing of
+    // the upload or of what was unpacked stays.
+    let r = send(&hub, upload(Some(&pm), &ret.file[..ret.file.len() - 100])).await;
+    assert_eq!(location(r), "import=tampered");
+    untouched("cut short");
+    let mut changed = ret.file.clone();
+    let last = changed.len() - 30;
+    changed[last] ^= 1;
+    assert_eq!(
+        location(send(&hub, upload(Some(&pm), &changed)).await),
+        "import=tampered"
+    );
+    untouched("changed");
+    assert_eq!(evidence().await, before);
+
+    // The file as it was made: imported, with no code, no passphrase and no
+    // fingerprint, and the capture is evidence on the PM's RFWT.
+    let r = send(&hub, upload(Some(&pm), &ret.file)).await;
+    assert_eq!(location(r), format!("import=ok&receipt={tess_id}"));
+    assert_eq!(evidence().await, before + 1);
+    let (stored,): (String,) = sqlx::query_as(
+        "SELECT file_name FROM evidence WHERE engagement_id = ? AND title = 'Capture'",
+    )
+    .bind(engagement)
+    .fetch_one(&hub_pool)
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(hub_files.join(stored)).unwrap(), capture);
+    assert!(incoming(&hub_files).is_empty(), "nothing temporary is left");
+    assert_eq!(in_files(), files_before + 1);
+
+    // The PM's update for tess is written in pieces too, and sent as a
+    // stream whose length is known before the first byte.
+    let r = send(
+        &hub,
+        Request::post(format!("/engagements/{engagement}/package"))
+            .header(header::COOKIE, &pm)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("user_id={tess_id}&all_files=1")))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let said: u64 = r.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let update = body_bytes(r).await;
+    assert_eq!(update.len() as u64, said);
+    assert_eq!(&update[8..10], &[0, 3]);
+    assert!(update.len() > capture.len(), "it carries the capture back");
+    let mut conn = field.acquire().await.unwrap();
+    let field_key = collect::signing_key(&mut conn).await.unwrap();
+    drop(conn);
+    let path = field_dir.path().join("update.rfwtpkg");
+    std::fs::write(&path, &update).unwrap();
+    let opened = package::open_file(&path, package::Unlock::Key(&field_key), &field_files).unwrap();
+    assert!(
+        opened
+            .contents
+            .files
+            .values()
+            .any(|f| f.len == capture.len() as u64)
+    );
+    import::apply(&field, &field_files, &opened, false)
+        .await
+        .unwrap();
+    drop(opened);
+    assert!(incoming(&field_files).is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn the_first_run_page_takes_a_file_only_after_the_setup_code() {
+    use rfwt_app::backend::package::{KdfParams, Kind, collect};
+
+    const PASS: &str = "offline handoff 1";
+    const FAST: KdfParams = KdfParams {
+        m_cost_kib: 8,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let _serial = serial();
+    let hub_dir = TempDir::new("order-hub");
+    let field_dir = TempDir::new("order-field");
+    let hub = connect(&db_url(hub_dir.path())).await.unwrap();
+    bootstrap_admin(&hub, ADMIN, PASSWORD.to_owned())
+        .await
+        .unwrap();
+    let engagement = example::seed_example_for_first_admin(&hub)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash) VALUES ('tess', 'Tess', 'x')",
+    )
+    .execute(&hub)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO members (engagement_id, user_id, role)
+         SELECT ?, id, 'pentester' FROM users WHERE username = 'tess'",
+    )
+    .bind(engagement)
+    .execute(&hub)
+    .await
+    .unwrap();
+    let issue = collect::make(
+        &hub,
+        &hub_dir.path().join("files"),
+        engagement,
+        Kind::Issue,
+        PASS,
+        FAST,
+    )
+    .await
+    .unwrap();
+
+    let (router, pool, setup) = start_unset(field_dir.path()).await;
+    let code = setup.code();
+    // Nobody is signed in on this page: the setup code is what allows an
+    // upload, so the file is taken only when the right code came before it.
+    // The page's own form sends the code first. Here the file comes first.
+    let boundary = "rfwt-test-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"h.rfwtpkg\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&issue.file);
+    for (name, value) in [("code", code.as_str()), ("passphrase", PASS)] {
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let r = send(
+        &router,
+        Request::post("/setup/handoff")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        body_string(r).await.contains("Choose the handoff file"),
+        "the file was not taken"
+    );
+    assert!(incoming(&field_dir.path().join("files")).is_empty());
+
+    // In the page's order the same file opens, and waits for the person to
+    // confirm; what it waits as is removed if the setup ends without it.
+    let (content_type, body) = multipart(&[("code", &code), ("passphrase", PASS)], &issue.file);
+    let r = send(
+        &router,
+        Request::post("/setup/handoff")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(user_count(&pool).await, 0, "nothing is imported yet");
 }
 
 // Engagement menu and Handoff page ---------------------------------------
@@ -4456,4 +5512,388 @@ example\\jdoe & <b>not markup</b>
     .await;
     assert_ne!(status, StatusCode::OK);
     assert_eq!(imported().await, 2);
+}
+
+// Sealed secrets ---------------------------------------------------------------
+
+/// The code an authenticator app shows for `secret`, `steps_ahead` 30-second
+/// steps from now (RFC 6238).
+fn authenticator_code(secret: &[u8], steps_ahead: u64) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    let step = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 30
+        + steps_ahead;
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).unwrap();
+    mac.update(&step.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[19] & 0x0f);
+    let word = u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]);
+    format!("{:06}", word % 1_000_000)
+}
+
+/// A server that ran without a secrets key is started with one: its secrets
+/// are sealed, sign-in with an authenticator code works as before, the Users
+/// page says so, and the database no longer opens without the key.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_server_started_with_a_secrets_key_seals_and_still_signs_in() {
+    use rfwt_app::backend::{SecretsKey, connect_with, seal, totp};
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::str::FromStr;
+
+    let _serial = serial();
+    let dir = TempDir::new("sealed");
+    let users_page = |router: Router, cookie: String| async move {
+        body_string(send(&router, get("/admin/users", Some(&cookie))).await).await
+    };
+
+    // Today's server: no key. The administrator turns two-step sign-in on.
+    let (router, pool, _) = start(dir.path()).await;
+    let cookie = sign_in(&router).await;
+    assert!(
+        users_page(router.clone(), cookie)
+            .await
+            .contains("stored secrets are not sealed")
+    );
+    let (admin,): (i64,) = sqlx::query_as("SELECT id FROM users WHERE username = ?")
+        .bind(ADMIN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    totp::start(&pool, admin, ADMIN).await.unwrap();
+    let (secret,): (Vec<u8>,) = sqlx::query_as("SELECT totp_pending FROM users WHERE id = ?")
+        .bind(admin)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(secret.len(), 20, "stored plain");
+    totp::confirm(&pool, admin, &authenticator_code(&secret, 0))
+        .await
+        .unwrap();
+    let (private_key,): (Vec<u8>,) = sqlx::query_as("SELECT private_key FROM instance")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    drop(router);
+    pool.close().await;
+
+    // The same database, started with a key file.
+    let key_file = dir.path().join("secrets.key");
+    std::fs::write(&key_file, format!("{}\n", "5a".repeat(32))).unwrap();
+    let key = seal::KeySource::from_key_file(&key_file).unwrap();
+    let options = || SqliteConnectOptions::from_str(&db_url(dir.path())).unwrap();
+    let pool = connect_with(options(), SecretsKey::Given(Some(&key)))
+        .await
+        .unwrap();
+    let (sealed_secret, sealed_key): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT (SELECT totp_secret FROM users WHERE id = ?), (SELECT private_key FROM instance)",
+    )
+    .bind(admin)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(seal::is_sealed(&sealed_secret) && seal::is_sealed(&sealed_key));
+    for (sealed, plain) in [(&sealed_secret, &secret), (&sealed_key, &private_key)] {
+        assert!(!sealed.windows(plain.len()).any(|w| w == plain.as_slice()));
+    }
+    let app = AppState {
+        pool: pool.clone(),
+        files_dir: dir.path().join("files"),
+    };
+    let router = rfwt_server::router(self::options(), app);
+    let attempt = |extra: String| {
+        Request::post(Login::PATH)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "username={ADMIN}&password={PASSWORD}{extra}"
+            )))
+            .unwrap()
+    };
+    let without = send(&router, attempt(String::new())).await;
+    assert!(!without.headers().contains_key(header::SET_COOKIE));
+    let wrong = send(&router, attempt("&code=000000".to_owned())).await;
+    assert!(!wrong.headers().contains_key(header::SET_COOKIE));
+    let right = send(
+        &router,
+        attempt(format!("&code={}", authenticator_code(&secret, 1))),
+    )
+    .await;
+    let cookie = right
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .find(|c| c.contains("Max-Age=") && !c.contains("Max-Age=0"))
+        .expect("the authenticator code signs in")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let page = users_page(router.clone(), cookie).await;
+    assert!(page.contains("stored secrets are sealed"), "{page}");
+    assert!(page.contains(seal::KEY_FILE_SETTING));
+    drop(router);
+    pool.close().await;
+
+    // Without the key (no setting, as this test runs) or with another key,
+    // the database does not open, and the message names the setting.
+    let refused = connect(&db_url(dir.path()))
+        .await
+        .expect_err("sealed secrets need their key")
+        .to_string();
+    assert!(refused.contains(seal::KEY_FILE_SETTING), "{refused}");
+    std::fs::write(&key_file, "6b".repeat(32)).unwrap();
+    let other = seal::KeySource::from_key_file(&key_file).unwrap();
+    let refused = connect_with(options(), SecretsKey::Given(Some(&other)))
+        .await
+        .expect_err("another key is refused")
+        .to_string();
+    assert!(refused.contains(seal::KEY_FILE_SETTING), "{refused}");
+
+    // The right key still opens it, and nothing was changed in between.
+    let pool = connect_with(options(), SecretsKey::Given(Some(&key)))
+        .await
+        .unwrap();
+    let (still,): (Vec<u8>,) = sqlx::query_as("SELECT totp_secret FROM users WHERE id = ?")
+        .bind(admin)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(still, sealed_secret);
+    pool.close().await;
+}
+
+/// A real RGB PNG of `width` by `height` with a different colour in every
+/// pixel, none of them black.
+fn real_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let data: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = (i % width, i / width);
+            [(40 + x * 3 % 200) as u8, (40 + y * 5 % 200) as u8, 90]
+        })
+        .collect();
+    writer.write_image_data(&data).unwrap();
+    writer.finish().unwrap();
+    out
+}
+
+/// The pixels of an RGB PNG, row by row.
+fn rgb_pixels(bytes: &[u8]) -> (u32, u32, Vec<[u8; 3]>) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .unwrap();
+    let mut data = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut data).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    let pixels = data[..info.buffer_size()].as_chunks::<3>().0.to_vec();
+    (info.width, info.height, pixels)
+}
+
+/// `POST /redact-image` takes boxes and makes the copy itself: an image sent
+/// along is not looked at, the copy is the stored original with exactly
+/// those boxes black, and the original stays what it was.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // each test has its own runtime; see SERIAL
+async fn a_screenshot_is_redacted_by_the_server_from_the_boxes_alone() {
+    let _serial = serial();
+    let dir = TempDir::new("redact-image");
+    let (router, pool, engagement) = start(&dir.0).await;
+    let cookie = sign_in(&router).await;
+    let (finding,): (i64,) =
+        sqlx::query_as("SELECT id FROM findings WHERE engagement_id = ? ORDER BY id LIMIT 1")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let original = real_png(64, 40);
+    let (content_type, body) = multipart(
+        &[
+            ("finding_id", &finding.to_string()),
+            ("title", "Admin console"),
+        ],
+        &original,
+    );
+    let upload = send(
+        &router,
+        Request::post("/upload")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert!(upload.status().is_redirection(), "{}", upload.status());
+    let (evidence,): (i64,) = sqlx::query_as(
+        "SELECT id FROM evidence WHERE engagement_id = ? AND title = 'Admin console'",
+    )
+    .bind(engagement)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let redact = |cookie: Option<String>, fields: Vec<(&'static str, String)>, file: Vec<u8>| {
+        let router = router.clone();
+        async move {
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let (content_type, body) = multipart(&fields, &file);
+            let mut request =
+                Request::post("/redact-image").header(header::CONTENT_TYPE, content_type);
+            if let Some(cookie) = cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let response = send(&router, request.body(Body::from(body)).unwrap()).await;
+            (response.status(), body_string(response).await)
+        }
+    };
+    let fields = |regions: &str, width: u32, height: u32| {
+        vec![
+            ("id", engagement.to_string()),
+            ("evidence_id", evidence.to_string()),
+            ("regions", regions.to_owned()),
+            ("width", width.to_string()),
+            ("height", height.to_string()),
+        ]
+    };
+    let boxes = r#"[{"x":8,"y":4,"w":20,"h":10},{"x":50,"y":30,"w":14,"h":10}]"#;
+    let boxed = |x: u32, y: u32| {
+        (8..28).contains(&x) && (4..14).contains(&y)
+            || (50..64).contains(&x) && (30..40).contains(&y)
+    };
+
+    // Refused, with the reason, and nothing stored.
+    let (status, _) = redact(None, fields(boxes, 64, 40), Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for (regions, width, height, why) in [
+        ("[]", 64, 40, "at least one box"),
+        (
+            r#"[{"x":60,"y":4,"w":20,"h":10}]"#,
+            64,
+            40,
+            "outside the image",
+        ),
+        (boxes, 40, 64, "showed this screenshot as 40 by 64"),
+    ] {
+        let (status, message) = redact(
+            Some(cookie.clone()),
+            fields(regions, width, height),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains(why), "{message}");
+    }
+    // The size the browser showed is part of the request.
+    let mut no_size = fields(boxes, 64, 40);
+    no_size.truncate(3);
+    let (status, _) = redact(Some(cookie.clone()), no_size, Vec::new()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // No image is expected, so a body the size of one is not read.
+    let (status, _) = redact(
+        Some(cookie.clone()),
+        fields(boxes, 64, 40),
+        vec![0; 200_000],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (stored,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM evidence_redactions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    // Accepted. The request carries an image that hides nothing, as a
+    // changed page could send; the server does not use it.
+    let (status, body) = redact(
+        Some(cookie.clone()),
+        fields(boxes, 64, 40),
+        original.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let info: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(info["spans"], 2);
+
+    // Everyone is sent the copy: the original with those boxes black.
+    let shown = send(&router, get(&format!("/files/{evidence}"), Some(&cookie))).await;
+    assert_eq!(shown.status(), StatusCode::OK);
+    assert_eq!(shown.headers()[header::CONTENT_TYPE], "image/png");
+    let copy = body_bytes(shown).await;
+    assert_ne!(copy, original);
+    let (width, height, before) = rgb_pixels(&original);
+    let (copy_width, copy_height, after) = rgb_pixels(&copy);
+    assert_eq!((copy_width, copy_height), (width, height));
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) as usize;
+            if boxed(x, y) {
+                assert_eq!(after[i], [0, 0, 0], "inside a box at {x}, {y}");
+            } else {
+                assert_eq!(after[i], before[i], "outside the boxes at {x}, {y}");
+            }
+        }
+    }
+    // The original is untouched, and a PM still gets it on request.
+    let kept = send(
+        &router,
+        get(&format!("/files/{evidence}?original=1"), Some(&cookie)),
+    )
+    .await;
+    assert_eq!(kept.status(), StatusCode::OK);
+    assert_eq!(body_bytes(kept).await, original);
+    let (sha256, redacted): (String, String) = sqlx::query_as(
+        "SELECT v.sha256, r.redacted_sha256 FROM evidence v
+         JOIN evidence_redactions r ON r.evidence_id = v.id WHERE v.id = ?",
+    )
+    .bind(evidence)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sha256, rfwt_app::backend::files::sha256_hex(&original));
+    assert_eq!(redacted, rfwt_app::backend::files::sha256_hex(&copy));
+    assert_eq!(info["redacted_sha256"], redacted.as_str());
+
+    // A screenshot that is no picture (only its first bytes look like one)
+    // cannot be redacted, and says so.
+    let (content_type, body) = multipart(
+        &[("finding_id", &finding.to_string()), ("title", "Broken")],
+        &png(),
+    );
+    send(
+        &router,
+        Request::post("/upload")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    let (broken,): (i64,) =
+        sqlx::query_as("SELECT id FROM evidence WHERE engagement_id = ? AND title = 'Broken'")
+            .bind(engagement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut for_broken = fields(r#"[{"x":0,"y":0,"w":1,"h":1}]"#, 1, 1);
+    for_broken[1].1 = broken.to_string();
+    let (status, message) = redact(Some(cookie.clone()), for_broken, Vec::new()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        message.contains("could not be read as an image"),
+        "{message}"
+    );
+    pool.close().await;
 }

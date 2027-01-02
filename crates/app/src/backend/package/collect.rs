@@ -11,14 +11,15 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{
     ActivityData, Built, ChecklistCommentData, ChecklistItemData, Contents, CustomField,
-    EngagementData, EvidenceData, EvidenceLinkData, FindingData, FindingTemplateData, Header,
-    KdfParams, Kind, Member, OplogData, PackageError, Person, Randomness, Seal, build_sealed,
-    pairing, sha256_hex,
+    EngagementData, EvidenceData, EvidenceLinkData, Extras, FileRef, FindingData,
+    FindingTemplateData, Header, KdfParams, Kind, Manifest, Member, OplogData, PackageError,
+    Person, Randomness, Seal, build_pieces, build_whole, pairing,
 };
 use crate::backend::{hex, identity};
 
-/// Kept free in a package for everything that is not an evidence file.
-const PACKAGE_HEADROOM: usize = 32 * 1024 * 1024;
+/// The evidence files a package held in memory (file versions 1 and 2) can
+/// carry. More than this is written in pieces, whoever it is for.
+const WHOLE_FILES_BYTES: u64 = (super::MAX_WHOLE_BYTES - super::WHOLE_HEADROOM) as u64;
 
 /// uuid, name, client, kind, starts_on, ends_on, status, scope, created_at
 type EngagementRow = (
@@ -45,12 +46,7 @@ type LinkRow = (
 
 /// This instance's signing key.
 pub async fn signing_key(conn: &mut SqliteConnection) -> Result<SigningKey, PackageError> {
-    identity::ensure(conn).await?;
-    let (private,): (Vec<u8>,) = sqlx::query_as("SELECT private_key FROM instance")
-        .fetch_one(&mut *conn)
-        .await?;
-    let bytes: [u8; 32] = private.try_into().map_err(|_| PackageError::Internal)?;
-    Ok(SigningKey::from_bytes(&bytes))
+    Ok(identity::signing_key(conn).await?)
 }
 
 /// Local user id to package person, filled as rows refer to users.
@@ -119,6 +115,49 @@ pub async fn collect(
 /// [`collect`], without carrying the evidence files named in `receiver_has`:
 /// the package will list them as left out. They are still read and checked.
 pub async fn collect_without(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+    receiver_has: &BTreeSet<String>,
+) -> Result<Contents, PackageError> {
+    let mut contents = collect_on_disk(pool, files_dir, engagement_id, kind, receiver_has).await?;
+    super::heavy(|| load_files(&mut contents))?;
+    Ok(contents)
+}
+
+/// Reads the evidence files of `contents` that are on disk into memory, each
+/// checked against the hash recorded at upload, for a package held in
+/// memory. Refuses more than such a package can carry.
+pub(super) fn load_files(contents: &mut Contents) -> Result<(), PackageError> {
+    let mut total: u64 = contents.blobs.values().map(|b| b.len() as u64).sum();
+    for (sha, file) in std::mem::take(&mut contents.files) {
+        total = total.saturating_add(file.len);
+        if total > WHOLE_FILES_BYTES {
+            return Err(PackageError::Invalid(format!(
+                "Evidence files are too large for one package (limit about {} MB). \
+                 \"{}\" is the file that crossed it.",
+                WHOLE_FILES_BYTES / (1024 * 1024),
+                contents.title_of(&sha)
+            )));
+        }
+        let bytes = super::read_checked(&file.path, &sha, WHOLE_FILES_BYTES)
+            .ok_or_else(|| super::changed(contents, &sha))?;
+        contents.blobs.insert(sha, bytes);
+    }
+    Ok(())
+}
+
+/// [`collect_without`], leaving the evidence files on disk: the contents
+/// name each file to carry with its path and length (`Contents::files`), and
+/// nothing of it is read. A file that is gone stops here; whether a file
+/// still is the one whose hash was recorded at upload is checked when it is
+/// read to be written into the package, which stops the package then. The
+/// files named in `receiver_has` are not carried, so they are read and
+/// checked here: listing evidence in a package is a statement that its file
+/// is here and intact, and a lost or changed file must stop the package, not
+/// travel as a claim.
+pub(super) async fn collect_on_disk(
     pool: &SqlitePool,
     files_dir: &Path,
     engagement_id: i64,
@@ -397,51 +436,38 @@ pub async fn collect_without(
             });
     }
     let mut evidence = Vec::new();
-    let mut blobs = BTreeMap::new();
+    let mut files: BTreeMap<String, FileRef> = BTreeMap::new();
     let mut checked: BTreeSet<String> = BTreeSet::new();
     for r in evidence_rows {
-        // Every evidence file is read and checked against the hash recorded
-        // at upload, also one that will be left out: listing evidence in a
-        // package is a statement that its file is here and intact, and a
-        // lost or changed file must stop the package, not travel as a claim.
         if matches!(r.2.as_str(), "screenshot" | "file")
-            && !blobs.contains_key(&r.9)
+            && !files.contains_key(&r.9)
             && !checked.contains(&r.9)
         {
             let file_name = r.6.as_deref().ok_or(PackageError::Internal)?;
             if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(PackageError::Internal);
             }
-            let bytes = tokio::fs::read(files_dir.join(file_name))
-                .await
-                .map_err(|e| {
-                    eprintln!("evidence file {file_name}: {e}");
-                    PackageError::Invalid(format!(
-                        "The file of \"{}\" is missing from the files folder.",
-                        r.3
-                    ))
-                })?;
-            if sha256_hex(&bytes) != r.9 {
-                return Err(PackageError::Invalid(format!(
-                    "The file of \"{}\" no longer matches the hash recorded at upload.",
+            let path = files_dir.join(file_name);
+            let missing = |e: std::io::Error| {
+                eprintln!("evidence file {file_name}: {e}");
+                PackageError::Invalid(format!(
+                    "The file of \"{}\" is missing from the files folder.",
                     r.3
-                )));
-            }
+                ))
+            };
             if receiver_has.contains(&r.9) {
-                // Checked, and left out of the package.
-                checked.insert(r.9.clone());
-            } else {
-                blobs.insert(r.9.clone(), bytes);
-                // Leave room for the rest of the content, so the PM can import it.
-                let total: usize = blobs.values().map(Vec::len).sum();
-                if total > super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM {
+                // Left out of the package, so read and checked now.
+                let (sha, _) = super::heavy(|| super::hash_file(&path)).map_err(missing)?;
+                if sha != r.9 {
                     return Err(PackageError::Invalid(format!(
-                        "Evidence files are too large for one package (limit about {} MB). \
-                         \"{}\" is the file that crossed it.",
-                        (super::MAX_PACKAGE_BYTES - PACKAGE_HEADROOM) / (1024 * 1024),
+                        "The file of \"{}\" no longer matches the hash recorded at upload.",
                         r.3
                     )));
                 }
+                checked.insert(r.9.clone());
+            } else {
+                let len = tokio::fs::metadata(&path).await.map_err(missing)?.len();
+                files.insert(r.9.clone(), FileRef { path, len });
             }
         }
         evidence.push(EvidenceData {
@@ -497,22 +523,28 @@ pub async fn collect_without(
                 if !file_name.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(PackageError::Internal);
                 }
-                let bytes = tokio::fs::read(files_dir.join(file_name))
-                    .await
-                    .map_err(|e| {
-                        eprintln!("redacted copy {file_name}: {e}");
-                        PackageError::Invalid(
-                            "The redacted copy of a screenshot is missing from the files folder."
-                                .into(),
-                        )
-                    })?;
-                if sha256_hex(&bytes) != r.5 {
+                // A copy is an image, and small: it is read and checked here.
+                let path = files_dir.join(file_name);
+                let bytes = tokio::fs::read(&path).await.map_err(|e| {
+                    eprintln!("redacted copy {file_name}: {e}");
+                    PackageError::Invalid(
+                        "The redacted copy of a screenshot is missing from the files folder."
+                            .into(),
+                    )
+                })?;
+                if super::sha256_hex(&bytes) != r.5 {
                     return Err(PackageError::Invalid(
                         "The redacted copy of a screenshot no longer matches its recorded hash."
                             .into(),
                     ));
                 }
-                blobs.insert(r.5.clone(), bytes);
+                files.insert(
+                    r.5.clone(),
+                    FileRef {
+                        path,
+                        len: bytes.len() as u64,
+                    },
+                );
                 Some(super::RedactionImageData {
                     mime: r.11.clone().unwrap_or_else(|| "image/png".to_owned()),
                     regions: serde_json::from_str(&r.12).map_err(|_| PackageError::Internal)?,
@@ -782,11 +814,13 @@ pub async fn collect_without(
 
     let assets = assets(&mut *conn, engagement_id).await?;
     let infrastructure = infrastructure(&mut *conn, engagement_id).await?;
+    let credentials = credentials(&mut *conn, engagement_id).await?;
 
     tx.commit().await?;
     Ok(Contents {
         assets,
         infrastructure,
+        credentials,
         taxonomy,
         scope: roe,
         assignees,
@@ -812,8 +846,66 @@ pub async fn collect_without(
         oplog,
         activity,
         library,
-        blobs,
+        blobs: BTreeMap::new(),
+        files,
     })
+}
+
+/// A package that is recorded and ready to be written out.
+pub enum Prepared {
+    /// Held in memory, in a file version every RFWT reads.
+    Whole(Built),
+    /// Written in pieces: the evidence files are read as it is written.
+    Pieces(super::Pieces),
+}
+
+impl Prepared {
+    /// SHA-256 of the signed manifest.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Whole(b) => &b.id,
+            Self::Pieces(p) => &p.id,
+        }
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        match self {
+            Self::Whole(b) => &b.manifest,
+            Self::Pieces(p) => &p.manifest,
+        }
+    }
+
+    /// The exact length of the package file.
+    pub fn file_len(&self) -> u64 {
+        match self {
+            Self::Whole(b) => b.file.len() as u64,
+            Self::Pieces(p) => p.file_len(),
+        }
+    }
+
+    /// Writes the package file to `out`. If this fails, what was written is
+    /// not a package and must be thrown away; the package stays recorded as
+    /// made, and the next one says it replaces it.
+    pub fn write_to(self, out: &mut impl std::io::Write) -> Result<(), PackageError> {
+        match self {
+            Self::Whole(b) => out
+                .write_all(&b.file)
+                .and_then(|()| out.flush())
+                .map_err(|e| {
+                    eprintln!("writing a package: {e}");
+                    PackageError::Invalid("The package file could not be written.".into())
+                }),
+            Self::Pieces(p) => p.write_to(out),
+        }
+    }
+
+    /// The package file in memory.
+    pub fn into_built(self) -> Result<Built, PackageError> {
+        match self {
+            Self::Whole(b) => Ok(b),
+            Self::Pieces(p) => p.into_built(),
+        }
+    }
 }
 
 /// Collects, signs and encrypts a package of one engagement, and records it
@@ -895,6 +987,8 @@ pub async fn make_for(
 
 /// [`make_for`]; with `all_files`, every evidence file is included even if
 /// the receiver is known to hold it (for a receiver that lost its files).
+/// The whole file is held in memory: [`prepare`] is for writing it out in
+/// pieces.
 pub async fn make_with(
     pool: &SqlitePool,
     files_dir: &Path,
@@ -903,6 +997,31 @@ pub async fn make_with(
     lock: Lock<'_>,
     all_files: bool,
 ) -> Result<Built, PackageError> {
+    let prepared = prepare(pool, files_dir, engagement_id, kind, lock, all_files).await?;
+    super::heavy(|| prepared.into_built())
+}
+
+/// Collects and signs a package of `kind` for `engagement_id` and records it
+/// as this instance's next outgoing package, as [`make_with`] does, but
+/// leaves the evidence files on disk where the package is written in pieces:
+/// [`Prepared::write_to`] then reads, checks and encrypts them through one
+/// buffer.
+///
+/// Which file version is written needs no choice by anyone. A package is
+/// written in pieces when the RFWT it is for has said that it reads that
+/// (every package it sends says so, and importing one records it), or when
+/// its evidence files would not fit in a package held in memory, which no
+/// RFWT could take in the older version either. Otherwise it is written in
+/// the older version, which every RFWT reads, so a receiver that was not
+/// upgraded yet keeps working.
+pub async fn prepare(
+    pool: &SqlitePool,
+    files_dir: &Path,
+    engagement_id: i64,
+    kind: Kind,
+    lock: Lock<'_>,
+    all_files: bool,
+) -> Result<Prepared, PackageError> {
     let passphrase = match &lock {
         Lock::Passphrase { passphrase, .. } => Some(*passphrase),
         Lock::Handoff { code, .. } => Some(*code),
@@ -995,7 +1114,33 @@ pub async fn make_with(
         .collect(),
         _ => BTreeSet::new(),
     };
-    let contents = collect_without(pool, files_dir, engagement_id, kind, &receiver_has).await?;
+    let mut contents = collect_on_disk(pool, files_dir, engagement_id, kind, &receiver_has).await?;
+    // The RFWT the file goes to, for the file version: a return always goes
+    // to the PM's RFWT, however it is locked.
+    let reader: Option<String> = match (&receiver, kind) {
+        (Some(peer), _) => Some(peer.clone()),
+        (None, Kind::Return | Kind::Final) => managed.and_then(|(m,)| m),
+        (None, Kind::Issue) => None,
+    };
+    let reads: i64 = match &reader {
+        Some(peer) => {
+            sqlx::query_as::<_, (i64,)>("SELECT package_format FROM peers WHERE instance_id = ?")
+                .bind(peer)
+                .fetch_optional(pool)
+                .await?
+                .map_or(0, |(v,)| v)
+        }
+        None => 0,
+    };
+    let carried: u64 = contents
+        .files
+        .values()
+        .fold(0u64, |sum, f| sum.saturating_add(f.len));
+    let in_pieces = reads >= i64::from(super::stream::VERSION) || carried > WHOLE_FILES_BYTES;
+    if !in_pieces {
+        // Read and checked before anything is recorded, as it always was.
+        super::heavy(|| load_files(&mut contents))?;
+    }
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let key = signing_key(&mut tx).await?;
@@ -1085,8 +1230,24 @@ pub async fn make_with(
             (Seal::Recipient(&recipient), pairing)
         }
     };
-    let built =
-        super::heavy(|| build_sealed(&contents, header, &key, seal, pairing, &receiver_has))?;
+    let extras = Extras {
+        pairing,
+        reads: Some(super::READS),
+    };
+    let prepared = super::heavy(|| {
+        if in_pieces {
+            build_pieces(&contents, header, &key, seal, extras, &receiver_has).map(Prepared::Pieces)
+        } else {
+            build_whole(&contents, header, &key, seal, extras, &receiver_has).map(Prepared::Whole)
+        }
+    })?;
+    let (id, manifest) = (prepared.id().to_owned(), prepared.manifest().clone());
+    // The rest of this function records the package under these names.
+    struct Recorded {
+        id: String,
+        manifest: Manifest,
+    }
+    let built = Recorded { id, manifest };
 
     sqlx::query(
         "INSERT INTO packages (id, engagement_id, direction, kind, signer_instance_id, seq,
@@ -1142,7 +1303,7 @@ pub async fn make_with(
     )
     .await?;
     tx.commit().await?;
-    Ok(built)
+    Ok(prepared)
 }
 
 // Assets ----------------------------------------------------------------
@@ -1233,6 +1394,73 @@ async fn assets(
             })
             .collect(),
     })
+}
+
+// Credentials -----------------------------------------------------------
+
+/// The stored credentials with their secrets opened: the package is
+/// encrypted, and the receiver seals them again with its own key. Rows made
+/// here are owned by this instance; the asset an entry is for is named by
+/// its uuid. Where this RFWT does not seal its secrets there is no store
+/// and nothing to carry. A secret that does not open stops the package.
+async fn credentials(
+    conn: &mut SqliteConnection,
+    engagement_id: i64,
+) -> Result<Vec<super::CredentialData>, PackageError> {
+    use crate::backend::seal;
+    if !seal::is_on(conn).await? {
+        return Ok(Vec::new());
+    }
+    type Row = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT c.id, c.uuid, c.kind, c.system, c.account, c.secret, c.found, c.status, c.notes,
+                a.uuid, c.added_by, c.created_at, c.updated_at,
+                COALESCE(c.origin_instance, (SELECT id FROM instance))
+         FROM credentials c LEFT JOIN assets a ON a.id = c.asset_id
+         WHERE c.engagement_id = ? ORDER BY c.id",
+    )
+    .bind(engagement_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            let sealed = r.5.as_deref().ok_or(PackageError::Internal)?;
+            if !seal::is_sealed(sealed.as_bytes()) {
+                return Err(PackageError::Internal);
+            }
+            let secret = seal::open_text(seal::CREDENTIAL_SECRET.row(r.0), sealed)?;
+            Ok(super::CredentialData {
+                uuid: r.1,
+                kind: r.2,
+                system: r.3,
+                account: r.4,
+                secret: secret.to_string(),
+                found: r.6,
+                status: r.7,
+                notes: r.8,
+                asset: r.9,
+                added_by: r.10,
+                created_at: r.11,
+                updated_at: r.12,
+                origin: r.13,
+            })
+        })
+        .collect()
 }
 
 // Infrastructure ---------------------------------------------------------

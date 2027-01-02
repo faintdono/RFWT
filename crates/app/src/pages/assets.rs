@@ -288,7 +288,7 @@ pub fn AssetsPage() -> impl IntoView {
                 let can = e.role.can_contribute() && e.status != EngagementStatus::Closed;
                 let out = list.iter().filter(|a| a.scope == AssetScope::Out).count();
                 view! {
-                    <Title text=format!("Assets | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Assets | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Assets"</h1>

@@ -238,7 +238,7 @@ pub fn OplogPage() -> impl IntoView {
                                 let total = list.len();
                                 let list = StoredValue::new(list);
                                 view! {
-                                    <Title text=format!("Operation log | {ename} | RFWT")/>
+                                    <Title text=crate::pages::title_text(format!("Operation log | {ename} | RFWT"))/>
                                     <header class=PAGE_HEADER>
                                         <div class=PAGE_TITLE>
                                             <h1>"Operation log"</h1>

@@ -164,7 +164,13 @@ day's new evidence, not the whole engagement.
   always carries everything.
 - Every evidence file is still read and checked against its hash each time
   a file is made, also the ones left out: a lost or damaged evidence file
-  stops the handoff with a message instead of going unnoticed.
+  stops the handoff with a message instead of going unnoticed. In a large
+  package (next section) the files that travel are checked while the file is
+  written, so a damaged one can stop it part way: the download breaks off, or
+  the command removes what it wrote, and the RFWT log names the evidence.
+  What arrived is not a package and does not open. Repair or remove that
+  evidence and make the file again; the next one has the next number, and the
+  receiver is told that the number before it never arrived.
 - A handoff file is therefore not a complete copy of the evidence. Do not
   keep `.rfwtpkg` files as a backup; back up the workspace folder.
 - If the PM's RFWT reports a missing file for a final return, the locked
@@ -174,6 +180,41 @@ After an import, the handoff box lists what needs attention: for the PM,
 findings from field copies waiting for review; for the pentester, findings
 the PM asked to change, with the note. Dropping a file anywhere on the
 handoff box imports it.
+
+## Large packages
+
+A package can carry up to 64 GB of evidence files (packet captures, disk
+artefacts, many screenshots). Nothing changes in how you hand off: the same
+button, the same file, nothing to choose.
+
+- Such a package is written and read in pieces. Making it, downloading it,
+  uploading it and importing it each need a few tens of megabytes of memory,
+  whatever its size. What still has to fit in memory is everything that is
+  not an evidence file (findings, notes, logs, the checklist): at most
+  128 MB in one package.
+- The limit on one evidence file is unchanged (`RFWT_MAX_ATTACHMENT_MB`, 50
+  MB unless raised, at most 200): a large package is many files, not one
+  huge file.
+- An uploaded package goes to disk as it arrives, into the folder `incoming`
+  inside the files folder, and its evidence files are unpacked and checked
+  there. Nothing in that folder is part of the engagement. Only a package
+  that passed every check is imported, in one step; a file that was cut
+  short, damaged or changed on the way leaves nothing behind, however far
+  into it the fault is. The folder is emptied when the import ends and again
+  whenever RFWT starts.
+- The disk needs room: while a package is imported, about twice its size
+  (the upload and the unpacked files; the upload is removed before the
+  import itself, and the unpacked files are moved into place, not copied).
+  RFWT refuses a package, and says so, when that would leave less than
+  512 MB free.
+- The pages take a package of up to 8 GB. Whoever runs the RFWT can raise
+  that to at most 64 with `RFWT_MAX_PACKAGE_GB` (see
+  [deployment.md](deployment.md)). The command line has no such limit below
+  the 64 GB of the format. One package is uploaded for an engagement at a
+  time; a second one is asked to wait.
+- A download of a large package starts at once and is produced while it is
+  sent. The browser knows its length from the start, so a download that
+  broke off shows as failed.
 
 ## Passphrases and fingerprints
 
@@ -299,14 +340,61 @@ pentester holds it. Use it only for a single pentester and a fresh workspace:
    activity chains, but without packages it cannot show what changed before
    the handover.
 
+## Stored credentials
+
+Credentials stored on the Credentials page travel in handoff files and
+returns with their secret values. The file itself is encrypted, to the
+receiving RFWT or with its passphrase or code, and the receiving RFWT seals
+each secret again with its own secrets key. An RFWT stores credentials only
+where it seals its secrets (see "Sealing RFWT's secrets" in
+[deployment.md](deployment.md)), so:
+
+- A field copy that does not seal its secrets has no Credentials store. What a
+  pentester finds there goes into a finding, evidence or the operation log as
+  before.
+- When a file with credentials is imported into an RFWT that does not seal its
+  secrets, the rest of the file is imported and the credentials are left out.
+  The preview, the result in the list of files and the activity log say so
+  with the count: "2 stored credentials NOT imported (this RFWT does not seal
+  its secrets)". Nothing of them is stored. After sealing is turned on there,
+  the sender's next file brings them.
+
+The rules for everything else in a file hold for credentials too: a return
+adds and changes only the entries of the RFWT that made it, and the PM's RFWT
+passes on the others.
+
+One thing does not travel yet: the link from a credential to the evidence or
+the log entry it was found in. It is kept on the RFWT where it was set; the
+free text of "Where it was found" travels as before.
+
 ## Versions
 
 The PM and the field copies must run the same RFWT version: an older version
 cannot import files made by a newer one (attached evidence files, the cleanup
 list, files encrypted to a key, files that leave evidence out, OWASP
 categories on findings, redacted copies of screenshots, the team's own
-infrastructure: a file that carries any of it is refused whole by a version
-from before the list existed, and nothing of it is imported). An older version also drops what it does not know
-without saying so: asset links on evidence and log entries do not arrive. The evidence
-files carried by one package must fit in memory together (about 480 MB); with
-files left out, that is one day's new evidence, not the whole engagement.
+infrastructure, stored credentials: a file that carries any of it is refused whole by a version
+from before the list existed, and nothing of it is imported). The redacted copy of a screenshot is also checked on
+import against the original and its boxes, so a copy drawn by the browser of an
+older version can be refused, with the file it is in; redact that screenshot
+again on the sending RFWT once it runs this version, and send a new file. An older version also drops what it does not know
+without saying so: asset links on evidence and log entries do not arrive.
+
+Files written in pieces (see "Large packages") are the one thing that does
+not need both sides on the same version, and nobody has to choose:
+
+- This version reads every package an older version made, as before.
+- It writes a file in pieces only when the RFWT it is for has said that it
+  reads them. Every file this version makes says so, and importing one
+  records it. Until then, and for a file locked with a passphrase for nobody
+  in particular, it writes the older form, which every version reads.
+- So during an upgrade both directions keep working. A PM who upgrades first
+  still sends the older form to a field copy that has not upgraded, and
+  reads its returns. Once that copy upgrades and sends a return, the PM's
+  next file for it is in pieces, and so are its returns from then on.
+- The exception is size. The older form holds at most about 480 MB of
+  evidence files in one package, in memory. A package with more is written
+  in pieces whoever it is for, because no version could take it in the older
+  form. A receiver that has not upgraded refuses it whole and says the file
+  comes from a newer RFWT; nothing of it is imported. Upgrade that RFWT and
+  import the same file again.

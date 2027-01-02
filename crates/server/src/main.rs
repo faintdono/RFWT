@@ -46,8 +46,34 @@ Local workspace (one machine, loopback only, everything in one folder):
                                           engagement is over (stop it first)
 
 Checks:
-    rfwt-server verify [<dir>]     recompute the activity log hash chains of a
-                                   workspace, or of RFWT_DATABASE_URL (read-only)
+    rfwt-server verify [<dir>]     recompute the hash chains of the activity logs
+                                   and of the server log of a workspace, or of
+                                   RFWT_DATABASE_URL, and check every redacted
+                                   copy of a screenshot against its original
+                                   (read-only)
+
+Sealing RFWT's own secrets (optional hardening; docs/deployment.md):
+    rfwt-server secrets keygen <file>
+                                   write a new random key file that only its
+                                   owner can read, for RFWT_SECRETS_KEY_FILE
+    rfwt-server secrets status [--workspace <dir>]
+                                   say whether the stored secrets are sealed
+    rfwt-server secrets rekey --new-key-file <file> [--workspace <dir>]
+    rfwt-server secrets rekey --new-passphrase [--workspace <dir>]
+                                   seal them with a new key or passphrase
+    rfwt-server secrets unseal [--delete-credentials] [--workspace <dir>]
+                                   store them plain again. Stored credentials
+                                   are kept only sealed: with any stored this
+                                   stops, unless --delete-credentials says to
+                                   delete them
+    rfwt-server secrets discard [--workspace <dir>]
+                                   the key is lost: delete the sealed secrets
+                                   so RFWT starts again (asks to confirm)
+        Sealing is turned on by starting RFWT with RFWT_SECRETS_KEY_FILE or
+        RFWT_SECRETS_PASSPHRASE set. rekey and unseal take the current key
+        from the same two settings; stop RFWT first. A new passphrase is
+        asked on the terminal, or read as one line from standard input.
+        Without --workspace, uses RFWT_DATABASE_URL like the server does.
 
 Packages (encrypted, signed engagement snapshots to carry between machines):
     rfwt-server package make <engagement> --kind issue|return|final
@@ -60,16 +86,37 @@ Packages (encrypted, signed engagement snapshots to carry between machines):
         includes them (after the receiver reported one missing).
         <engagement> is its number or UUID. Without --workspace, uses
         RFWT_DATABASE_URL and RFWT_FILES_DIR like the server does.
+        The file is written in pieces, through a fixed buffer, when the RFWT
+        it is for reads that (it says so in every file it sends) or when the
+        evidence files come to more than about 480 MB; otherwise in the older
+        form that every RFWT reads. Nobody chooses. One package carries up
+        to 64 GB of evidence files.
     rfwt-server package inspect <file> [--workspace <dir>]
-        check a package's signature and contents; with --workspace, also
-        whether that workspace could accept it (nothing is imported)
+        check a package's signature and contents, every evidence file
+        included, without unpacking anything; with --workspace, also whether
+        that workspace could accept it (nothing is imported)
     rfwt-server package import <file> [--workspace <dir>]
         import a return (on the PM's RFWT) or a newer issue package (on a
         field workspace); the first package from another RFWT asks you to
-        confirm its fingerprint
+        confirm its fingerprint. A package written in pieces is read through
+        a fixed buffer: its evidence files are unpacked into the workspace's
+        files folder (folder `incoming`), checked, and only then imported;
+        the disk needs room for them
 
     A code or passphrase, when a file has one, is asked on the terminal, or
     read as one line from standard input when that is not a terminal.
+
+Templates (checklists and the finding library as one text file; docs/templates.md):
+    rfwt-server templates export <file> [--checklists] [--library] [--workspace <dir>]
+        write every checklist and library entry to <file>, replacing it;
+        --checklists or --library alone writes only those
+    rfwt-server templates import <file> [--take-file | --keep-both] [--preview]
+                                 [--workspace <dir>]
+        say for each item whether it is new, the same or different here,
+        then add what is new. Items that differ are left as they are, unless
+        --take-file replaces them with the file's or --keep-both adds the
+        file's next to them. --preview stops before changing anything.
+        Without --workspace, uses RFWT_DATABASE_URL like the server does.
 ";
 
 fn env_or(name: &str, default: &str) -> String {
@@ -94,7 +141,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("restore") => exit_on_error(restore(&args[1..])),
         Some("wipe") => exit_on_error(wipe(&args[1..]).await),
         Some("package") => exit_on_error(package(&args[1..]).await),
-        _ => serve(&args).await,
+        Some("secrets") => exit_on_error(secrets(&args[1..]).await),
+        Some("templates") => exit_on_error(templates(&args[1..]).await),
+        // Also through exit_on_error: a server that refuses to start (a sealed
+        // database without its key, for one) says why in a sentence.
+        _ => exit_on_error(serve(&args).await),
     }
 }
 
@@ -127,6 +178,8 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         println!("created administrator {username}");
     }
 
+    print_sealing(&pool).await;
+
     let seed_only = args.iter().any(|a| a == "--seed-example");
     let seed_on_start = matches!(
         std::env::var("RFWT_SEED_EXAMPLE").ok().as_deref(),
@@ -153,12 +206,22 @@ async fn serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         pool,
         files_dir: PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
     };
+    clear_incoming(&app).await;
     let router = rfwt_server::router(leptos_options, app);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("listening on http://{addr}");
     axum::serve(listener, router.into_make_service()).await?;
     Ok(())
+}
+
+/// Removes what an RFWT that stopped in the middle of a package left behind:
+/// uploads, unpacked files, and evidence files of an import that was never
+/// committed. A problem here is reported and does not stop the start.
+async fn clear_incoming(app: &AppState) {
+    if let Err(e) = rfwt_app::backend::package::import::recover(&app.pool, &app.files_dir).await {
+        eprintln!("could not clean up after an unfinished package import: {e}");
+    }
 }
 
 /// The workspace folder: the first argument that is not a flag (or a flag's value).
@@ -222,11 +285,36 @@ async fn init_field(
     file: &str,
     username: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The folder is made first: the evidence files of a package written in
+    // pieces are unpacked inside it, on the disk they will stay on. It is
+    // removed again if the file is refused or the person says no.
+    let typed = read_passphrase(false)?;
+    let ws = Workspace::init(dir, Mode::Field, port)?;
+    let result = init_field_in(&ws, file, &typed, username).await;
+    if let Err(e) = result {
+        let _ = std::fs::remove_dir_all(&ws.dir);
+        return Err(e);
+    }
+    println!(
+        "created field workspace in {}\nstart it with: rfwt-server open {}",
+        ws.dir.display(),
+        ws.dir.display()
+    );
+    Ok(())
+}
+
+/// The work of [`init_field`] inside the new, still empty workspace folder.
+async fn init_field_in(
+    ws: &Workspace,
+    file: &str,
+    typed: &str,
+    username: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     use rfwt_app::backend::package;
 
-    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    std::fs::metadata(file).map_err(|e| format!("{file}: {e}"))?;
     // A handoff code is accepted however it was typed.
-    let pkg = package::open_typed(&bytes, &read_passphrase(false)?)?;
+    let pkg = package::open_file_typed(Path::new(file), typed, &ws.files_dir())?;
     print_manifest(&pkg.id, &pkg.manifest);
     // Opened with the PM's generated code: the code says who sent the file
     // and who it is for, so there is no fingerprint to compare.
@@ -275,32 +363,17 @@ async fn init_field(
         false
     };
 
-    let ws = Workspace::init(dir, Mode::Field, port)?;
-    let result = async {
-        let pool = connect_file(&ws.database_file()).await?;
-        let done =
-            package::import::import_issue(&pool, &ws.files_dir(), &pkg, &username, confirmed)
-                .await?;
-        println!(
-            "Imported \"{}\" for {}.",
-            pkg.manifest.engagement_name, done.username
-        );
-        if interactive {
-            set_field_password(&pool, done.user_id, &done.username).await?;
-        }
-        pool.close().await;
-        Ok::<_, Box<dyn std::error::Error>>(())
-    }
-    .await;
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&ws.dir);
-        return Err(e);
-    }
+    let pool = connect_file(&ws.database_file()).await?;
+    let done =
+        package::import::import_issue(&pool, &ws.files_dir(), &pkg, &username, confirmed).await?;
     println!(
-        "created field workspace in {}\nstart it with: rfwt-server open {}",
-        ws.dir.display(),
-        ws.dir.display()
+        "Imported \"{}\" for {}.",
+        pkg.manifest.engagement_name, done.username
     );
+    if interactive {
+        set_field_password(&pool, done.user_id, &done.username).await?;
+    }
+    pool.close().await;
     Ok(())
 }
 
@@ -422,6 +495,7 @@ async fn run_workspace(ws: Workspace, run: Run) -> Result<(), Box<dyn std::error
     }
 
     let pool = connect_file(&ws.database_file()).await?;
+    print_sealing(&pool).await;
     let (users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&pool)
         .await?;
@@ -449,6 +523,7 @@ async fn run_workspace(ws: Workspace, run: Run) -> Result<(), Box<dyn std::error
         pool,
         files_dir: ws.files_dir(),
     };
+    clear_incoming(&app).await;
     let router = rfwt_server::router_with_setup(leptos_options, app, setup.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -510,7 +585,12 @@ async fn wipe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let pool = connect_file(&ws.database_file()).await?;
+    // Wiping reads no secret, so a sealed workspace is wiped without its key.
+    let pool = rfwt_app::backend::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(ws.database_file()),
+        rfwt_app::backend::SecretsKey::Maintenance,
+    )
+    .await?;
     let blockers = workspace::wipe_blockers(&pool, ws.mode).await?;
     let summary: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT e.name,
@@ -573,8 +653,12 @@ async fn wipe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `verify [<dir>]`: read-only check of every activity hash chain.
-/// Exits with status 1 if any chain is broken.
+/// `verify [<dir>]`: read-only check of every activity hash chain, of the
+/// server log's chain, and of every redacted copy of a screenshot against its
+/// original and its boxes. Exits with status 1 if any chain is broken. A copy
+/// that does not hold is listed and does not change the status: copies made
+/// before the server made them itself were drawn by a browser, and many of
+/// those differ from the original by colour handling alone.
 /// The database file and files folder that `backup` and `restore` work on.
 fn data_paths(args: &[String]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
     if let Some(dir) = flag_value(args, "--workspace") {
@@ -695,13 +779,20 @@ async fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use sqlx::sqlite::SqliteConnectOptions;
     use std::str::FromStr;
 
-    let options = match args.iter().find(|a| !a.starts_with("--")) {
+    let (options, files_dir) = match args.iter().find(|a| !a.starts_with("--")) {
         Some(dir) => {
-            SqliteConnectOptions::new().filename(Workspace::load(Path::new(dir))?.database_file())
+            let ws = Workspace::load(Path::new(dir))?;
+            (
+                SqliteConnectOptions::new().filename(ws.database_file()),
+                ws.files_dir(),
+            )
         }
-        None => SqliteConnectOptions::from_str(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db"))?,
-    }
-    .read_only(true);
+        None => (
+            SqliteConnectOptions::from_str(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db"))?,
+            PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
+        ),
+    };
+    let options = options.read_only(true);
     let pool = sqlx::SqlitePool::connect_with(options).await?;
     let instance: Option<(String,)> = sqlx::query_as("SELECT id FROM instance")
         .fetch_optional(&pool)
@@ -739,10 +830,241 @@ async fn verify(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    println!("{} chains checked, {broken} broken", reports.len());
+    // The server log: one chain for this RFWT itself.
+    let has_server_log: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'server_log'")
+            .fetch_optional(&pool)
+            .await?;
+    let mut checked = reports.len();
+    if has_server_log.is_some() {
+        checked += 1;
+        let log = rfwt_app::backend::server_log::verify(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        match &log.problem {
+            None => println!(
+                "ok      server log: {} entries, {}",
+                log.entries,
+                log.head
+                    .as_ref()
+                    .map(|(l, h)| format!("head #{l} {}", &h[..16.min(h.len())]))
+                    .unwrap_or_default()
+            ),
+            Some(p) => {
+                broken += 1;
+                println!("BROKEN  server log (accounts, API tokens, secrets): {p}");
+            }
+        }
+    } else {
+        println!("        server log: this database predates it; start RFWT once to upgrade it");
+    }
+    println!("{checked} chains checked, {broken} broken");
+    // A database from before redacted copies has nothing to check.
+    if let Ok(copies) = rfwt_app::backend::redaction::verify_copies(&pool, &files_dir).await {
+        let mut failed = 0;
+        for c in &copies {
+            if let Some(p) = &c.problem {
+                failed += 1;
+                println!(
+                    "CHECK   engagement {}, redacted copy of screenshot {} \"{}\": {p}",
+                    c.engagement_id, c.evidence_id, c.title
+                );
+            }
+        }
+        println!(
+            "{} redacted copies of screenshots checked, {failed} are not their original with the boxes painted",
+            copies.len()
+        );
+        if failed > 0 {
+            println!(
+                "A listed copy is still shown in place of its original. Open the screenshot, \
+                 look at the copy, and redact it again to replace it with one the server makes."
+            );
+        }
+    }
     if broken > 0 {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// One line at start when the stored secrets are sealed; nothing otherwise.
+async fn print_sealing(pool: &sqlx::SqlitePool) {
+    if let Ok(Some(sealing)) = rfwt_app::backend::seal::status(pool).await {
+        println!(
+            "secrets: sealed since {} (key from {})",
+            sealing.since, sealing.setting
+        );
+    }
+}
+
+/// `secrets keygen|status|rekey|unseal`: optional sealing of RFWT's own
+/// secrets (see `rfwt_app::backend::seal`).
+async fn secrets(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use rfwt_app::backend::{SecretsKey, connect_with, seal};
+    use sqlx::sqlite::SqliteConnectOptions;
+
+    const USE: &str = "usage: secrets keygen <file> | status | rekey --new-key-file <file> | \
+                       rekey --new-passphrase | unseal [--delete-credentials] | discard \
+                       (see rfwt-server help)";
+    let command = args.first().map(String::as_str);
+    if command == Some("keygen") {
+        let [_, file] = args else {
+            return Err("usage: secrets keygen <file>".into());
+        };
+        let path = Path::new(file);
+        let key = seal::new_key_text()?;
+        // Never overwrites: replacing a key in use would lock the secrets.
+        let mut out = create_private(path)?;
+        out.write_all(key.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.sync_all()?;
+        println!(
+            "Wrote a new key to {}. Only your account can read it.\n\
+             Keep a copy somewhere safe and apart from the database and its backups: without \
+             it RFWT will not start once the secrets are sealed.\n\
+             To seal the secrets, start RFWT with {}={}",
+            path.display(),
+            seal::KEY_FILE_SETTING,
+            path.display()
+        );
+        return Ok(());
+    }
+    if !matches!(command, Some("status" | "rekey" | "unseal" | "discard")) {
+        return Err(USE.into());
+    }
+
+    let (database, _) = data_paths(args)?;
+    if !database.is_file() {
+        return Err(format!("no database at {}", database.display()).into());
+    }
+    if command == Some("status") {
+        let pool = sqlx::SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&database)
+                .read_only(true),
+        )
+        .await?;
+        // A database from before sealing existed has no such table.
+        match seal::status(&pool).await {
+            Ok(Some(sealing)) => println!(
+                "sealed since {} (key from {})",
+                sealing.since, sealing.setting
+            ),
+            _ => println!("not sealed"),
+        }
+        return Ok(());
+    }
+
+    if command == Some("discard") {
+        if !std::io::stdin().is_terminal() {
+            return Err("discard asks for confirmation, so run it in a terminal".into());
+        }
+        println!(
+            "This is for a lost secrets key. It deletes the sealed secrets, which cannot be \
+             opened without the key:\n  \
+             - two-step sign-in is turned off for everyone who had it; they set it up again\n  \
+             - this RFWT gets a new identity, so field copies must be handed off again\n  \
+             - handoff codes that were not used yet stop working\n  \
+             - the credentials stored on the Credentials pages are deleted\n\
+             Evidence, findings, accounts and passwords are not touched. It cannot be undone. \
+             Stop RFWT first, and if you still have the key, use it instead."
+        );
+        if prompt("Type discard to go on: ")?.trim() != "discard" {
+            return Err("nothing was changed".into());
+        }
+        let pool = connect_with(
+            SqliteConnectOptions::new().filename(&database),
+            SecretsKey::Maintenance,
+        )
+        .await?;
+        match seal::discard(&pool).await {
+            Ok(d) => println!(
+                "Discarded the sealed secrets: two-step sign-in turned off for {} people, {} \
+                 handoffs forgotten, {} stored credentials deleted{}. The secrets are not \
+                 sealed now; start RFWT without {} and {}, or with a new key to seal again.",
+                d.two_step,
+                d.handoffs,
+                d.credentials,
+                if d.identity {
+                    ", and this RFWT gets a new identity at its next start"
+                } else {
+                    ""
+                },
+                seal::KEY_FILE_SETTING,
+                seal::PASSPHRASE_SETTING
+            ),
+            Err(seal::SealError::NotSealed) => println!("Not sealed: nothing to do."),
+            Err(e) => return Err(e.into()),
+        }
+        pool.close().await;
+        return Ok(());
+    }
+
+    let missing = || {
+        format!(
+            "set {} or {} to the current key",
+            seal::KEY_FILE_SETTING,
+            seal::PASSPHRASE_SETTING
+        )
+    };
+    let current = seal::KeySource::from_env()?.ok_or_else(missing)?;
+    // Opened without the start-up check: these commands check the key
+    // themselves and must not seal a plain database on the way.
+    let pool = connect_with(
+        SqliteConnectOptions::new().filename(&database),
+        SecretsKey::Maintenance,
+    )
+    .await?;
+    let done = match command {
+        // Stored credentials are never written plain. Without the flag,
+        // unseal stops when there are any and says how many.
+        Some("unseal") => {
+            let unsealed = if args.iter().any(|a| a == "--delete-credentials") {
+                seal::unseal_deleting_credentials(&pool, &current).await
+            } else {
+                seal::unseal(&pool, &current).await.map(|n| (n, 0))
+            };
+            match unsealed {
+                Ok((n, deleted)) => format!(
+                    "Unsealed {n} stored secrets: they are stored plain again.{} Start RFWT \
+                     without {} and {}.",
+                    if deleted > 0 {
+                        format!(
+                            " Deleted {deleted} stored credentials, which are kept only \
+                             sealed; each engagement's activity log says so."
+                        )
+                    } else {
+                        String::new()
+                    },
+                    seal::KEY_FILE_SETTING,
+                    seal::PASSPHRASE_SETTING
+                ),
+                Err(seal::SealError::NotSealed) => "Not sealed: nothing to do.".to_owned(),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        _ => {
+            let (new, setting) = match flag_value(args, "--new-key-file") {
+                Some(file) => (
+                    seal::KeySource::from_key_file(Path::new(file))?,
+                    seal::KEY_FILE_SETTING,
+                ),
+                None if args.iter().any(|a| a == "--new-passphrase") => (
+                    seal::KeySource::passphrase(read_passphrase(true)?),
+                    seal::PASSPHRASE_SETTING,
+                ),
+                None => return Err(USE.into()),
+            };
+            let n = seal::change_key(&pool, &current, &new).await?;
+            format!(
+                "Sealed {n} stored secrets with the new key. Start RFWT with {setting} set to \
+                 it; the old key no longer opens them."
+            )
+        }
+    };
+    pool.close().await;
+    println!("{done}");
     Ok(())
 }
 
@@ -872,21 +1194,32 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     )
                 }
             };
-            let built = async {
+            // The evidence files of a package written in pieces are read,
+            // checked and encrypted as the file is written, through one
+            // buffer. A file that fails leaves no package file behind.
+            let (id, manifest, len) = async {
                 let all_files = args.iter().any(|a| a == "--all-files");
-                let built =
-                    collect::make_with(&pool, &files_dir, engagement_id, kind, lock, all_files)
+                let prepared =
+                    collect::prepare(&pool, &files_dir, engagement_id, kind, lock, all_files)
                         .await?;
-                file.write_all(&built.file)?;
+                let made = (
+                    prepared.id().to_owned(),
+                    prepared.manifest().clone(),
+                    prepared.file_len(),
+                );
+                let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, &mut file);
+                prepared.write_to(&mut writer)?;
+                writer.flush()?;
+                drop(writer);
                 file.sync_all()?;
-                Ok::<_, Box<dyn std::error::Error>>(built)
+                Ok::<_, Box<dyn std::error::Error>>(made)
             }
             .await
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&out);
             })?;
-            println!("Wrote {} ({} bytes).", out.display(), built.file.len());
-            print_manifest(&built.id, &built.manifest);
+            println!("Wrote {} ({len} bytes).", out.display());
+            print_manifest(&id, &manifest);
             println!("{advice}");
             Ok(())
         }
@@ -894,20 +1227,34 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let [file] = positional[..] else {
                 return Err("usage: package inspect <file> [--workspace <dir>]".into());
             };
-            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
             let key_pool = match &workspace {
                 Some(ws) => Some(connect_file(&ws.database_file()).await?),
                 None => None,
             };
-            let opened = open_package(&bytes, key_pool.as_ref()).await?;
+            // Every evidence file is read and checked, and none is kept.
+            let opened = open_package(Path::new(file), key_pool.as_ref(), None).await?;
             print_manifest(&opened.id, &opened.manifest);
             let c = &opened.contents;
+            let carried = c
+                .evidence
+                .iter()
+                .filter(|v| matches!(v.kind.as_str(), "screenshot" | "file"))
+                .map(|v| v.sha256.as_str())
+                .chain(
+                    c.redactions
+                        .iter()
+                        .filter(|r| r.image.is_some())
+                        .map(|r| r.redacted_sha256.as_str()),
+                )
+                .filter(|sha| !opened.manifest.omitted.iter().any(|o| o == sha))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
             println!(
                 "contents:     {} findings, {} evidence ({} files), {} checklist items, \
                  {} log entries, {} activity entries, {} templates",
                 c.findings.len(),
                 c.evidence.len(),
-                c.blobs.len(),
+                carried,
                 c.checklist.len(),
                 c.oplog.len(),
                 c.activity.len(),
@@ -947,7 +1294,6 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let [file] = positional[..] else {
                 return Err("usage: package import <file> [--workspace <dir>]".into());
             };
-            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
             let (pool, files_dir) = match &workspace {
                 Some(ws) => (connect_file(&ws.database_file()).await?, ws.files_dir()),
                 None => (
@@ -955,7 +1301,7 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     PathBuf::from(env_or("RFWT_FILES_DIR", "data/files")),
                 ),
             };
-            let opened = open_package(&bytes, Some(&pool)).await?;
+            let opened = open_package(Path::new(file), Some(&pool), Some(&files_dir)).await?;
             print_manifest(&opened.id, &opened.manifest);
             let applied = match package::import::apply(&pool, &files_dir, &opened, false).await {
                 Err(package::PackageError::Unconfirmed(id)) => {
@@ -995,6 +1341,154 @@ async fn package(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// `templates export|import`: checklists and the finding library as one
+/// text file (docs/templates.md).
+async fn templates(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use rfwt_app::{
+        backend::{
+            server_log::Actor,
+            template_bundle::{self, Choice, Pick},
+        },
+        templates_api::{ItemState, PreviewItem},
+    };
+
+    const USAGE_EXPORT: &str =
+        "usage: templates export <file> [--checklists] [--library] [--workspace <dir>]";
+    const USAGE_IMPORT: &str = "usage: templates import <file> [--take-file | --keep-both] \
+                                [--preview] [--workspace <dir>]";
+    let command = args.first().map(String::as_str);
+    let usage = match command {
+        Some("export") => USAGE_EXPORT,
+        Some("import") => USAGE_IMPORT,
+        _ => return Err("usage: templates export|import (see rfwt-server help)".into()),
+    };
+    let mut flags = Vec::new();
+    let mut positional = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(a) = rest.next() {
+        if a == "--workspace" {
+            rest.next();
+        } else if a.starts_with("--") {
+            flags.push(a.as_str());
+        } else {
+            positional.push(a);
+        }
+    }
+    let [file] = positional[..] else {
+        return Err(usage.into());
+    };
+    let known: &[&str] = if command == Some("export") {
+        &["--checklists", "--library"]
+    } else {
+        &["--take-file", "--keep-both", "--preview"]
+    };
+    if let Some(unknown) = flags.iter().find(|f| !known.contains(f)) {
+        return Err(format!("unknown option {unknown}\n{usage}").into());
+    }
+    let has = |flag: &str| flags.contains(&flag);
+    let pool = match flag_value(args, "--workspace") {
+        Some(dir) => connect_file(&Workspace::load(Path::new(dir))?.database_file()).await?,
+        None => connect(&env_or("RFWT_DATABASE_URL", "sqlite://rfwt.db")).await?,
+    };
+
+    if command == Some("export") {
+        // Neither option means both.
+        let both = !has("--checklists") && !has("--library");
+        let pick = |wanted: bool| {
+            if wanted || both {
+                Pick::All
+            } else {
+                Pick::None
+            }
+        };
+        let text = template_bundle::export(
+            &pool,
+            &pick(has("--checklists")),
+            &pick(has("--library")),
+            Actor::CommandLine,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        pool.close().await;
+        std::fs::write(file, &text).map_err(|e| format!("{file}: {e}"))?;
+        let bundle = template_bundle::parse(&text).map_err(|e| e.to_string())?;
+        println!(
+            "Wrote {file}: {} checklists, {} library entries.",
+            bundle.checklists.len(),
+            bundle.library.len()
+        );
+        return Ok(());
+    }
+
+    let choice = match (has("--take-file"), has("--keep-both")) {
+        (true, true) => return Err("choose one of --take-file and --keep-both".into()),
+        (true, false) => Choice::TakeFile,
+        (false, true) => Choice::KeepBoth,
+        (false, false) => Choice::KeepMine,
+    };
+    // Read no more than a bundle may be, whatever the file is.
+    let size = std::fs::metadata(file)
+        .map_err(|e| format!("{file}: {e}"))?
+        .len();
+    if size > template_bundle::MAX_BUNDLE_BYTES as u64 {
+        return Err(format!(
+            "{file} is larger than {} MB, the most a template bundle can be",
+            template_bundle::MAX_BUNDLE_BYTES / (1024 * 1024)
+        )
+        .into());
+    }
+    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{file} is not UTF-8 text"))?;
+    let bundle = template_bundle::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+    let preview = template_bundle::preview(&pool, &bundle)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Bundle made {} by RFWT {}.",
+        printable(&preview.created_at),
+        printable(&preview.rfwt_version)
+    );
+    let list = |heading: &str, items: &[PreviewItem]| {
+        println!("{heading}: {}", items.len());
+        for item in items {
+            let state = match item.state {
+                ItemState::New => "new".to_owned(),
+                ItemState::Identical => "the same here".to_owned(),
+                ItemState::Different => format!("different: {}", item.differs.join(", ")),
+            };
+            println!("  {}: {state}", printable(&item.name));
+        }
+    };
+    list("Checklists", &preview.checklists);
+    list("Library entries", &preview.library);
+    if has("--preview") {
+        pool.close().await;
+        println!("Nothing was changed (--preview).");
+        return Ok(());
+    }
+    let done = template_bundle::apply(&pool, &bundle, choice, Actor::CommandLine)
+        .await
+        .map_err(|e| e.to_string())?;
+    pool.close().await;
+    println!("Imported. Checklists: {}.", done.checklists.sentence());
+    println!("Library entries: {}.", done.library.sentence());
+    if done.checklists.kept + done.library.kept > 0 && choice == Choice::KeepMine {
+        println!(
+            "Items that differ were left as they are. Run again with --take-file to replace \
+             them with the file's, or --keep-both to add the file's next to them."
+        );
+    }
+    Ok(())
+}
+
+/// Text from a file, safe to print: control characters (a terminal's escape
+/// sequences among them) become "?".
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 fn print_manifest(id: &str, m: &rfwt_app::backend::package::Manifest) {
     println!("package:      {id}");
     println!(
@@ -1021,23 +1515,37 @@ fn group4(s: &str) -> String {
 /// Terminal: hidden prompt (twice when choosing one). Otherwise one line of stdin.
 /// Opens a package file: with this RFWT's key when the file is encrypted to
 /// it, otherwise with the code or passphrase asked on the terminal.
+///
+/// With `files_dir` the evidence files of a package written in pieces are
+/// unpacked into that workspace's files folder and checked, ready to import;
+/// without it every file is checked and none is kept. Either way the package
+/// is read through a fixed buffer.
 async fn open_package(
-    bytes: &[u8],
+    file: &Path,
     pool: Option<&sqlx::SqlitePool>,
+    files_dir: Option<&Path>,
 ) -> Result<rfwt_app::backend::package::Opened, Box<dyn std::error::Error>> {
     use rfwt_app::backend::package::{self, Unlock, crypto::Mode};
-    match package::crypto::mode(bytes)? {
+    std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    match package::file_mode(file)? {
         Mode::Key => {
             let pool = pool.ok_or(
                 "this file is encrypted to an RFWT's key: name that RFWT with --workspace <dir>",
             )?;
             let mut conn = pool.acquire().await?;
             let key = package::collect::signing_key(&mut conn).await?;
-            Ok(package::open_with(bytes, Unlock::Key(&key))?)
+            Ok(match files_dir {
+                Some(dir) => package::open_file(file, Unlock::Key(&key), dir)?,
+                None => package::check_file(file, Unlock::Key(&key))?,
+            })
         }
         Mode::Passphrase => {
             // A handoff code is accepted however it was typed.
-            Ok(package::open_typed(bytes, &read_passphrase(false)?)?)
+            let typed = read_passphrase(false)?;
+            Ok(match files_dir {
+                Some(dir) => package::open_file_typed(file, &typed, dir)?,
+                None => package::check_file_typed(file, &typed)?,
+            })
         }
     }
 }

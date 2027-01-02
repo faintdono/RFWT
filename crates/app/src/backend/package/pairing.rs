@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
 use super::{Opened, PackageError, Pairing};
-use crate::backend::hex;
+use crate::backend::{hex, seal};
 
 /// Letters and digits that are hard to confuse when read aloud.
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -102,6 +102,23 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Stores the secret of the handoff row `id`, sealed if this RFWT seals its
+/// secrets. A sealed secret is bound to its row, so the row is made first;
+/// callers run inside a transaction, so the row is never seen without it.
+async fn store_secret(
+    conn: &mut SqliteConnection,
+    id: i64,
+    secret: &str,
+) -> Result<(), PackageError> {
+    let stored = seal::seal_text(conn, seal::HANDOFF_SECRET.row(id), secret).await?;
+    sqlx::query("UPDATE handoff_pairings SET secret = ? WHERE id = ?")
+        .bind(stored)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Unanswered handoff files kept open per person. Downloading again (a
 /// double click, a retry) must not invalidate a file already sent.
 const OPEN_HANDOFFS: i64 = 5;
@@ -147,12 +164,15 @@ pub async fn start(
         )
         .await?;
     }
-    sqlx::query("INSERT INTO handoff_pairings (engagement_id, user_id, secret) VALUES (?, ?, ?)")
-        .bind(engagement_id)
-        .bind(user_id)
-        .bind(&secret)
-        .execute(&mut *conn)
-        .await?;
+    let id = sqlx::query(
+        "INSERT INTO handoff_pairings (engagement_id, user_id, secret) VALUES (?, ?, '')",
+    )
+    .bind(engagement_id)
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?
+    .last_insert_rowid();
+    store_secret(conn, id, &secret).await?;
     sqlx::query(
         "DELETE FROM handoff_pairings
          WHERE engagement_id = ?1 AND user_id = ?2 AND peer_instance_id IS NULL
@@ -187,15 +207,15 @@ pub async fn remember(
         .bind(engagement_id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "INSERT INTO handoff_pairings (engagement_id, secret, peer_instance_id) VALUES (?, ?, ?)",
+    let id = sqlx::query(
+        "INSERT INTO handoff_pairings (engagement_id, secret, peer_instance_id) VALUES (?, '', ?)",
     )
     .bind(engagement_id)
-    .bind(secret)
     .bind(&pkg.manifest.signer.instance_id)
     .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .await?
+    .last_insert_rowid();
+    store_secret(conn, id, secret).await
 }
 
 /// Field copy: what a return's manifest must carry, if this copy was created
@@ -206,14 +226,18 @@ pub async fn for_return(
     engagement_uuid: &str,
     signer_public_key: &str,
 ) -> Result<Option<Pairing>, PackageError> {
-    let secret: Option<(String,)> = sqlx::query_as(
-        "SELECT secret FROM handoff_pairings
+    let secret: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, secret FROM handoff_pairings
          WHERE engagement_id = ? AND user_id IS NULL ORDER BY id DESC LIMIT 1",
     )
     .bind(engagement_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(secret.map(|(secret,)| Pairing {
+    let Some((id, secret)) = secret else {
+        return Ok(None);
+    };
+    let secret = seal::open_text(seal::HANDOFF_SECRET.row(id), &secret)?;
+    Ok(Some(Pairing {
         secret: None,
         for_user: None,
         proof: Some(proof(&secret, signer_public_key, engagement_uuid)),
@@ -243,6 +267,7 @@ pub async fn accept(
     .fetch_all(&mut *conn)
     .await?;
     for (id, secret, peer) in open {
+        let secret = seal::open_text(seal::HANDOFF_SECRET.row(id), &secret)?;
         let expected = proof(&secret, &signer.public_key, &pkg.manifest.engagement_uuid);
         if !same(&expected, given) {
             continue;

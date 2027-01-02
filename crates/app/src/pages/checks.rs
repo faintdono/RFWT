@@ -8,7 +8,9 @@ use leptos_meta::Title;
 use super::{Loading, SeverityTag, error_view, use_engagement, use_id, with_id};
 use super::{PAGE_HEADER, PAGE_META, PAGE_TITLE};
 use crate::{
-    checks_api::{CheckEvidence, CheckFinding, CheckScopeFinding, CheckScopeLog, get_checks},
+    checks_api::{
+        CheckEvidence, CheckFinding, CheckOldCopy, CheckScopeFinding, CheckScopeLog, get_checks,
+    },
     views_api::{build_query, with_query},
 };
 
@@ -89,6 +91,36 @@ fn findings_table(engagement: i64, label: &'static str, findings: Vec<CheckFindi
                 </tbody>
             </table>
         </div>
+    }
+    .into_any()
+}
+
+/// Screenshots whose redacted copy an older version made: each links to the
+/// page that shows it, where it can be redacted again.
+fn old_copies_list(items: Vec<CheckOldCopy>, unchecked: i64) -> AnyView {
+    view! {
+        <ul class="plain">
+            {items
+                .into_iter()
+                .map(|c| view! {
+                    <li class="flex flex-wrap items-baseline gap-2 border-t border-t-rule py-2">
+                        <a class="min-w-0 wrap-anywhere" href=c.href>{c.title}</a>
+                        <span class="muted">
+                            "copy made by " {c.made_by} " on " <time class="mono">{c.made_at}</time>
+                        </span>
+                    </li>
+                })
+                .collect_view()}
+        </ul>
+        {(unchecked > 0).then(|| view! {
+            <p class=DONE>
+                <span class=COUNT>{unchecked}</span>
+                {if unchecked == 1 { " more copy was" } else { " more copies were" }}
+                " not checked yet. Some are checked each time this page loads; a copy whose file cannot be read stays unchecked, and "
+                <code class="mono">"rfwt-server verify"</code>
+                " says why."
+            </p>
+        })}
     }
     .into_any()
 }
@@ -262,9 +294,10 @@ pub fn ChecksPage() -> impl IntoView {
                     ("duplicates", "Possible duplicates", c.duplicates.count),
                     ("scope-findings", "Findings outside the scope", c.scope_findings.count),
                     ("scope-log", "Log entries outside the scope", c.scope_log.count),
+                    ("old-copies", "Redacted copies made by an older version", c.old_copies.count),
                 ];
                 view! {
-                    <Title text=format!("Checks | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Checks | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Checks"</h1>
@@ -350,6 +383,22 @@ pub fn ChecksPage() -> impl IntoView {
                         "Actions logged against a destination that is excluded or not on the in-scope list, one row per destination. Open the entries to see what was run.",
                         scope_log_table(eid, c.scope_log.items),
                     )}
+                    {check_section(
+                        "old-copies",
+                        "Redacted copies made by an older version",
+                        c.old_copies.count,
+                        c.old_copies.items.len(),
+                        "Redacted copies of screenshots that a browser drew, before the server made them itself: they are not the original with only the boxes painted. Open each one and use \"Redact again\" to replace it with a copy the server makes.",
+                        old_copies_list(c.old_copies.items, c.unchecked_copies),
+                    )}
+                    {(c.old_copies.count == 0 && c.unchecked_copies > 0).then(|| view! {
+                        <p class=DONE>
+                            <span class=COUNT>{c.unchecked_copies}</span>
+                            " redacted "
+                            {if c.unchecked_copies == 1 { "copy was" } else { "copies were" }}
+                            " not checked yet. Load this page again to check more."
+                        </p>
+                    })}
                     <p class="mt-6 text-sm text-ink-muted">
                         <a href=format!("/engagements/{eid}/scope")>"Scope and rules"</a>
                         " decide what counts as outside. With no scope entries, nothing is flagged."

@@ -253,6 +253,31 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
         }),
         json!({
+            "name": "get_credentials",
+            "description": "List the credentials and other loot stored for the engagement (passwords, hashes, tokens, keys), each with the system and account it is for, where it was found and whether it works. The secret values are not in the list; reveal_credential reads one. Refused where this RFWT does not seal its secrets, since there is no store then. This is the team's own; keep it out of anything written for the client.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "engagement_id": { "type": "integer" } },
+                "required": ["engagement_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "reveal_credential",
+            "description": "Read the secret value of one stored credential. Only for a token that was given the permission to read secrets when it was made; every other token is refused. Each read is written to the engagement's activity log under the token's name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engagement_id": { "type": "integer" },
+                    "credential_id": { "type": "integer" }
+                },
+                "required": ["engagement_id", "credential_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": false }
+        }),
+        json!({
             "name": "get_scope",
             "description": "Get the rules of engagement (in-scope and out-of-scope targets, testing windows, emergency contacts, rules) and the findings and log entries outside the scope. Check it before acting on a target.",
             "inputSchema": {
@@ -343,6 +368,18 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
+        }),
+        json!({
+            "name": "export_templates",
+            "description": "Export the organization's checklist templates and finding library as one template bundle: a JSON text file that another RFWT imports with no network. Read-only; bundles are imported in the pages or with the rfwt-server command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "only": { "type": "string", "enum": ["checklists", "library"], "description": "Export only the checklists or only the library. Both when left out." }
+                },
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true }
@@ -508,6 +545,53 @@ fn tool_definitions(token: &AuthenticatedToken) -> Vec<Value> {
                         "asset_id": { "type": "integer", "description": "The asset an implant runs on; 0 takes it off" }
                     },
                     "required": ["engagement_id", "item_id"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
+            }),
+            json!({
+                "name": "add_credential",
+                "description": "Store a credential or other loot found during the engagement: a password, hash, token, key or cookie (requires read-write token). The secret is stored sealed and is never shown in lists. Refused where this RFWT does not seal its secrets.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "kind": { "type": "string", "enum": ["password", "hash", "token", "key", "other"] },
+                        "system": { "type": "string", "description": "The system or service it is for" },
+                        "account": { "type": "string", "description": "The account name, if there is one" },
+                        "secret": { "type": "string", "description": "The secret value, exactly as found" },
+                        "found": { "type": "string", "description": "Where it was found" },
+                        "status": { "type": "string", "enum": ["unknown", "valid", "invalid", "changed"], "description": "unknown when left out" },
+                        "notes": { "type": "string" },
+                        "asset_id": { "type": "integer", "description": "The asset it is for" },
+                        "found_evidence_id": { "type": "integer", "description": "The piece of evidence it was found in" },
+                        "found_log_id": { "type": "integer", "description": "The operation log entry it was found in; one of the two at most" }
+                    },
+                    "required": ["engagement_id", "kind", "system", "secret"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false }
+            }),
+            json!({
+                "name": "update_credential",
+                "description": "Change a stored credential, most often its status: unknown (not tried), valid (worked when last tried), invalid (did not work) or changed (the client changed or disabled it). Fields left out stay as they are; every change is written to the activity log, never with the secret (requires read-write token).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "engagement_id": { "type": "integer" },
+                        "credential_id": { "type": "integer" },
+                        "status": { "type": "string", "enum": ["unknown", "valid", "invalid", "changed"] },
+                        "kind": { "type": "string", "enum": ["password", "hash", "token", "key", "other"] },
+                        "system": { "type": "string" },
+                        "account": { "type": "string" },
+                        "secret": { "type": "string", "description": "A new secret value" },
+                        "found": { "type": "string" },
+                        "notes": { "type": "string" },
+                        "asset_id": { "type": "integer", "description": "The asset it is for; 0 takes it off" },
+                        "found_evidence_id": { "type": "integer", "description": "The piece of evidence it was found in; 0 takes the link off" },
+                        "found_log_id": { "type": "integer", "description": "The operation log entry it was found in; 0 takes the link off" }
+                    },
+                    "required": ["engagement_id", "credential_id"],
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true }
@@ -696,6 +780,37 @@ async fn dispatch_tool(
             rest_api::update_infrastructure(pool, token, eid, item, input).await?;
             to_json(&json!({ "ok": true, "item_id": item }))
         }
+        "get_credentials" => {
+            let eid = req_i64("engagement_id")?;
+            to_json(&rest_api::list_credentials(pool, token, eid).await?)
+        }
+        // The arguments of the next two hold a secret, so a refusal never
+        // quotes them.
+        "add_credential" => {
+            let eid = req_i64("engagement_id")?;
+            let input: rest_api::AddCredentialInput = rest_api::credential_input(args.clone())?;
+            let entry = rest_api::add_credential(pool, token, eid, input).await?;
+            to_json(&json!({ "ok": true, "id": entry }))
+        }
+        "update_credential" => {
+            let eid = req_i64("engagement_id")?;
+            let entry = req_i64("credential_id")?;
+            let input: rest_api::UpdateCredentialInput = rest_api::credential_input(args.clone())?;
+            rest_api::update_credential(pool, token, eid, entry, input).await?;
+            to_json(&json!({ "ok": true, "credential_id": entry }))
+        }
+        "reveal_credential" => {
+            let eid = req_i64("engagement_id")?;
+            let entry = req_i64("credential_id")?;
+            let secret = rest_api::reveal_credential(pool, token, eid, entry)
+                .await
+                .map_err(|e| match e {
+                    // Say which permission is missing, not that a role is.
+                    AppError::Forbidden => AppError::invalid(rest_api::MSG_TOKEN_SECRETS),
+                    other => other,
+                })?;
+            to_json(&json!({ "credential_id": entry, "secret": secret.as_str() }))
+        }
         "get_scope" => {
             let eid = req_i64("engagement_id")?;
             to_json(&rest_api::get_scope(pool, token, eid).await?)
@@ -740,6 +855,10 @@ async fn dispatch_tool(
         "list_finding_library" => {
             let lib = rest_api::list_finding_library(pool).await?;
             to_json(&lib)
+        }
+        "export_templates" => {
+            let only = args.get("only").and_then(Value::as_str);
+            rest_api::export_templates(pool, token, only).await
         }
         "create_finding" => {
             let eid = req_i64("engagement_id")?;
@@ -1061,5 +1180,144 @@ mod tests {
                 .unwrap()
                 .contains("# Portal Pentest")
         );
+    }
+
+    /// The link to where a credential was found is set, changed and taken
+    /// off through the tools, and a token that may not read a secret is
+    /// refused on the record.
+    #[tokio::test]
+    async fn credential_tools_link_where_found_and_log_refused_reads() {
+        const SECRET: &str = "Zz-mcp-canary";
+        let (pool, ro, rw) = setup().await;
+        crate::backend::credentials::tests::seal_on(&pool, 9).await;
+        for sql in [
+            "INSERT INTO evidence (id, engagement_id, kind, title, body, sha256, created_by)
+             VALUES (11, 1, 'output', 'secretsdump', 'x', 'x', 1)",
+            "INSERT INTO oplog_entries (id, engagement_id, at, operator, command)
+             VALUES (12, 1, '2026-03-04T05:06:07Z', 'A', 'cat backup.conf')",
+            "INSERT INTO engagements (name, client, kind, starts_on, ends_on, status)
+             VALUES ('Other', 'Acme', 'Web', '2026-01-01', '2026-01-31', 'active')",
+            "INSERT INTO evidence (id, engagement_id, kind, title, body, sha256, created_by)
+             VALUES (21, 2, 'output', 'elsewhere', 'x', 'x', 1)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let call = async |token: &AuthenticatedToken, name: &str, args: Value| {
+            dispatch_tool(&pool, token, name, &args).await
+        };
+        let added = call(
+            &rw,
+            "add_credential",
+            json!({"engagement_id": 1, "kind": "password", "system": "dc01", "account": "svc",
+                   "secret": SECRET, "found_evidence_id": 11}),
+        )
+        .await
+        .unwrap();
+        let id = serde_json::from_str::<Value>(&added).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let source = async || {
+            let listed = call(&ro, "get_credentials", json!({"engagement_id": 1}))
+                .await
+                .unwrap();
+            assert!(!listed.contains(SECRET) && !listed.contains("sealed:v1"));
+            serde_json::from_str::<Value>(&listed).unwrap()[0]["source"].clone()
+        };
+        let found = source().await;
+        assert_eq!(found["kind"], "evidence");
+        assert_eq!(found["id"], 11);
+        assert_eq!(found["label"], "secretsdump");
+        let update = async |args: Value| {
+            let mut all = json!({"engagement_id": 1, "credential_id": id});
+            all.as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            call(&rw, "update_credential", all).await
+        };
+        // Evidence of another engagement, both at once, and a body of the
+        // wrong shape are refused and change nothing; no refusal repeats
+        // what was sent.
+        for bad in [
+            json!({"found_evidence_id": 21}),
+            json!({"found_evidence_id": 11, "found_log_id": 12}),
+            json!({"found_log_id": "twelve", "secret": SECRET}),
+        ] {
+            let refused = update(bad).await.unwrap_err().to_string();
+            assert!(!refused.contains(SECRET), "{refused}");
+        }
+        assert_eq!(source().await["id"], 11);
+        // A change that does not name the link leaves it.
+        update(json!({"status": "valid"})).await.unwrap();
+        assert_eq!(source().await["id"], 11);
+        update(json!({"found_log_id": 12})).await.unwrap();
+        let found = source().await;
+        assert_eq!(found["kind"], "oplog");
+        assert_eq!(found["id"], 12);
+        assert_eq!(found["href"], "/engagements/1/oplog?entry=12");
+        update(json!({"found_log_id": 0})).await.unwrap();
+        assert!(source().await.is_null());
+
+        // Neither token was given the permission to read secrets. The one
+        // for engagement 2 asks through engagement 1.
+        let elsewhere = AuthenticatedToken {
+            id: 3,
+            name: "Elsewhere".into(),
+            scope: TokenScope::ReadWrite,
+            engagement_id: Some(2),
+            creator_user_id: 1,
+        };
+        let read = json!({"engagement_id": 1, "credential_id": id});
+        for token in [&ro, &rw, &elsewhere] {
+            for _ in 0..3 {
+                let refused = call(token, "reveal_credential", read.clone())
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(!refused.contains(SECRET), "{refused}");
+            }
+        }
+        // The answer for an entry that is not there is the same, and that
+        // one is not written down.
+        let missing = json!({"engagement_id": 1, "credential_id": 999});
+        assert_eq!(
+            call(&elsewhere, "reveal_credential", missing.clone())
+                .await
+                .unwrap_err(),
+            call(&elsewhere, "reveal_credential", read.clone())
+                .await
+                .unwrap_err()
+        );
+        assert_eq!(
+            call(&ro, "reveal_credential", missing).await.unwrap_err(),
+            call(&ro, "reveal_credential", read).await.unwrap_err()
+        );
+        let logged: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT engagement_id, actor, summary FROM activity
+             WHERE action = 'credential.refused' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let entry = "Was refused the secret value of the password of \"svc\" for \"dc01\"";
+        let no_permission =
+            format!("{entry}: this API token was not given the permission to read secrets");
+        assert_eq!(
+            logged,
+            [
+                (1, "RO (API)".to_owned(), no_permission.clone()),
+                (1, "RW (API)".to_owned(), no_permission),
+                (
+                    1,
+                    "Elsewhere (API)".to_owned(),
+                    format!("{entry}: this API token is for another engagement")
+                ),
+            ]
+        );
+        let (revealed,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM activity WHERE action = 'credential.revealed'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(revealed, 0);
     }
 }

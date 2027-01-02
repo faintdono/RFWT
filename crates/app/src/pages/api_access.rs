@@ -169,6 +169,7 @@ fn CreatedTokenBanner(created: CreatedApiToken) -> impl IntoView {
             </p>
             <p class=format!("{PAGE_META} mt-2")>
                 {created.scope.label()} " · " {scope_target} " · " {expiry_text}
+                {created.read_secrets.then_some(" · May read stored secrets")}
             </p>
             <pre class="code mt-2 break-all select-all">{created.token}</pre>
             <details class="mt-2">
@@ -253,6 +254,10 @@ fn tokens_table(
                                         <span class=scope_tag(t.scope.key()) data-scope=t.scope.key()>
                                             {t.scope.label()}
                                         </span>
+                                        {t.read_secrets.then(|| view! {
+                                            " "
+                                            <span class="chip danger">"Reads secrets"</span>
+                                        })}
                                     </td>
                                     <td data-label="Scope">{scope_label}</td>
                                     <td class="mono muted" data-label="Expires">{expires_label}</td>
@@ -391,6 +396,15 @@ fn CreateTokenForm(
                             <option value="365">"1 year"</option>
                             <option value="0">"Never expires"</option>
                         </select>
+                    </div>
+                    <div class="field wide">
+                        <label class="flex items-start gap-2" for="at-secrets">
+                            <input id="at-secrets" name="read_secrets" type="checkbox" value="1" aria-describedby="at-secrets-help"/>
+                            <span>"May read stored secrets"</span>
+                        </label>
+                        <p class="help" id="at-secrets-help">
+                            "Off unless you tick it. Without it the token lists stored credentials but cannot read their secret values, whatever its access level. It cannot be added to a token later; every read is written to the engagement's activity log under the token's name."
+                        </p>
                     </div>
                 </div>
                 {form_status(create.value(), None)}
@@ -534,6 +548,30 @@ fn ApiReferenceSection() -> impl IntoView {
         ),
         (
             "GET",
+            "/api/v1/engagements/{id}/credentials",
+            "read",
+            "List the stored credentials without their secrets (only where this RFWT seals its secrets)",
+        ),
+        (
+            "POST",
+            "/api/v1/engagements/{id}/credentials",
+            "read-write",
+            "Store a credential found during the work",
+        ),
+        (
+            "PATCH",
+            "/api/v1/engagements/{id}/credentials/{credential_id}",
+            "read-write",
+            "Change its status (unknown, valid, invalid, changed) or other fields",
+        ),
+        (
+            "GET",
+            "/api/v1/engagements/{id}/credentials/{credential_id}/secret",
+            "read secrets",
+            "Read one secret; only a token made with \"May read stored secrets\", and each read is logged",
+        ),
+        (
+            "GET",
             "/api/v1/engagements/{id}/activity",
             "read",
             "List append-only activity log (?limit=)",
@@ -567,6 +605,12 @@ fn ApiReferenceSection() -> impl IntoView {
             "/api/v1/checklists",
             "read",
             "List checklist templates",
+        ),
+        (
+            "GET",
+            "/api/v1/templates/export",
+            "read",
+            "Checklists and finding library as a template bundle (?only=checklists or library)",
         ),
     ];
 
@@ -634,8 +678,10 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"get_activity_by_technique"</code> ", "
                         <code class="mono">"get_attack_path"</code> ", "
                         <code class="mono">"get_infrastructure"</code> ", "
+                        <code class="mono">"get_credentials"</code> ", "
                         <code class="mono">"export_engagement"</code> ", "
-                        <code class="mono">"list_finding_library"</code>
+                        <code class="mono">"list_finding_library"</code> ", "
+                        <code class="mono">"export_templates"</code>
                     </p>
                     <p class="muted mt-2">
                         <strong>"Read & write: "</strong>
@@ -645,8 +691,15 @@ fn ApiReferenceSection() -> impl IntoView {
                         <code class="mono">"update_checklist_item"</code> ", "
                         <code class="mono">"add_infrastructure"</code> ", "
                         <code class="mono">"update_infrastructure"</code> ", "
+                        <code class="mono">"add_credential"</code> ", "
+                        <code class="mono">"update_credential"</code> ", "
                         <code class="mono">"add_oplog_entry"</code> ", "
                         <code class="mono">"import_c2_log"</code>
+                    </p>
+                    <p class="muted mt-2">
+                        <strong>"Read stored secrets: "</strong>
+                        <code class="mono">"reveal_credential"</code>
+                        ", for a token made with that permission only; each read is written to the engagement's activity log."
                     </p>
                     <h3 class="mt-3">"Exposed MCP resources"</h3>
                     <p class="muted mt-2">

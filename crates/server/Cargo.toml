@@ -18,6 +18,9 @@ tokio = { workspace = true, features = ["fs"] }
 sqlx.workspace = true
 # The one-time setup code of a local workspace (already in the tree through rfwt-app).
 getrandom.workspace = true
+# The body of a package download is a stream of pieces (already in the tree
+# through axum).
+futures-core = "0.3.34"
 # Hidden password and passphrase prompts on Linux, macOS and Windows consoles.
 rpassword = "7.5.5"
 # Embedded site files are stored brotli-compressed; this reads them back for
@@ -28,6 +31,13 @@ brotli-decompressor = "6.4.2"
 # Integration tests drive the real router in-process (both already in the tree through axum).
 tower = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
+# The sealed-secrets test makes authenticator codes (both already in the tree
+# through rfwt-app).
+hmac.workspace = true
+sha1.workspace = true
+# The redaction test writes a real screenshot and reads the copy the server
+# makes of it (already in the tree through rfwt-app).
+png.workspace = true
 
 [lints]
 workspace = true

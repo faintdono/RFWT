@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 mod api_routes;
+mod package_io;
 pub mod setup;
 pub mod workspace;
 
@@ -33,8 +34,7 @@ use rfwt_app::{
         auth::{MSG_CLOSED, Need, authorize, user_from_headers},
         capture, checklists,
         files::{
-            MAX_LOGO_BYTES, MAX_UPLOAD_BYTES, max_attachment_bytes, owner_engagement,
-            store_brand_logo, store_upload,
+            MAX_LOGO_BYTES, max_attachment_bytes, owner_engagement, store_brand_logo, store_upload,
         },
         redaction, report,
     },
@@ -79,7 +79,13 @@ async fn allow_scan_upload(
 ) -> Response {
     if matches!(
         request.uri().path(),
-        "/api/scan_preview" | "/api/scan_apply" | "/api/c2_preview" | "/api/c2_apply"
+        "/api/scan_preview"
+            | "/api/scan_apply"
+            | "/api/c2_preview"
+            | "/api/c2_apply"
+            // A template bundle is at most 4 MB and travels the same way.
+            | "/api/templates_preview"
+            | "/api/templates_apply"
     ) {
         DefaultBodyLimit::max(3 * rfwt_app::backend::scan::MAX_SCAN_BYTES + 64 * 1024)
             .apply(&mut request);
@@ -128,10 +134,10 @@ pub fn router_with_setup(
             "/capture",
             post(capture_file).layer(DefaultBodyLimit::max(max_attachment_bytes() + 64 * 1024)),
         )
-        // The redacted copy of a screenshot, drawn in the browser.
+        // The boxes to redact a screenshot with; the copy is made here.
         .route(
             "/redact-image",
-            post(redact_image).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)),
+            post(redact_image).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/files/{id}", get(evidence_file))
         .route("/files/{id}/download", get(evidence_download))
@@ -147,7 +153,9 @@ pub fn router_with_setup(
             get(engagement_checklist_csv),
         )
         .route("/checklists/{id}/csv", get(template_csv))
+        .route("/admin/templates/export", post(templates_export))
         .route("/engagements/{id}/activity/csv", get(activity_csv))
+        .route("/admin/activity/csv", get(server_log_csv))
         .route("/engagements/{id}/oplog/csv", get(oplog_csv))
         .route("/engagements/{id}/report.md", get(report_markdown))
         .route("/engagements/{id}/export.json", get(export_json))
@@ -156,11 +164,12 @@ pub fn router_with_setup(
         .route("/engagements/{id}/defenders.md", get(defenders_markdown))
         .route("/engagements/{id}/defenders.csv", get(defenders_csv))
         .route("/engagements/{id}/package", post(make_package))
+        // No fixed body limit: the handler checks who asks before it reads
+        // anything, then takes the file in pieces to disk and stops at the
+        // package limit or when the disk runs low (see `package_io`).
         .route(
             "/engagements/{id}/package/import",
-            post(import_package).layer(DefaultBodyLimit::max(
-                rfwt_app::backend::package::MAX_PACKAGE_BYTES,
-            )),
+            post(import_package).layer(DefaultBodyLimit::disable()),
         )
         .merge(api_routes::router())
         .leptos_routes_with_context(
@@ -535,10 +544,12 @@ async fn capture_file(
     }
 }
 
-/// `POST /redact-image`: the redacted copy of a screenshot, drawn by the
-/// page's script and answered with JSON. Fields: `id` (the engagement),
+/// `POST /redact-image`: redacts a screenshot, asked for by the page's
+/// script and answered with JSON. Fields: `id` (the engagement),
 /// `evidence_id`, `regions` (JSON: the boxes, in the original's pixels) and
-/// `file` (the copy, a PNG). The original is not touched.
+/// `width` and `height` (the size the browser showed the screenshot at). The
+/// server makes the copy from the stored original and these boxes; no image
+/// is sent, and the original is not touched.
 async fn redact_image(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -550,7 +561,8 @@ async fn redact_image(
         Ok(None) => return fail(AppError::Unauthorized),
         Err(e) => return fail(e),
     };
-    let (mut engagement_id, mut evidence_id, mut regions, mut bytes) = (None, None, None, None);
+    let (mut engagement_id, mut evidence_id, mut regions) = (None, None, None);
+    let (mut width, mut height) = (None, None);
     loop {
         match form.next_field().await {
             Ok(Some(field)) => match field.name() {
@@ -567,19 +579,21 @@ async fn redact_image(
                         .ok()
                         .and_then(|v| serde_json::from_str::<Vec<Region>>(&v).ok())
                 }
-                Some("file") => match field.bytes().await {
-                    Ok(b) => bytes = Some(b),
-                    // 413 when the body is over the limit, else 400.
-                    Err(e) => return e.status().into_response(),
-                },
+                Some("width") => {
+                    width = field.text().await.ok().and_then(|v| v.parse::<u32>().ok())
+                }
+                Some("height") => {
+                    height = field.text().await.ok().and_then(|v| v.parse::<u32>().ok())
+                }
                 _ => {}
             },
             Ok(None) => break,
+            // 413 when the body is over the limit, else 400.
             Err(e) => return e.status().into_response(),
         }
     }
-    let (Some(engagement_id), Some(evidence_id), Some(regions), Some(bytes)) =
-        (engagement_id, evidence_id, regions, bytes)
+    let (Some(engagement_id), Some(evidence_id), Some(regions), Some(width), Some(height)) =
+        (engagement_id, evidence_id, regions, width, height)
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -596,8 +610,8 @@ async fn redact_image(
         &user,
         role.can_manage(),
         evidence_id,
-        &bytes,
         &regions,
+        Some((width, height)),
     )
     .await
     {
@@ -723,6 +737,32 @@ async fn activity_csv(
         .await?;
         let csv = activity::csv(&app.pool, id).await?;
         Ok::<_, AppError>(csv_download(&format!("{}-activity.csv", slug(&name)), csv))
+    }
+    .await;
+    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+/// `GET /admin/activity/csv`: the server log, for administrators only. The
+/// download itself is logged.
+async fn server_log_csv(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    use rfwt_app::backend::server_log::{self, Actor};
+    let result = async {
+        let app = &state.app;
+        let user = user_from_headers(&app.pool, &headers)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        if !user.is_admin {
+            return Err(AppError::Forbidden);
+        }
+        server_log::record(
+            &app.pool,
+            Actor::Person(&user),
+            "log.exported",
+            "Downloaded this log (CSV)",
+        )
+        .await?;
+        let csv = server_log::csv(&app.pool).await?;
+        Ok::<_, AppError>(csv_download("rfwt-server-log.csv", csv))
     }
     .await;
     result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
@@ -1006,7 +1046,9 @@ async fn make_package(
             }
         }
     }
-    let built = match package::collect::make_with(
+    // Recorded and signed here; the evidence files of a package written in
+    // pieces are read while the response is sent.
+    let built = match package::collect::prepare(
         &app.pool,
         &app.files_dir,
         id,
@@ -1047,8 +1089,8 @@ async fn make_package(
         action,
         &format!(
             "Downloaded {what} #{} ({})",
-            built.manifest.seq,
-            &built.id[..16]
+            built.manifest().seq,
+            &built.id()[..16]
         ),
     )
     .await;
@@ -1068,16 +1110,21 @@ async fn make_package(
     };
     let name = format!(
         "{}-{}-{}{}.{}",
-        slug(&built.manifest.engagement_name),
+        slug(&built.manifest().engagement_name),
         match (for_person, form.code.trim().is_empty()) {
             (true, false) => "handoff",
             (true, true) => "update",
             (false, _) => kind.key(),
         },
-        built.manifest.seq,
+        built.manifest().seq,
         who.map(|w| format!("-{}", slug(&w))).unwrap_or_default(),
         package::EXTENSION
     );
+    // The exact length is known before the first byte, also for a package
+    // that is produced while it is sent: a download that breaks off is then
+    // seen as incomplete by the browser.
+    let length = package_io::body_len(&built);
+    let what = format!("{what} #{} of engagement {id}", built.manifest().seq);
     (
         [
             (
@@ -1093,8 +1140,9 @@ async fn make_package(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("private, no-store"),
             ),
+            (header::CONTENT_LENGTH, HeaderValue::from(length)),
         ],
-        built.file,
+        package_io::body(built, what),
     )
         .into_response()
 }
@@ -1105,6 +1153,13 @@ async fn make_package(
 /// user confirmed a new sender's fingerprint. Redirects back to the Handoff
 /// page with `?import=<code>` (and `&fp=<fingerprint>` to confirm one, or
 /// `&receipt=<user id>` when a receipt can be sent back to that person).
+///
+/// The route has no fixed body limit, so the order here matters: who asks
+/// and what they may do is settled before anything of the body is read; the
+/// file then goes to disk as it arrives, up to the package limit
+/// (`RFWT_MAX_PACKAGE_GB`) and only while enough disk is free; one upload
+/// runs for an engagement at a time. The uploaded file and what is unpacked
+/// from it are removed when this returns, whatever the outcome.
 async fn import_package(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -1147,16 +1202,32 @@ async fn import_package(
     if !allowed {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
+    // From here the person may import into this engagement. Nothing of the
+    // body was read so far.
+    let Some(_turn) = package_io::Turn::take(id) else {
+        return back("busy");
+    };
+    let limit = package_io::upload_limit();
+    let refused = |why: package_io::Refused| {
+        back(match why {
+            package_io::Refused::TooLarge => "too-large",
+            package_io::Refused::DiskFull => "disk-full",
+            package_io::Refused::Failed => "upload",
+        })
+    };
+    if let Err(why) = package_io::admit(&app.files_dir, package_io::declared_len(&headers), limit) {
+        return refused(why);
+    }
 
-    let (mut bytes, mut passphrase, mut fingerprint) = (None, String::new(), String::new());
+    let (mut upload, mut passphrase, mut fingerprint) = (None, String::new(), String::new());
     // Set by the "Preview" button: report what the file would change, import nothing.
     let mut preview_only = false;
     loop {
         match form.next_field().await {
             Ok(Some(field)) => match field.name() {
-                Some("file") => match field.bytes().await {
-                    Ok(b) => bytes = Some(b),
-                    Err(_) => return back("too-large"),
+                Some("file") => match package_io::receive(field, &app.files_dir, limit).await {
+                    Ok(received) => upload = Some(received),
+                    Err(why) => return refused(why),
                 },
                 Some("passphrase") => passphrase = field.text().await.unwrap_or_default(),
                 Some("fingerprint") => fingerprint = field.text().await.unwrap_or_default(),
@@ -1166,15 +1237,18 @@ async fn import_package(
                 _ => {}
             },
             Ok(None) => break,
-            Err(_) => return back("too-large"),
+            Err(_) => return back("upload"),
         }
     }
-    let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
+    let Some(upload) = upload.filter(|u| u.len > 0) else {
         return back("no-file");
     };
     // A file encrypted to this RFWT's key needs nothing typed; one locked
-    // with a code or a passphrase needs that.
-    let opened = match package::crypto::mode(&bytes) {
+    // with a code or a passphrase needs that. A package written in pieces is
+    // read piece by piece, and its evidence files are unpacked beside the
+    // upload and checked; nothing of them is evidence yet.
+    let path = upload.path();
+    let opened = match package::file_mode(&path) {
         Ok(package::crypto::Mode::Key) => {
             let key = async {
                 let mut conn = app.pool.acquire().await.ok()?;
@@ -1184,22 +1258,31 @@ async fn import_package(
             let Some(key) = key else {
                 return back("error");
             };
-            package::heavy(|| package::open_with(&bytes, package::Unlock::Key(&key)))
+            package::open_file(&path, package::Unlock::Key(&key), &app.files_dir)
         }
         Ok(package::crypto::Mode::Passphrase) => {
             if passphrase.trim().is_empty() {
                 return back("needs-passphrase");
             }
             // A handoff code is accepted however it was typed.
-            package::open_typed(&bytes, &passphrase)
+            package::open_file_typed(&path, &passphrase, &app.files_dir)
         }
         Err(e) => Err(e),
     };
+    // The encrypted upload is not needed again: its room on disk is free
+    // before the import starts.
+    drop(upload);
     let opened = match opened {
         Ok(o) => o,
         Err(PackageError::WrongPassphraseOrDamaged) => return back("passphrase"),
         Err(PackageError::Format(_)) => return back("format"),
-        Err(PackageError::Invalid(_)) => return back("not-for-this"),
+        Err(PackageError::Invalid(m)) if m == package::disk::MSG_DISK_FULL => {
+            return back("disk-full");
+        }
+        Err(PackageError::Invalid(m)) => {
+            eprintln!("import into engagement {id}: {m}");
+            return back("not-for-this");
+        }
         Err(e) => {
             eprintln!("import into engagement {id}: {e}");
             return back("tampered");
@@ -1283,6 +1366,7 @@ async fn import_package(
                 // A field copy that a newer handoff replaced.
                 PackageError::Rejected(m) if m == import::MSG_RETIRED => "retired",
                 PackageError::Rejected(_) => "rejected",
+                PackageError::Invalid(m) if m == package::disk::MSG_DISK_FULL => "disk-full",
                 PackageError::Invalid(_) => "invalid",
                 _ => "error",
             })
@@ -1337,6 +1421,80 @@ async fn template_csv(
             .ok_or(AppError::Unauthorized)?;
         let (name, csv) = checklists::template_csv(&app.pool, id).await?;
         Ok::<_, AppError>(csv_download(&format!("{}.csv", slug(&name)), csv))
+    }
+    .await;
+    result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())
+}
+
+/// `POST /admin/templates/export`: checklists and library entries as a
+/// bundle file (docs/templates.md), for administrators. The form of the
+/// Checklists or the Finding library page sends `kind` (`checklists` or
+/// `library`, the page), `which` (`all`, or `selected` with one `id` per
+/// ticked item) and `with_other` to add everything of the other kind.
+async fn templates_export(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    use rfwt_app::backend::{
+        server_log::Actor,
+        template_bundle::{self, Pick},
+    };
+
+    let result = async {
+        let app = &state.app;
+        let user = user_from_headers(&app.pool, &headers)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        if !user.is_admin {
+            return Err(AppError::Forbidden);
+        }
+        let value = |name: &str| {
+            form.iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let page = match value("which") {
+            Some("all") => Pick::All,
+            Some("selected") => {
+                let ids = form
+                    .iter()
+                    .filter(|(k, _)| k == "id")
+                    .map(|(_, v)| v.parse::<i64>())
+                    .collect::<Result<Vec<i64>, _>>()
+                    .map_err(|_| AppError::invalid("An id is not a number."))?;
+                if ids.is_empty() {
+                    return Err(AppError::invalid(
+                        "Nothing is selected. Go back and tick what to export.",
+                    ));
+                }
+                Pick::Ids(ids)
+            }
+            _ => return Err(AppError::invalid("Choose what to export.")),
+        };
+        let other = if value("with_other").is_some() {
+            Pick::All
+        } else {
+            Pick::None
+        };
+        let (checklists, library) = match value("kind") {
+            Some("checklists") => (page, other),
+            Some("library") => (other, page),
+            _ => return Err(AppError::invalid("Choose what to export.")),
+        };
+        let text =
+            template_bundle::export(&app.pool, &checklists, &library, Actor::Person(&user)).await?;
+        // Named by the day it was made: the fifth line says when.
+        let day = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("\"created_at\": \""))
+            .and_then(|at| at.get(..10))
+            .unwrap_or("export");
+        Ok::<_, AppError>(download(
+            "application/json; charset=utf-8",
+            &format!("rfwt-templates-{day}.json"),
+            text,
+        ))
     }
     .await;
     result.unwrap_or_else(|e| (e.status(), e.to_string()).into_response())

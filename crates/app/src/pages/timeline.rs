@@ -330,7 +330,7 @@ pub fn TimelinePage() -> impl IntoView {
                     })
                 };
                 view! {
-                    <Title text=format!("Time line | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Time line | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Time line"</h1>

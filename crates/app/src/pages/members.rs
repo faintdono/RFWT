@@ -67,7 +67,7 @@ pub fn MembersPage() -> impl IntoView {
                         .then(|| format!("/engagements/{eid}/handoff"));
                     let member_total = members.len();
                     view! {
-                        <Title text=format!("Team | {} | RFWT", e.name)/>
+                        <Title text=crate::pages::title_text(format!("Team | {} | RFWT", e.name))/>
                         <header class=PAGE_HEADER>
                             <div class=PAGE_TITLE>
                                 <h1>"Team and roles"</h1>

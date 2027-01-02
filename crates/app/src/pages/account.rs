@@ -123,15 +123,23 @@ fn TwoStep() -> impl IntoView {
                 <p class="form-ok" role="status">
                     "Two-step sign-in is on. Save these recovery codes now: each works once, and they are not shown again."
                 </p>
-                <ul class="plain mono grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-2">
-                    {codes.into_iter().map(|c| view! { <li>{c}</li> }).collect_view()}
+                <ul class="plain mono grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-2">
+                    {codes.into_iter().map(|c| view! { <li class="whitespace-nowrap">{c}</li> }).collect_view()}
                 </ul>
             })}
             <Transition>
                 {move || Suspend::new(async move {
                     match status.await {
-                        Ok(Some(left)) => view! {
-                            <p class="muted">"On. Recovery codes left: " <span class="num">{left}</span></p>
+                        Ok(Some(status)) => view! {
+                            <p class="muted">"On. Recovery codes left: " <span class="num">{status.left}</span></p>
+                            {(status.old > 0).then(|| view! {
+                                <div class="form-error" role="note">
+                                    <p class="m-0">
+                                        "Your recovery codes were made by an older version of RFWT and are too short: someone with a copy of the database could work them out and sign in as you with one. "
+                                        "To get new ones, turn two-step sign-in off below and turn it on again, then save the new codes and throw the old ones away."
+                                    </p>
+                                </div>
+                            })}
                             <ActionForm action=disable>
                                 <div class=FIELDS>
                                     <div class="field">

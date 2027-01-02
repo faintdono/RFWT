@@ -181,6 +181,10 @@ pub struct ApiTokenSummary {
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
     pub is_expired: bool,
+    /// May read the secrets of stored credentials. Off unless it was chosen
+    /// when the token was made.
+    #[serde(default)]
+    pub read_secrets: bool,
 }
 
 /// Returned once when an administrator creates a new API token.
@@ -193,6 +197,9 @@ pub struct CreatedApiToken {
     pub scope: TokenScope,
     pub engagement_name: Option<String>,
     pub expires_at: Option<String>,
+    /// May read the secrets of stored credentials.
+    #[serde(default)]
+    pub read_secrets: bool,
 }
 
 /// Lightweight engagement choice for administrator dropdowns (e.g. API token scope).
@@ -221,6 +228,19 @@ pub struct UserSummary {
     pub created_at: String,
     /// Two-step sign-in is on.
     pub mfa: bool,
+    /// How many of the account's recovery codes are the short ones made
+    /// before they became 80 bits.
+    #[serde(default)]
+    pub old_recovery_codes: i64,
+}
+
+/// Two-step sign-in of the person who asks, when it is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct TwoStepStatus {
+    /// Recovery codes left.
+    pub left: i64,
+    /// How many of them are the short ones made before they became 80 bits.
+    pub old: i64,
 }
 
 /// What an authenticator app needs, shown once during setup.
@@ -1072,15 +1092,17 @@ pub enum SearchKind {
     Oplog,
     Checklist,
     Cleanup,
+    Credential,
 }
 
 impl SearchKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Finding,
         Self::Evidence,
         Self::Oplog,
         Self::Checklist,
         Self::Cleanup,
+        Self::Credential,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1090,6 +1112,7 @@ impl SearchKind {
             Self::Oplog => "Operation log",
             Self::Checklist => "Checklist notes",
             Self::Cleanup => "Cleanup",
+            Self::Credential => "Credentials",
         }
     }
 }
@@ -1099,7 +1122,8 @@ pub struct WorkspaceHit {
     pub kind: SearchKind,
     pub engagement_id: i64,
     pub engagement_name: String,
-    /// The matching finding, evidence, log entry, checklist item or cleanup item.
+    /// The matching finding, evidence, log entry, checklist item, cleanup
+    /// item or credential.
     pub id: i64,
     pub title: String,
     /// The first field that matched, and the text around the match.
@@ -1289,6 +1313,124 @@ pub struct InfraItem {
     pub foreign: bool,
 }
 
+// Credentials -----------------------------------------------------------------
+
+keyed_enum! {
+    /// What a stored credential is.
+    CredentialKind {
+        Password => "password", "Password";
+        Hash => "hash", "Hash";
+        Token => "token", "Token";
+        Key => "key", "Key";
+        Other => "other", "Other";
+    }
+}
+
+impl CredentialKind {
+    /// The heading over the entries of this kind.
+    pub fn plural(self) -> &'static str {
+        match self {
+            Self::Password => "Passwords",
+            Self::Hash => "Hashes",
+            Self::Token => "Tokens and cookies",
+            Self::Key => "Keys",
+            Self::Other => "Other",
+        }
+    }
+}
+
+keyed_enum! {
+    /// Whether a credential works: unknown (not tried yet), valid (worked
+    /// when it was last tried), invalid (did not work) and changed (the
+    /// client changed or disabled it after it was found).
+    CredentialStatus {
+        Unknown => "unknown", "Not tried";
+        Valid => "valid", "Valid";
+        Invalid => "invalid", "Invalid";
+        Changed => "changed", "Changed by client";
+    }
+}
+
+/// A credential or other loot found during the engagement, as lists show
+/// it. The secret value is not part of this: it is read one entry at a
+/// time, on request.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: i64,
+    pub kind: CredentialKind,
+    /// The system or service it is for.
+    pub system: String,
+    /// The account name; empty for a bare token or key.
+    pub account: String,
+    /// The asset it is for.
+    pub asset: Option<AssetRef>,
+    /// Where it was found.
+    pub found: String,
+    /// The evidence or the log entry it was found in, when one is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CredentialSource>,
+    pub status: CredentialStatus,
+    pub notes: String,
+    pub added_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Owned by another RFWT (arrived in a package), so read-only here.
+    pub foreign: bool,
+}
+
+/// What a credential can be linked to as the place it was found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialSourceKind {
+    Evidence,
+    Oplog,
+}
+
+impl CredentialSourceKind {
+    /// The word a person types before the number, and that the list offers.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Evidence => "evidence",
+            Self::Oplog => "log",
+        }
+    }
+}
+
+/// The piece of evidence or the operation log entry a credential was found
+/// in.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CredentialSource {
+    pub kind: CredentialSourceKind,
+    pub id: i64,
+    /// The title of the evidence, or the time and command of the log entry.
+    pub label: String,
+    /// The page that shows it.
+    pub href: String,
+}
+
+impl CredentialSource {
+    /// How the form names it: the word and number that are read back, then
+    /// the label for the person.
+    pub fn choice(&self) -> String {
+        format!("{} {} \u{00b7} {}", self.kind.word(), self.id, self.label)
+    }
+}
+
+/// What the Credentials page shows.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CredentialStore {
+    /// Whether this RFWT seals its secrets. Without that there is no store:
+    /// `entries` is empty and nothing can be added.
+    pub sealed: bool,
+    pub entries: Vec<Credential>,
+    /// The engagement's assets, to choose the one an entry is for.
+    pub assets: Vec<AssetRef>,
+    /// The newest evidence and log entries, to choose where an entry was
+    /// found. Older ones are named by their number.
+    #[serde(default)]
+    pub sources: Vec<CredentialSource>,
+}
+
 // Live ----------------------------------------------------------------
 
 /// A member a finding can be assigned to (or is assigned to).
@@ -1329,6 +1471,11 @@ pub struct RedactionInfo {
     /// in a package), so the redaction may no longer fit it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stale: bool,
+    /// The redacted copy of a screenshot is known not to be its original
+    /// with the boxes painted: a browser drew it, before the server made the
+    /// copies itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub old_copy: bool,
 }
 
 /// One box drawn over a screenshot, in the pixels of the original image.

@@ -387,7 +387,8 @@ const MIN_BOX: f64 = 3.0;
 
 /// The redaction controls of a screenshot: the notice that a redacted copy is
 /// shown, the original for who may see it, and a dialog where boxes are
-/// dragged over the image and saved as a copy.
+/// dragged over the image. Saving sends the boxes; the server paints them on
+/// a copy of the original.
 #[component]
 fn ImageRedaction(
     evidence: Evidence,
@@ -538,6 +539,13 @@ fn ImageRedaction(
                         "The screenshot changed after this copy was made. Check it, or redact again."
                     </p>
                 })}
+                // Only for those who have the control that renews it.
+                {(r.old_copy && can_redact).then(|| view! {
+                    <p>
+                        <span class="chip warn">"Older copy"</span>
+                        " This copy was made by an older version; redact again to replace it with one the server makes."
+                    </p>
+                })}
                 <p class=HASH>"original sha256 " {r.original_sha256.clone()}</p>
                 <p class=HASH>"redacted sha256 " {r.redacted_sha256.clone()}</p>
                 <div class="flex flex-wrap items-center gap-2">
@@ -589,7 +597,7 @@ fn ImageRedaction(
                     </div>
                     <Modal open=open title="Redact screenshot" xl=true>
                         <p class=HELP_TEXT>
-                            "Drag over what must not be seen. The boxes are painted onto a copy of the image; the original and its hash stay as they are. On this RFWT everyone is shown the copy; a PM can still open the original, and that is logged. A handoff file carries both, so someone who works from one has the original in their own copy."
+                            "Drag over what must not be seen. The server paints the boxes black onto a copy of the image and changes nothing else; the original and its hash stay as they are. Check that the boxes cover everything: that part is yours. On this RFWT everyone is shown the copy; a PM can still open the original, and that is logged. A handoff file carries both, so someone who works from one has the original in their own copy. An animated image cannot be redacted."
                         </p>
                         {redacted.then(|| view! {
                             <p class=format!("muted {HELP_TEXT}")>
@@ -660,12 +668,13 @@ fn ImageRedaction(
 }
 
 /// The browser's part of redacting a screenshot: loading the image into the
-/// canvas, painting the boxes, and sending the painted copy.
+/// canvas, painting the boxes as they are drawn, and sending where they are.
+/// The redacted copy itself is made by the server.
 #[cfg(feature = "hydrate")]
 mod image_tool {
     use leptos::{
         prelude::*,
-        wasm_bindgen::{JsCast, JsValue, closure::Closure},
+        wasm_bindgen::{JsCast, closure::Closure},
         web_sys,
     };
 
@@ -674,7 +683,7 @@ mod image_tool {
     type Image = StoredValue<Option<web_sys::HtmlImageElement>, LocalStorage>;
     type Canvas = NodeRef<leptos::html::Canvas>;
 
-    const FAILED: &str = "The copy could not be sent. Check the connection and try again.";
+    const FAILED: &str = "The boxes could not be sent. Check the connection and try again.";
 
     /// Loads `src` and sizes the canvas to the image, pixel for pixel.
     pub fn load(
@@ -758,8 +767,9 @@ mod image_tool {
         }
     }
 
-    /// Paints the boxes without the drag preview and sends the canvas as a
-    /// PNG to `POST /redact-image`.
+    /// Sends the boxes, and the size the image was shown at, to
+    /// `POST /redact-image`. The server makes the copy from the original; the
+    /// canvas only shows where the boxes will be.
     #[allow(clippy::too_many_arguments)]
     pub fn save(
         canvas: Canvas,
@@ -775,35 +785,27 @@ mod image_tool {
             return;
         };
         paint(canvas, image, &boxes, None);
+        let size = (c.width(), c.height());
         busy.set(true);
         error.set(None);
-        let callback = Closure::once_into_js(move |blob: JsValue| {
-            leptos::task::spawn_local(async move {
-                let result = send(blob, engagement, evidence, &boxes).await;
-                busy.set(false);
-                match result {
-                    Ok(()) => saved.update(|n| *n += 1),
-                    Err(message) => error.set(Some(message)),
-                }
-            });
-        });
-        if c.to_blob(callback.unchecked_ref()).is_err() {
+        leptos::task::spawn_local(async move {
+            let result = send(engagement, evidence, &boxes, size).await;
             busy.set(false);
-            error.set(Some("The browser could not make the copy.".to_owned()));
-        }
+            match result {
+                Ok(()) => saved.update(|n| *n += 1),
+                Err(message) => error.set(Some(message)),
+            }
+        });
     }
 
     async fn send(
-        blob: JsValue,
         engagement: i64,
         evidence: i64,
         boxes: &[Region],
+        (width, height): (u32, u32),
     ) -> Result<(), String> {
         use wasm_bindgen_futures::JsFuture;
         let failed = |_| FAILED.to_owned();
-        let blob: web_sys::Blob = blob
-            .dyn_into()
-            .map_err(|_| "The browser could not make the copy.".to_owned())?;
         let regions = leptos::serde_json::to_string(boxes).map_err(|_| FAILED.to_owned())?;
         let data = web_sys::FormData::new().map_err(failed)?;
         data.append_with_str("id", &engagement.to_string())
@@ -811,7 +813,9 @@ mod image_tool {
         data.append_with_str("evidence_id", &evidence.to_string())
             .map_err(failed)?;
         data.append_with_str("regions", &regions).map_err(failed)?;
-        data.append_with_blob_and_filename("file", &blob, "redacted.png")
+        data.append_with_str("width", &width.to_string())
+            .map_err(failed)?;
+        data.append_with_str("height", &height.to_string())
             .map_err(failed)?;
         let init = web_sys::RequestInit::new();
         init.set_method("POST");
@@ -828,11 +832,9 @@ mod image_tool {
             .ok()
             .and_then(|text| text.as_string())
             .unwrap_or_default();
-        Err(if response.status() == 413 {
-            "The copy is larger than the upload limit.".to_owned()
-        } else if body.trim().is_empty() {
+        Err(if body.trim().is_empty() {
             format!(
-                "The copy was not saved (the server answered {}).",
+                "The screenshot was not redacted (the server answered {}).",
                 response.status()
             )
         } else {

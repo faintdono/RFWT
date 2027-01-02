@@ -95,7 +95,7 @@ pub fn InfrastructurePage() -> impl IntoView {
                     })
                     .collect::<Vec<_>>();
                 view! {
-                    <Title text=format!("Infrastructure | {} | RFWT", e.name)/>
+                    <Title text=crate::pages::title_text(format!("Infrastructure | {} | RFWT", e.name))/>
                     <header class=PAGE_HEADER>
                         <div class=PAGE_TITLE>
                             <h1>"Infrastructure"</h1>

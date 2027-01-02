@@ -105,7 +105,8 @@ docker compose -f compose.local.yaml down --volumes
 - It answers on this machine only (`127.0.0.1`). With Docker, keep the port
   published as `127.0.0.1:3000:3000`.
 - RFWT does not encrypt the folder. Keep it on an encrypted disk or volume
-  (FileVault, BitLocker, LUKS).
+  (FileVault, BitLocker, LUKS). This is a recommendation; RFWT runs without
+  it. The rest of the optional hardening is in [hardening.md](hardening.md).
 - Port 3000 taken: `rfwt-server local --port 3001`. The port is remembered.
 - macOS: a binary downloaded with a browser is quarantined. After checking
   its SHA-256 sum, run `xattr -d com.apple.quarantine rfwt-server` once and

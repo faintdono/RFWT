@@ -81,7 +81,10 @@ All settings are environment variables.
 | `RFWT_ADMIN_USERNAME` | (none) | First administrator, created only when the database has no users. |
 | `RFWT_ADMIN_PASSWORD` | (none) | Password for that administrator, at least 12 characters. Remove it from the environment after the first start. |
 | `RFWT_SEED_EXAMPLE` | (unset) | Set to `1` (`true`/`yes`) to idempotently seed the `OSCP-A (Example)` sample engagement on startup (or run `rfwt-server --seed-example`). |
-| `RFWT_MAX_ATTACHMENT_MB` | `50` | Largest evidence file (1 to 200). Raise the proxy limit with it. Files also travel inside engagement packages, which are limited to 512 MB in total. |
+| `RFWT_MAX_ATTACHMENT_MB` | `50` | Largest evidence file (1 to 200). Raise the proxy limit with it. Files also travel inside engagement packages; one package carries up to 64 GB of them. |
+| `RFWT_MAX_PACKAGE_GB` | `8` | Largest engagement package the pages accept as an upload (1 to 64). One package is uploaded for an engagement at a time, so this is also the most that uploads for one engagement hold on disk at a time. Raise the proxy limit with it. |
+| `RFWT_SECRETS_KEY_FILE` | (unset) | Optional. Path of a file with the key that seals RFWT's own secrets; see [Sealing RFWT's secrets](#sealing-rfwts-secrets-optional). Leave it unset to run as before. |
+| `RFWT_SECRETS_PASSPHRASE` | (unset) | Optional. A passphrase of at least 12 characters to seal them with instead of a key file. Set one of the two, never both. |
 | `LEPTOS_SITE_ADDR` | `127.0.0.1:3000` | Address the server listens on. Keep it on loopback behind the proxy. |
 | `LEPTOS_SITE_ROOT` | `target/site` | Folder with the static files. |
 
@@ -216,7 +219,144 @@ Each user can turn it on under Account. Keep the server clock correct (codes
 allow 30 seconds of drift). Administrators reset it for others from Users.
 Keep at least two administrator accounts, or the recovery codes of the only
 one somewhere safe: there is no other way back in. The database holds the
-shared secrets, so protect it and its backups.
+shared secrets, so protect it and its backups, or seal them as described next.
+
+## Sealing RFWT's secrets (optional)
+
+This is optional hardening. RFWT runs exactly as before without it, and
+nothing here is needed to use RFWT.
+
+RFWT stores a few secrets of its own that are usable as they are stored: the
+two-step sign-in secrets, this RFWT's private key (it signs handoff files and
+opens the ones encrypted to it) and the secrets of handoffs. Someone who gets
+a copy of the database, for example from a backup, gets them too. With a
+secrets key, RFWT stores these values encrypted, and the key is never written
+to the database. Passwords, recovery codes, sessions and API tokens are
+stored only as hashes either way.
+
+**This does not encrypt evidence, findings or anything else in the database or
+the files folder.** Keep the disk encrypted for that. Sealing only keeps a
+copy of the database from handing out the two-step sign-in secrets and this RFWT's
+identity.
+
+Sealing is also what the credential store needs. The **Credentials** page of
+an engagement keeps passwords, hashes, tokens and keys found during the work,
+and it keeps their secret values only sealed. Without a secrets key the page
+says so and stores nothing, the REST API and MCP refuse the store with the
+same sentence, and everything else in RFWT is as before. With a key, the
+secret of an entry is shown one at a time, to a PM or pentester of the
+engagement, and each time is written to the engagement's activity log. An
+API token reads a secret only if "May read stored secrets" was ticked when
+the token was made; that is off by default and cannot be added later. An
+attempt that is refused because of who asks (a viewer, a token without that
+permission, a token of another engagement) is written to the same log, with
+who asked and which entry: once a minute for the same person or token and
+entry, and at most 20 an hour for one person or token in one engagement, so
+asking again and again does not fill the log. The
+account name, the system, where a credential was found, its status and its
+notes are not sealed, and the workspace search finds an entry by them, never
+by its secret.
+
+Supply the key in one of two ways, never both:
+
+- `RFWT_SECRETS_KEY_FILE`: the path of a file that holds a 32-byte key, as 64
+  hex characters or as base64. For servers and containers.
+- `RFWT_SECRETS_PASSPHRASE`: a passphrase of at least 12 characters. For a
+  local workspace that a person starts.
+
+Turning it on is starting RFWT once with the setting. The existing secrets
+are sealed in one step, and the start-up output says so. From then on RFWT
+needs the same setting at every start. It refuses to start without the key or
+with a wrong one, says which setting is missing, and changes nothing.
+Administrators see whether the secrets are sealed at the bottom of
+**Administration > Users**, and `rfwt-server secrets status` prints it.
+
+Server (systemd):
+
+```sh
+sudo install -d -o rfwt -m 700 /etc/rfwt
+sudo -u rfwt rfwt-server secrets keygen /etc/rfwt/secrets.key
+```
+
+Then add `Environment=RFWT_SECRETS_KEY_FILE=/etc/rfwt/secrets.key` to the
+service and restart it. `keygen` makes the file readable by its owner only
+and never overwrites a file.
+
+Container: make the key file on the host (`openssl rand -hex 32 >
+secrets.key` also works), mount it read-only and name it. The server in the
+image runs as uid 10001, which must be able to read the file.
+
+```yaml
+services:
+  rfwt:
+    volumes:
+      - rfwt-data:/data
+      - ./secrets.key:/run/secrets/rfwt-key:ro
+    environment:
+      RFWT_SECRETS_KEY_FILE: /run/secrets/rfwt-key
+```
+
+Local workspace:
+
+```sh
+RFWT_SECRETS_PASSPHRASE='a long passphrase' rfwt-server local
+```
+
+A key file works here too. Every command that opens the workspace, such as
+`rfwt-server package`, needs the same setting.
+
+Keep the key apart from the database and its backups, or sealing protects
+nothing; and keep a copy of it, because RFWT cannot recover it. The commands
+below take the current key from the same two settings. Stop RFWT before
+running them.
+
+```sh
+# Change the key: to a new key file, or to a passphrase (asked on the terminal)
+rfwt-server secrets rekey --new-key-file /etc/rfwt/secrets-new.key
+rfwt-server secrets rekey --new-passphrase
+# Stop sealing: the secrets are stored plain again
+rfwt-server secrets unseal
+```
+
+Stored credentials are never written plain. If any are stored, `unseal`
+stops, says how many there are and changes nothing. Read what you still need
+from them on the Credentials pages first; then
+`rfwt-server secrets unseal --delete-credentials` deletes them and unseals
+the rest. Each engagement that had credentials gets an entry in its activity
+log that says how many were deleted and why.
+
+Each takes `--workspace <dir>` for a local workspace. Each either finishes or
+changes nothing, so it is safe to run again after an interruption. Afterwards
+start RFWT with the new setting, or with neither after `unseal`. A backup
+taken while the secrets were sealed needs the key that was current when it
+was taken.
+
+**If the key is lost**, the sealed secrets are lost with it. Evidence,
+findings, accounts, passwords and everything else are not sealed and are not
+affected, but RFWT will not start until the sealed secrets are removed:
+
+```sh
+rfwt-server secrets discard
+```
+
+It asks for confirmation and then:
+
+- turns two-step sign-in off for everyone who had it. They sign in with their
+  password and set it up again;
+- gives this RFWT a new identity at its next start. Hand the engagement to
+  each pentester again with a new handoff file; they make a new field copy
+  from it. An existing field copy refuses the new file, and what it sends is
+  encrypted to the old key, which nothing can open any more. Work that was
+  only in an old field copy and not yet returned has to be entered again in
+  the new one;
+- makes handoff codes that were not used yet stop working;
+- deletes the stored credentials, whose secrets nothing can open any more.
+  Each engagement that had some gets an entry in its activity log.
+
+On a pentester's field copy that sealed its secrets and lost the key, run the
+same command there, then ask the PM for a new handoff file and import it with
+its code. The work in the field copy is kept, and its next return brings it
+to the PM.
 
 ## Plug and play (your own machine, no server)
 
@@ -413,13 +553,84 @@ It exits with status 1 if any entry was edited, deleted, reordered or never
 chained. Entries from before the upgrade that added chaining are chained on
 the first start after it, so they are only covered from that point. The CSV
 export has Instance, Sequence and Hash columns after the original four.
+`verify` also checks the chain of the server log described below, and prints
+a line starting with `BROKEN  server log` if that one does not hold.
+
+The same command then checks every redacted copy of a screenshot against its
+original and the boxes recorded for it (it reads the files folder:
+`RFWT_FILES_DIR`, or the workspace's own), and lists each copy that is not
+the original with those boxes painted black. This part does not change the
+exit status. See item 7.3 of [hardening.md](hardening.md) for what a listed
+copy means. The pages find the same copies: a screenshot whose copy an older
+version made says so beside **Redact again**, and the **Checks** page of the
+engagement counts and lists them. There a copy is checked once, when it is
+first shown, and the answer is kept with it.
 
 The database also holds this installation's identity: an Ed25519 key pair
 created on first start (table `instance`), which engagement packages are
 signed with. It is part of the normal database backup; restoring a backup
 restores the same identity.
-Exports, evidence downloads and evidence changes are recorded there.
-Account changes on the Users page are not yet recorded in it.
+Exports, evidence downloads and evidence changes are recorded in the
+engagement's log.
+
+### The server log
+
+What happens to the RFWT itself, above the engagements, is kept in a log of
+its own, built the same way: append-only, hash-chained in one chain, and
+checked by `verify`. Administrators read it on **Administration > Activity**,
+newest first, filter it by person, by kind of entry and by date, and download
+it as CSV with the same columns. Each entry names who did it, the time in UTC
+and what was done. Where no account did it, the entry names `RFWT` (at start,
+at a failed sign-in, while a handoff file is imported) or `Command line` (a
+`rfwt-server` command, run by whoever has a shell on the machine).
+
+Recorded:
+
+- Accounts: created (on the Users page, as the first account, or from a
+  handoff file), disabled and enabled, a password reset by an administrator,
+  a person's own password change, two-step sign-in turned on or off by the
+  person or reset by an administrator, and an account locked after 5 wrong
+  passwords or codes.
+- Groups: created, deleted, a person added or removed.
+- API tokens: created, with the name, scope, engagement and expiry; revoked;
+  removed from the list.
+- Sealing of RFWT's secrets: sealed, with the setting the key came from; key
+  changed; unsealed; discarded. These are done at start or from the command
+  line while RFWT is stopped, and the entry is written in the same database
+  transaction as the change, so there is never one without the other.
+- Engagements: created and deleted. A deleted engagement keeps its own
+  activity log in the database and `verify` still checks it, but no page
+  shows it any more, so this is where an administrator sees that the
+  engagement existed and who deleted it.
+- A download of the server log itself.
+
+Not recorded:
+
+- Sign-ins and sign-outs, one by one. That would bury everything else; the
+  lockout after repeated failures is recorded. Failed sign-ins under a name
+  that is no account are not recorded at all, because that name is whatever
+  was typed into the form.
+- A start that fails because the secrets key is missing or wrong. It changes
+  nothing, and it is reported where RFWT was started.
+- Changes to checklists, the finding library and Customization. They change
+  content, not who can reach what.
+- Who is on an engagement's team: that is in the engagement's own log.
+- The administrator flag is set when an account is created and is part of
+  that entry; RFWT has no way to change it afterwards, so there is no entry
+  for such a change.
+
+No entry holds a password, an authentication or recovery code, a secrets key
+or passphrase, or an API token.
+
+The log belongs to this RFWT. It is not in exports or handoff files, and the
+REST API and MCP do not read it. A local workspace keeps it too; a field copy
+has no administrator, so there it is read with `verify` or from the database.
+
+An RFWT that was in use before this log existed starts it at the upgrade. Its
+first entry says so: nothing before it was recorded. As with the engagement
+chains, `verify` shows a change inside the log; entries cut off its end show
+only against a head (`head #N ...` in the output of `verify`) noted somewhere
+else, for example with each backup.
 
 ## Engagement packages
 
@@ -461,8 +672,28 @@ overwritten.
 - Making a package is recorded in the activity log, and each package lists
   the previous one, so a missing or replayed package is visible. Importing
   refuses replays, older packages and rewritten activity history.
-- The import form accepts files up to 512 MiB; behind a reverse proxy, raise
-  its body limit for `/engagements/*/package/import` too.
+- The import form accepts files up to `RFWT_MAX_PACKAGE_GB` (8 GB unless
+  set); behind a reverse proxy, raise its body limit for
+  `/engagements/*/package/import` to match, and its time limits for that
+  address and for `/engagements/*/package` (the download), because a package
+  of several gigabytes takes minutes to send. Have the proxy pass the upload
+  on as it arrives instead of storing it first (in nginx,
+  `proxy_request_buffering off` for that address), or the proxy's own disk
+  fills before RFWT can refuse anything.
+- RFWT itself reads nothing of an upload before it has checked that the
+  person is signed in and may import into that engagement. The file then
+  goes to disk as it arrives, into the folder `incoming` inside the files
+  folder (`RFWT_FILES_DIR`), never into memory and never into the system's
+  temporary folder. An upload stops at the limit, and when it would leave
+  less than 512 MB of free disk space; the page says which. Importing a
+  package needs about twice its size free for a moment. Everything in
+  `incoming` is temporary: it is removed when the import ends and whenever
+  RFWT starts, and `rfwt-server backup` does not copy it. If you back up the
+  files folder by other means, leave `incoming` out.
+- What a package carries besides evidence files is still read whole:
+  findings, notes, logs and the checklist of one package are limited to
+  128 MB. Packages in the older form, which is still written for an RFWT that
+  has not been upgraded, are held in memory as before, up to 512 MiB.
 
 ## Deleted findings and evidence
 

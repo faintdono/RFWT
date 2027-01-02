@@ -40,7 +40,7 @@ pub fn SearchPage() -> impl IntoView {
             <div class=PAGE_TITLE>
                 <h1>"Search"</h1>
                 <p class=PAGE_META>
-                    "Findings, evidence, operation logs, checklist notes and cleanup lists of your engagements."
+                    "Findings, evidence, operation logs, checklist notes, cleanup lists and stored credentials (never their secrets) of your engagements."
                 </p>
             </div>
         </header>

@@ -11,6 +11,7 @@ pub mod capture;
 pub mod checklists;
 pub mod checks;
 pub mod cleanup;
+pub mod credentials;
 pub mod evidence;
 pub mod example;
 pub mod files;
@@ -21,15 +22,19 @@ pub mod mcp;
 pub mod oplog;
 pub mod package;
 pub mod pulse;
+pub mod redact_image;
 pub mod redaction;
 pub mod report;
 pub mod rest_api;
 pub mod scan;
 pub mod scope;
 pub mod scope_match;
+pub mod seal;
 pub mod search;
 pub mod security;
+pub mod server_log;
 pub mod taxonomy;
+pub mod template_bundle;
 pub mod timeline;
 pub mod today;
 pub mod tokens;
@@ -53,8 +58,13 @@ pub struct AppState {
 }
 
 /// Opens (creating if needed) the SQLite database and applies migrations.
+/// The optional secrets key is read from the environment (see [`seal`]).
 pub async fn connect(database_url: &str) -> Result<SqlitePool, Box<dyn std::error::Error>> {
-    connect_with(SqliteConnectOptions::from_str(database_url)?).await
+    connect_with(
+        SqliteConnectOptions::from_str(database_url)?,
+        SecretsKey::FromEnv,
+    )
+    .await
 }
 
 /// [`connect`] for a database file path (local workspaces), so the path is
@@ -62,11 +72,28 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, Box<dyn std::erro
 pub async fn connect_file(
     path: &std::path::Path,
 ) -> Result<SqlitePool, Box<dyn std::error::Error>> {
-    connect_with(SqliteConnectOptions::new().filename(path)).await
+    connect_with(
+        SqliteConnectOptions::new().filename(path),
+        SecretsKey::FromEnv,
+    )
+    .await
 }
 
-async fn connect_with(
+/// Where [`connect_with`] takes the optional secrets key from.
+pub enum SecretsKey<'a> {
+    /// The settings `RFWT_SECRETS_KEY_FILE` and `RFWT_SECRETS_PASSPHRASE`.
+    FromEnv,
+    /// This key, or none.
+    Given(Option<&'a seal::KeySource>),
+    /// Do not check or use a key: for the commands that change the key or
+    /// unseal, which check the key themselves. Never serve from such a pool.
+    Maintenance,
+}
+
+/// [`connect`] with the database options and the secrets key spelled out.
+pub async fn connect_with(
     options: SqliteConnectOptions,
+    secrets: SecretsKey<'_>,
 ) -> Result<SqlitePool, Box<dyn std::error::Error>> {
     let options = options
         .create_if_missing(true)
@@ -94,6 +121,40 @@ async fn connect_with(
         );
     }
     migrator.run(&pool).await?;
+    // The server log's first entry says where the log starts. Written before
+    // the secrets key is looked at, so a start that stops there for a missing
+    // key still leaves a log that begins where it should.
+    server_log::ensure_started(&pool)
+        .await
+        .map_err(|e| format!("could not start the server log: {e}"))?;
+    // Before anything reads or creates a secret: check the secrets key, and
+    // seal the secrets if a key was given. With no key and nothing sealed
+    // this does nothing.
+    let from_env;
+    let key = match secrets {
+        SecretsKey::FromEnv => {
+            from_env = seal::KeySource::from_env()?;
+            Some(from_env.as_ref())
+        }
+        SecretsKey::Given(key) => Some(key),
+        SecretsKey::Maintenance => None,
+    };
+    if let Some(key) = key {
+        let setting = key.map_or("", seal::KeySource::setting);
+        match seal::start(&pool, key).await? {
+            seal::Started::Sealed {
+                turned_on: true,
+                sealed_now,
+            } => println!(
+                "RFWT's secrets are now sealed with the key from {setting} ({sealed_now} stored \
+                 secrets sealed). Keep the key: without it RFWT will not start."
+            ),
+            seal::Started::Sealed { sealed_now, .. } if sealed_now > 0 => {
+                println!("sealed {sealed_now} stored secrets that were still plain");
+            }
+            _ => {}
+        }
+    }
     // Every database is an instance with its own key, and every activity
     // entry belongs to a hash chain (see backend::identity, backend::activity).
     let mut conn = pool.acquire().await?;
